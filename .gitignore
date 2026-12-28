@@ -1,0 +1,10 @@
+.DS_Store
+build/
+*.clap/
+*.vst3/
+*.app/
+*.a
+*.dylib
+*.o
+*.wav
+.blood/

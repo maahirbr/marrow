@@ -1,0 +1,768 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Marrow — Refined Porcelain + Blush & Custom Controls</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    width: 100%;
+    max-width: 728px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 2px;
+  }
+  .group {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  button {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    background: transparent;
+    color: var(--muted-foreground, #8e8682);
+    border: none;
+    padding: 4px 8px;
+    cursor: pointer;
+    border-radius: 3px;
+    transition: color 120ms ease, background 120ms ease;
+  }
+  button:hover { color: var(--foreground, #f5f0e8); }
+  button[aria-pressed="true"] {
+    color: var(--foreground, #f5f0e8);
+    background: var(--secondary, #1f1b1c);
+  }
+  .stage {
+    position: relative;
+    width: 100%;
+    height: 492px;
+    border-radius: var(--radius, 6px);
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: default;
+  }
+  .caption {
+    font-size: 11px;
+    color: var(--muted-foreground, #8e8682);
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 2px;
+  }
+  .caption strong { color: var(--foreground, #f5f0e8); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <div class="group" id="palBtns">
+      <button data-p="porcelain" aria-pressed="true">Porcelain + Blush</button>
+      <button data-p="lightBone" aria-pressed="false">Light Bone</button>
+      <button data-p="darkMarrow" aria-pressed="false">Dark Marrow</button>
+    </div>
+    <div class="group" id="fontBtns">
+      <button data-f="grotesque" aria-pressed="true">Grotesque</button>
+      <button data-f="condensed" aria-pressed="false">Condensed</button>
+      <button data-f="mono" aria-pressed="false">Mono</button>
+      <button data-f="specimen" aria-pressed="false">Specimen Serif</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <canvas id="c"></canvas>
+  </div>
+
+  <div class="caption">
+    <span id="capLeft"><strong>Porcelain + Blush</strong> · bolder type · notched specimen controls · click ghost, keep 1–4, new phrase, or drag knobs.</span>
+    <span>Malkauns · D Sa · 124 bpm</span>
+  </div>
+</div>
+
+<script>
+'use strict';
+const PALETTES = {
+  porcelain: {
+    name: 'Porcelain + Blush',
+    bg:        '#faf6f3',
+    bone:      '#181113',
+    boneMid:   '#4e4246',
+    ash:       '#82757a',
+    dim:       '#e7dce0',
+    pink:      '#d96b8c',
+    pinkSoft:  '#f4d6df',
+    pinkDim:   '#d9aab7',
+    red:       '#d11d30',
+    thread:    '#c24457',
+    ghostDit:  '#e4bcc9',
+    invBg:     '#181113',
+    invInk:    '#faf6f3',
+    trailA:    'rgba(217,107,140,0)',
+    trailB:    'rgba(217,107,140,0.11)',
+    trailC:    'rgba(209,29,48,0.22)',
+  },
+  lightBone: {
+    name: 'Light Bone',
+    bg:        '#f2ece2',
+    bone:      '#171313',
+    boneMid:   '#4c443f',
+    ash:       '#7f756e',
+    dim:       '#ddd4c8',
+    pink:      '#cf6c85',
+    pinkSoft:  '#edd3d9',
+    pinkDim:   '#cfa2ae',
+    red:       '#c42029',
+    thread:    '#b03f49',
+    ghostDit:  '#d6b2bb',
+    invBg:     '#171313',
+    invInk:    '#f2ece2',
+    trailA:    'rgba(207,108,133,0)',
+    trailB:    'rgba(207,108,133,0.12)',
+    trailC:    'rgba(196,32,41,0.22)',
+  },
+  darkMarrow: {
+    name: 'Dark Marrow',
+    bg:        '#050404',
+    bone:      '#f5f0e8',
+    boneMid:   '#c4bbb2',
+    ash:       '#807772',
+    dim:       '#211c1e',
+    pink:      '#f2b6c4',
+    pinkSoft:  '#2e1a20',
+    pinkDim:   '#693845',
+    red:       '#e3343b',
+    thread:    '#9c2630',
+    ghostDit:  '#522530',
+    invBg:     '#f5f0e8',
+    invInk:    '#050404',
+    trailA:    'rgba(242,182,196,0)',
+    trailB:    'rgba(242,182,196,0.07)',
+    trailC:    'rgba(227,52,59,0.20)',
+  },
+};
+
+const FONTS = {
+  grotesque: {
+    name: 'Grotesque',
+    title: '700 15.5px "Helvetica Neue", -apple-system, BlinkMacSystemFont, sans-serif',
+    body:  '500 11.5px "Helvetica Neue", -apple-system, BlinkMacSystemFont, sans-serif',
+    bold:  '600 11.5px "Helvetica Neue", -apple-system, BlinkMacSystemFont, sans-serif',
+    swara: '600 11px "Helvetica Neue", -apple-system, BlinkMacSystemFont, sans-serif',
+    mono:  '500 10px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+    monoB: '600 10px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+  },
+  condensed: {
+    name: 'Condensed',
+    title: '700 18px "DIN Condensed", "Arial Narrow", sans-serif',
+    body:  '600 13px "DIN Condensed", "Arial Narrow", sans-serif',
+    bold:  '700 13.5px "DIN Condensed", "Arial Narrow", sans-serif',
+    swara: '700 12px "DIN Condensed", "Arial Narrow", sans-serif',
+    mono:  '500 10px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+    monoB: '600 10px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+  },
+  mono: {
+    name: 'Mono',
+    title: '700 14px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+    body:  '500 10.5px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+    bold:  '700 10.5px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+    swara: '700 10.5px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+    mono:  '500 10px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+    monoB: '700 10px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+  },
+  specimen: {
+    name: 'Specimen Serif',
+    title: '700 16.5px Baskerville, "New York", Georgia, serif',
+    body:  '500 12.5px Baskerville, "New York", Georgia, serif',
+    bold:  '700 12.5px Baskerville, "New York", Georgia, serif',
+    swara: '700 11.5px Baskerville, "New York", Georgia, serif',
+    mono:  '500 10px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+    monoB: '600 10px ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+  },
+};
+
+let palKey = 'porcelain';
+let fontKey = 'grotesque';
+let ghostOn = true;
+let tihaiOn = true;
+let activeKeep = 1;
+let playStep = 6;
+let stepView = 'steps'; // 'steps' | 'fx'
+
+const BAYER = [0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5];
+const ditherCache = new Map();
+function makeDither(ctx, color, share, px, dpr) {
+  const n = Math.max(1, Math.min(15, Math.round(share * 16)));
+  const s = Math.max(1, Math.round(px * dpr));
+  const key = color + ':' + n + ':' + s;
+  if (ditherCache.has(key)) return ditherCache.get(key);
+  const t = document.createElement('canvas');
+  t.width = t.height = 4 * s;
+  const q = t.getContext('2d');
+  q.fillStyle = color;
+  BAYER.forEach((v, i) => { if (v < n) q.fillRect((i % 4) * s, (i >> 2) * s, s, s); });
+  const pat = ctx.createPattern(t, 'repeat');
+  pat.setTransform(new DOMMatrix().scale(1 / dpr));
+  ditherCache.set(key, pat);
+  return pat;
+}
+
+let seed = 108;
+function rng() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+
+const RAAG = ['Sa', 'g', 'M', 'd', 'n', "Sa'"];
+const SAMPLES = [
+  { name: 'kick_dusty_88',       role: 'low',   pitched: false },
+  { name: 'rim_dry_04',          role: 'perc',  pitched: false },
+  { name: 'shaker_tape',         role: 'perc',  pitched: false },
+  { name: 'piano_felt_E',        role: 'tone',  pitched: true  },
+  { name: 'vox_chop_hey',        role: 'tone',  pitched: true  },
+  { name: 'sarod_pluck_D',       role: 'tone',  pitched: true  },
+  { name: 'organ_swell_F',       role: 'tone',  pitched: true  },
+  { name: 'metal_ping_09',       role: 'perc',  pitched: true  },
+  { name: 'rain_on_tin',         role: 'tex',   pitched: false },
+  { name: 'chimera · piano×rim', role: 'morph', pitched: true  },
+];
+const FX = ['r', 's', 'f', 'c', 'd'];
+
+let knobs = [
+  { label: 'Density', val: 0.64, accent: 'bone', x: 0, y: 0, r: 22 },
+  { label: 'Break',   val: 0.22, accent: 'pink', x: 0, y: 0, r: 22 },
+  { label: 'Size',    val: 0.48, accent: 'bone', x: 0, y: 0, r: 22 },
+  { label: 'Pitch',   val: 0.36, accent: 'red',  x: 0, y: 0, r: 22 },
+  { label: 'Morph',   val: 0.84, accent: 'pink', x: 0, y: 0, r: 22 },
+];
+let phrase = null;
+let dragKnob = -1, dragStartY = 0, dragStartVal = 0;
+let hitBoxes = []; // interactive canvas controls
+
+function genPhrase(s) {
+  seed = s;
+  const dens = knobs[0].val, brk = knobs[1].val, sz = knobs[2].val;
+  const layers = SAMPLES.map((sm, idx) => {
+    const steps = [];
+    for (let st = 0; st < 16; st++) {
+      if (st >= 10 && st <= 11 && rng() < brk * 1.4) continue;
+      const baseP = sm.role === 'low' ? 0.30 : sm.role === 'morph' ? 0.34 : sm.role === 'tex' ? 0.22 : 0.42;
+      if (rng() < baseP * (0.45 + dens * 0.9)) {
+        const fx = rng() < 0.22 ? FX[Math.floor(rng() * FX.length)] : null;
+        const deg = sm.pitched ? Math.floor(rng() * RAAG.length) : -1;
+        const len = Math.max(1, Math.round(1 + rng() * (1 + sz * 3.2)));
+        steps.push({ st, fx, deg, len });
+      }
+    }
+    const prevHeld = phrase ? phrase.layers[idx].held : (idx === 3 || idx === 9);
+    return { ...sm, idx, held: prevHeld, steps };
+  });
+  phrase = { layers };
+}
+genPhrase(108);
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// ---- UNIQUE MARROW CONTROLS (no generic rounded pill buttons or bordered boxes)
+
+// 1. Notched corner-cut ledger tab for section controls (samples, steps, pitch×time, ghost bed)
+function drawLedgerTab(x, y, text, opts, PAL, F, dpr) {
+  const { active = false, accent = 'bone', dither = false, align = 'left', id = null, onClick = null } = opts;
+  ctx.font = F.monoB;
+  const tw = ctx.measureText(text).width;
+  const padL = 11, padR = 7, h = 17;
+  const w = tw + padL + padR;
+  const rx = align === 'right' ? x - w : x;
+  const ry = y - 12;
+  const col = accent === 'red' ? PAL.red : accent === 'pink' ? PAL.pink : PAL.bone;
+
+  // Chamfered top-right notch polygon (bone-cut specimen tab)
+  const cut = 4;
+  ctx.beginPath();
+  ctx.moveTo(rx, ry);
+  ctx.lineTo(rx + w - cut, ry);
+  ctx.lineTo(rx + w, ry + cut);
+  ctx.lineTo(rx + w, ry + h);
+  ctx.lineTo(rx, ry + h);
+  ctx.closePath();
+
+  if (active && dither) {
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle = PAL.pinkSoft;
+    ctx.fillRect(rx, ry, w, h);
+    ctx.fillStyle = makeDither(ctx, PAL.pink, 0.16, 1.5, dpr);
+    ctx.fillRect(rx, ry, w, h);
+    ctx.restore();
+    // Left crimson/pink spine bar
+    ctx.fillStyle = col;
+    ctx.fillRect(rx, ry, 2.5, h);
+  } else if (active) {
+    ctx.fillStyle = PAL.invBg;
+    ctx.fill();
+  } else {
+    // Subtle hairline left bracket + bottom tick (no full box!)
+    ctx.beginPath();
+    ctx.moveTo(rx + 4, ry);
+    ctx.lineTo(rx, ry);
+    ctx.lineTo(rx, ry + h);
+    ctx.lineTo(rx + w, ry + h);
+    ctx.strokeStyle = PAL.dim;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  // Tiny state square inside left edge
+  ctx.fillStyle = active ? (dither ? col : PAL.red) : PAL.pinkDim;
+  ctx.fillRect(rx + 4, ry + 6, 3.5, 5);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = active ? (dither ? PAL.bone : PAL.invInk) : PAL.boneMid;
+  ctx.fillText(text, rx + padL, ry + 12);
+
+  if (id && onClick) hitBoxes.push({ x: rx, y: ry, w, h, id, onClick });
+  return w;
+}
+
+// 2. Action stamp button (New phrase / New sounds) — corner-notched architectural stamp with marrow-red spine
+function drawActionStamp(x, y, text, primary, PAL, F, dpr, onClick) {
+  ctx.font = F.bold;
+  const tw = ctx.measureText(text).width;
+  const h = 24, padX = 12, w = tw + padX * 2 + 4;
+  const rx = x - w, ry = y - 16, cut = 5;
+
+  ctx.beginPath();
+  ctx.moveTo(rx, ry);
+  ctx.lineTo(rx + w - cut, ry);
+  ctx.lineTo(rx + w, ry + cut);
+  ctx.lineTo(rx + w, ry + h);
+  ctx.lineTo(rx, ry + h);
+  ctx.closePath();
+
+  if (primary) {
+    ctx.fillStyle = PAL.invBg;
+    ctx.fill();
+    // Marrow red left accent edge
+    ctx.fillStyle = PAL.red;
+    ctx.fillRect(rx, ry, 3, h);
+    ctx.fillStyle = PAL.invInk;
+  } else {
+    ctx.fillStyle = PAL.pinkSoft;
+    ctx.fill();
+    ctx.fillStyle = PAL.pink;
+    ctx.fillRect(rx, ry, 3, h);
+    ctx.fillStyle = PAL.bone;
+  }
+
+  ctx.textAlign = 'left';
+  ctx.fillText(text, rx + padX + 2, ry + 15.5);
+  hitBoxes.push({ x: rx, y: ry, w, h, id: text, onClick });
+  return w;
+}
+
+// 3. Cross-section Marrow Knob
+function drawCrossKnob(k, PAL, F, dpr) {
+  const { x, y, r, val, label, accent } = k;
+  const col = accent === 'red' ? PAL.red : accent === 'pink' ? PAL.pink : PAL.bone;
+  const startA = Math.PI * 0.78, endA = Math.PI * 2.22;
+  const curA = startA + (endA - startA) * val;
+
+  const ticks = 17;
+  for (let i = 0; i < ticks; i++) {
+    const u = i / (ticks - 1);
+    const a = startA + (endA - startA) * u;
+    const lit = u <= val + 0.01;
+    const rIn = r - (i % 4 === 0 ? 5.5 : 3.2);
+    ctx.beginPath();
+    ctx.moveTo(x + Math.cos(a) * rIn, y + Math.sin(a) * rIn);
+    ctx.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r);
+    ctx.strokeStyle = lit ? col : PAL.dim;
+    ctx.lineWidth = i % 4 === 0 ? 1.4 : 1;
+    ctx.stroke();
+  }
+  const coreR = Math.max(3.5, (r - 7) * (0.28 + val * 0.72));
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, coreR, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.fillStyle = makeDither(ctx, accent === 'bone' ? PAL.pink : col, 0.32 + val * 0.55, 1.5, dpr);
+  ctx.fillRect(x - coreR, y - coreR, coreR * 2, coreR * 2);
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.arc(x, y, coreR, 0, Math.PI * 2);
+  ctx.strokeStyle = col;
+  ctx.lineWidth = 0.95;
+  ctx.stroke();
+
+  // 2 · Hollow Slit: negative-space bone channel carved through dither + open canal + crimson pointer & square tip
+  const canalR = 3.2;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, coreR - 0.4, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + Math.cos(curA) * (coreR + 2), y + Math.sin(curA) * (coreR + 2));
+  ctx.strokeStyle = PAL.bg;
+  ctx.lineWidth = 3.4;
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.arc(x, y, canalR, 0, Math.PI * 2);
+  ctx.fillStyle = PAL.bg;
+  ctx.fill();
+  ctx.strokeStyle = PAL.red;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(x + Math.cos(curA) * canalR, y + Math.sin(curA) * canalR);
+  ctx.lineTo(x + Math.cos(curA) * (r + 3), y + Math.sin(curA) * (r + 3));
+  ctx.strokeStyle = PAL.red;
+  ctx.lineWidth = 1.3;
+  ctx.stroke();
+
+  const tx = x + Math.cos(curA) * (r + 3), ty = y + Math.sin(curA) * (r + 3);
+  ctx.fillStyle = PAL.bone;
+  ctx.fillRect(tx - 1.5, ty - 1.5, 3, 3);
+
+  ctx.textAlign = 'center';
+  ctx.font = F.bold;
+  ctx.fillStyle = PAL.bone;
+  ctx.fillText(label, x, y + r + 18);
+
+  ctx.font = F.monoB;
+  ctx.fillStyle = col;
+  ctx.fillText(Math.round(val * 100) + '%', x, y + r + 31);
+}
+
+function render() {
+  hitBoxes = [];
+  const PAL = PALETTES[palKey];
+  const F = FONTS[fontKey];
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const W = Math.round(rect.width);
+  const H = Math.round(rect.height);
+  if (canvas.width !== W * dpr || canvas.height !== H * dpr) {
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = PAL.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // ---- TOP BAR
+  ctx.textAlign = 'left';
+  ctx.font = F.title;
+  ctx.fillStyle = PAL.bone;
+  ctx.fillText('Marrow', 20, 26);
+
+  ctx.font = F.mono;
+  ctx.fillStyle = PAL.boneMid;
+  ctx.fillText('124 bpm  ·  Malkauns (D Sa)  ·  10 layers', 88, 25);
+
+  // Top-right: Keep 1–4 notched micro-slots + Drag export strip
+  const dragW = drawLedgerTab(W - 20, 25, 'drag wav · stems · midi', { active: false, accent: 'bone', align: 'right' }, PAL, F, dpr);
+
+  let kx = W - 20 - dragW - 14;
+  for (let i = 4; i >= 1; i--) {
+    const isAct = i === activeKeep;
+    const sw = 18, sh = 17, sx = kx - sw, sy = 13;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy); ctx.lineTo(sx + sw - 3, sy); ctx.lineTo(sx + sw, sy + 3);
+    ctx.lineTo(sx + sw, sy + sh); ctx.lineTo(sx, sy + sh); ctx.closePath();
+    ctx.fillStyle = isAct ? PAL.red : PAL.dim;
+    ctx.fill();
+    ctx.textAlign = 'center';
+    ctx.font = F.monoB;
+    ctx.fillStyle = isAct ? '#ffffff' : PAL.boneMid;
+    ctx.fillText(String(i), sx + sw / 2, sy + 12);
+    const keepNum = i;
+    hitBoxes.push({ x: sx, y: sy, w: sw, h: sh, id: 'keep' + i, onClick: () => { activeKeep = keepNum; genPhrase(100 + keepNum * 77); render(); } });
+    kx -= (sw + 3);
+  }
+  ctx.textAlign = 'right';
+  ctx.font = F.monoB;
+  ctx.fillStyle = PAL.ash;
+  ctx.fillText('KEEP', kx - 4, 25);
+
+  // ---- SECTION LEDGER CONTROLS (unique notched specimen tabs!)
+  const listX = 20, sqX = 162, sqW = 5, sqGap = 2, rowTop = 66, rowH = 26;
+  const loomLeft = 342, loomRight = W - 20, loomTop = 66, pitchH = 190;
+  const percTop = loomTop + pitchH + 16, loomW = loomRight - loomLeft, stepW = loomW / 16;
+
+  drawLedgerTab(listX, 50, 'samples · 10', { active: false, accent: 'bone' }, PAL, F, dpr);
+  drawLedgerTab(sqX, 50, stepView === 'steps' ? 'steps · 16' : 'fx · lane', {
+    active: stepView === 'fx', accent: 'red', id: 'steps',
+    onClick: () => { stepView = stepView === 'steps' ? 'fx' : 'steps'; render(); }
+  }, PAL, F, dpr);
+  drawLedgerTab(loomLeft, 50, 'pitch × time · malkauns', { active: true, accent: 'bone' }, PAL, F, dpr);
+  drawLedgerTab(loomRight, 50, ghostOn ? 'ghost bed · on' : 'ghost bed · off', {
+    active: ghostOn, accent: 'pink', dither: true, align: 'right', id: 'ghost',
+    onClick: () => { ghostOn = !ghostOn; render(); }
+  }, PAL, F, dpr);
+
+  // ---- GHOST BED
+  if (ghostOn) {
+    ctx.fillStyle = makeDither(ctx, PAL.ghostDit, 0.28, 2, dpr);
+    ctx.fillRect(loomLeft, loomTop + 6, loomW, pitchH - 12);
+  }
+
+  // ---- RAAG HAIRLINES
+  const degY = (deg) => loomTop + pitchH - (deg / (RAAG.length - 1)) * (pitchH - 22) - 11;
+  RAAG.forEach((deg, i) => {
+    const y = degY(i);
+    ctx.beginPath();
+    ctx.moveTo(loomLeft, y);
+    ctx.lineTo(loomRight, y);
+    ctx.strokeStyle = i === 0 ? PAL.pinkDim : PAL.dim;
+    ctx.lineWidth = i === 0 ? 1.2 : 0.8;
+    ctx.stroke();
+
+    ctx.textAlign = 'right';
+    ctx.font = F.swara;
+    ctx.fillStyle = i === 0 ? PAL.bone : PAL.boneMid;
+    ctx.fillText(deg, loomLeft - 8, y + 3.5);
+  });
+
+  // ---- PLAYHEAD + TRAIL
+  const phX = loomLeft + (playStep / 16) * loomW;
+  const grad = ctx.createLinearGradient(phX - 44, 0, phX, 0);
+  grad.addColorStop(0, PAL.trailA);
+  grad.addColorStop(0.65, PAL.trailB);
+  grad.addColorStop(1, PAL.trailC);
+  ctx.fillStyle = grad;
+  ctx.fillRect(Math.max(loomLeft, phX - 44), loomTop, Math.min(44, phX - loomLeft), pitchH + 74);
+
+  ctx.beginPath();
+  ctx.moveTo(phX, loomTop);
+  ctx.lineTo(phX, percTop + 56);
+  ctx.strokeStyle = PAL.red;
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+
+  const focalX = sqX + 16 * (sqW + sqGap) + 28;
+  const focalY = rowTop + rowH * 4.5;
+
+  let percRow = 0;
+  phrase.layers.forEach((L, i) => {
+    const y = rowTop + i * rowH;
+    const isMorph = L.role === 'morph';
+    const hitsNow = L.steps.find(h => h.st === playStep);
+
+    ctx.beginPath();
+    ctx.arc(listX + 3, y + 6, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = L.held ? PAL.red : (isMorph ? PAL.pink : PAL.dim);
+    ctx.fill();
+
+    ctx.textAlign = 'left';
+    ctx.font = (L.held || isMorph) ? F.bold : F.body;
+    ctx.fillStyle = isMorph ? PAL.pink : (L.held ? PAL.bone : PAL.boneMid);
+    ctx.fillText(L.name, listX + 12, y + 10);
+
+    for (let st = 0; st < 16; st++) {
+      const sx = sqX + st * (sqW + sqGap);
+      const hit = L.steps.find(h => h.st === st);
+      if (hit) {
+        if (stepView === 'fx' && !hit.fx) {
+          ctx.fillStyle = PAL.dim;
+        } else if (isMorph) {
+          ctx.fillStyle = makeDither(ctx, PAL.pink, 0.72, 1, dpr);
+        } else if (hit.fx || st === playStep) {
+          ctx.fillStyle = PAL.red;
+        } else {
+          ctx.fillStyle = L.held ? PAL.bone : PAL.boneMid;
+        }
+      } else {
+        ctx.fillStyle = PAL.dim;
+      }
+      ctx.fillRect(sx, y + 2, sqW, 8);
+    }
+
+    if (L.held || hitsNow || isMorph) {
+      const sxEnd = sqX + 16 * (sqW + sqGap) + 4;
+      ctx.beginPath();
+      ctx.moveTo(sxEnd, y + 6);
+      ctx.lineTo(focalX, focalY);
+      ctx.strokeStyle = isMorph ? PAL.pink : (hitsNow ? PAL.red : PAL.thread);
+      ctx.lineWidth = (isMorph || hitsNow) ? 1.15 : 0.85;
+      ctx.globalAlpha = (isMorph || hitsNow) ? 0.92 : 0.48;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    if (L.pitched) {
+      L.steps.forEach((h) => {
+        const x = loomLeft + h.st * stepW + 1;
+        const w = Math.min(loomRight - x, Math.max(8, h.len * stepW - 3));
+        const sy = degY(h.deg) - 3.5;
+
+        if (isMorph) {
+          ctx.fillStyle = makeDither(ctx, PAL.pink, 0.65, 1.5, dpr);
+          ctx.fillRect(x, sy - 1, w, 9);
+          ctx.strokeStyle = PAL.pink;
+          ctx.lineWidth = 0.85;
+          ctx.strokeRect(x + 0.5, sy - 0.5, w - 1, 8);
+        } else {
+          ctx.fillStyle = h.fx ? PAL.red : (L.held ? PAL.bone : PAL.boneMid);
+          ctx.fillRect(x, sy, w, 6.5);
+        }
+
+        if (h.fx) {
+          ctx.fillStyle = PAL.red;
+          ctx.font = F.monoB;
+          ctx.textAlign = 'left';
+          ctx.fillText(h.fx, x, sy - 3);
+        }
+
+        if (h.st === playStep) {
+          ctx.beginPath();
+          ctx.moveTo(focalX, focalY);
+          ctx.lineTo(x, sy + 3);
+          ctx.strokeStyle = isMorph ? PAL.pink : PAL.red;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      });
+    } else {
+      const py = percTop + percRow * 14;
+      for (let st = 0; st < 16; st++) {
+        const hit = L.steps.find(h => h.st === st);
+        const x = loomLeft + st * stepW + 1;
+        ctx.fillStyle = hit ? (hit.fx ? PAL.red : PAL.boneMid) : PAL.dim;
+        ctx.fillRect(x, py, stepW - 4, 6.5);
+      }
+      percRow++;
+    }
+  });
+
+  // Focal dot
+  ctx.beginPath();
+  ctx.arc(focalX, focalY, 4.2, 0, Math.PI * 2);
+  ctx.fillStyle = PAL.red;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(focalX, focalY, 6.8, 0, Math.PI * 2);
+  ctx.strokeStyle = PAL.pink;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Tihai clickable ledger badge under last 4 steps
+  const tx1 = loomLeft + 12 * stepW;
+  const ty = percTop + 62;
+  ctx.beginPath();
+  ctx.moveTo(tx1, ty - 4); ctx.lineTo(tx1, ty); ctx.lineTo(loomRight, ty); ctx.lineTo(loomRight, ty - 4);
+  ctx.strokeStyle = tihaiOn ? PAL.pink : PAL.dim;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  drawLedgerTab(loomRight, ty + 15, tihaiOn ? 'tihai 3× → sam' : 'tihai off', {
+    active: tihaiOn, accent: 'pink', dither: true, align: 'right', id: 'tihai',
+    onClick: () => { tihaiOn = !tihaiOn; render(); }
+  }, PAL, F, dpr);
+
+  // ---- BOTTOM DECK: 5 Cross-section Knobs + Notched Action Stamps
+  const knobY = H - 70;
+  knobs.forEach((k, i) => {
+    k.x = 64 + i * 90;
+    k.y = knobY;
+    drawCrossKnob(k, PAL, F, dpr);
+  });
+
+  ctx.textAlign = 'right';
+  ctx.font = F.monoB;
+  ctx.fillStyle = PAL.pink;
+  ctx.fillText('chimera · piano_felt × rim_dry', W - 20, knobY - 12);
+  ctx.font = F.mono;
+  ctx.fillStyle = PAL.ash;
+  ctx.fillText('cross-synth · 0 ms rt latency', W - 20, knobY + 2);
+
+  const wSounds = drawActionStamp(W - 20, knobY + 30, 'New sounds', false, PAL, F, dpr, () => {
+    genPhrase((seed + 313) >>> 0); playStep = (playStep + 2) % 16; render();
+  });
+  drawActionStamp(W - 20 - wSounds - 8, knobY + 30, 'New phrase', true, PAL, F, dpr, () => {
+    genPhrase((seed + 131) >>> 0); playStep = (playStep + 3) % 16; render();
+  });
+
+  document.getElementById('capLeft').innerHTML =
+    '<strong>' + PAL.name + '</strong> · ' + F.name + ' · click tabs, keep 1–4, new phrase, or drag knobs.';
+}
+
+function hitKnob(mx, my) {
+  for (let i = 0; i < knobs.length; i++) {
+    if (Math.hypot(mx - knobs[i].x, my - knobs[i].y) <= knobs[i].r + 8) return i;
+  }
+  return -1;
+}
+function hitControl(mx, my) {
+  for (const b of hitBoxes) {
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) return b;
+  }
+  return null;
+}
+
+canvas.onpointerdown = (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const ctrl = hitControl(mx, my);
+  if (ctrl) { ctrl.onClick(); return; }
+  const ki = hitKnob(mx, my);
+  if (ki >= 0) { dragKnob = ki; dragStartY = my; dragStartVal = knobs[ki].val; canvas.setPointerCapture(e.pointerId); return; }
+  if (mx < 280 && my >= 66 && my < 66 + phrase.layers.length * 26) {
+    const idx = Math.floor((my - 66) / 26);
+    phrase.layers[idx].held = !phrase.layers[idx].held;
+    render(); return;
+  }
+  if (mx >= 342 && my >= 66 && my < 328) { playStep = (playStep + 1) % 16; render(); }
+};
+canvas.onpointermove = (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  if (dragKnob >= 0) {
+    knobs[dragKnob].val = Math.max(0, Math.min(1, dragStartVal + (dragStartY - my) / 110));
+    genPhrase(seed); render(); return;
+  }
+  if (hitKnob(mx, my) >= 0) canvas.style.cursor = 'ns-resize';
+  else if (hitControl(mx, my) || (mx < 280 && my >= 66 && my < 326)) canvas.style.cursor = 'pointer';
+  else canvas.style.cursor = 'default';
+};
+canvas.onpointerup = canvas.onpointercancel = () => { dragKnob = -1; };
+
+document.querySelectorAll('#palBtns button').forEach(b => {
+  b.onclick = () => { palKey = b.dataset.p; document.querySelectorAll('#palBtns button').forEach(x => x.setAttribute('aria-pressed', x === b)); render(); };
+});
+document.querySelectorAll('#fontBtns button').forEach(b => {
+  b.onclick = () => { fontKey = b.dataset.f; document.querySelectorAll('#fontBtns button').forEach(x => x.setAttribute('aria-pressed', x === b)); render(); };
+});
+window.addEventListener('resize', render);
+render();
+</script>
+</body>
+</html>
