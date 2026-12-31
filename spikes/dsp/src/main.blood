@@ -1,0 +1,34 @@
+/// Prints the measured numbers. `blood run --release src/main.blood`
+namespace spikes
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    say("FFT")?
+    for n in [512u64, 2048, 8192] {
+        let (pkg, plan) = fft_micros(n, 20)
+        let (split, round) = stereo_pack_error(n)
+        say("  $n: pkg/audio $pkg us, planned $plan us, error vs f64 DFT ${fft_error(n)}, pack split $split, round trip $round")?
+    }
+    say("Pitch: hz, clarity, drift over the clip, frames read")?
+    for ms in [50.0f64, 60.0, 80.0, 100.0, 150.0, 300.0] {
+        say("  $ms ms")?
+        say("    sine 110    ${show(read_pitch(make(.Sine, 110.0, ms)))}")?
+        say("    pluck 220   ${show(read_pitch(make(.Pluck, 220.0, ms)))}")?
+        say("    808 at 49   ${show(read_pitch(make(.Sub808, 49.0, ms)))}")?
+        say("    kick        ${show(read_pitch(make(.Kick, 0.0, ms)))}")?
+        say("    snare       ${show(read_pitch(make(.Snare, 0.0, ms)))}")?
+        say("    hat         ${show(read_pitch(make(.Hat, 0.0, ms)))}")?
+    }
+    say("  one detect at the longest window: ${yin_millis()} ms")?
+    let (wide, wide_hz) = worst_dropout(48000.0 / 8192.0, true)
+    let (thin, thin_hz) = worst_dropout(48000.0 / 8192.0, false)
+    say("Ghost mask: worst hole $wide dB at $wide_hz Hz, without the low-end minimum $thin dB at $thin_hz Hz")?
+    for gap in [70.67f64, 90.22, 111.73, 203.91] { say("  notes $gap cents apart separate above ${separation_hz(48000.0 / 8192.0, gap)} Hz")? }
+    say("Comb tuning error in cents: as the doc has it, then allowing for the DC blocker")?
+    for f0 in [55.0f64, 110.0, 220.0, 440.0, 880.0, 1760.0] {
+        say("  $f0 Hz: ${comb_error(f0, false, true, SR)} -> ${comb_error(f0, false, false, SR)}, hollow ${comb_error(f0, true, true, SR)} -> ${comb_error(f0, true, false, SR)}")?
+    }
+}
+
+fn show(r: Reading) -> str { "${r.hz} Hz, ${r.clarity}, ${r.drift_cents} c, ${r.frames}" }

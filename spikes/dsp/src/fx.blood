@@ -1,0 +1,179 @@
+/// Spike 3, the sound half: the jawari buzz and the tuned comb from section 4 of the research doc.
+/// Everything a sample passes through is marked as never allocating.
+namespace spikes
+
+// ---- Jawari: a curved bridge the string grazes on one side ----
+
+@derive(Copy)
+pub struct Bridge {
+    /// Where the string starts to touch, how soft the touch is, and how flat it ends up.
+    theta: f64 = 0.18
+    knee: f64 = 0.2
+    alpha: f64 = 0.85
+}
+
+pub fn Bridge.shape(b: Bridge, u: f64) -> f64 {
+    if u >= -b.theta { return u }
+    if u > -b.theta - b.knee {
+        let t = u + b.theta
+        return u + b.alpha / (2.0 * b.knee) * t * t
+    }
+    u - b.alpha * (u + b.theta) - b.alpha * b.knee / 2.0
+}
+
+/// The integral of `shape`, joined up so it has no step.
+pub fn Bridge.area(b: Bridge, u: f64) -> f64 {
+    if u >= -b.theta { return 0.5 * u * u }
+    if u > -b.theta - b.knee {
+        let t = u + b.theta
+        return 0.5 * u * u + b.alpha / (6.0 * b.knee) * t * t * t
+    }
+    let u0 = -b.theta - b.knee
+    let slope = b.alpha * b.theta + b.alpha * b.knee / 2.0
+    0.5 * (1.0 - b.alpha) * u * u - slope * u + 0.5 * b.alpha * u0 * u0 + slope * u0 - b.alpha * b.knee * b.knee / 6.0
+}
+
+pub struct Jawari {
+    bridge: Bridge
+    drive: f64
+    bias: f64
+    u1: f64
+    ap1: audio.AllpassStage
+    ap2: audio.AllpassStage
+    dc_r: f64
+    dc_x: f64
+    dc_y: f64
+}
+
+/// `z` 0..1 is how much buzz.
+pub fn Jawari.new(z: f64, sr: f64) -> Jawari {
+    let bias = 0.05 + 0.1 * z
+    Jawari {
+        bridge: Bridge {}
+        drive: 1.0 + 2.5 * z
+        bias
+        u1: bias
+        ap1: audio.AllpassStage { a: 0.42 }
+        ap2: audio.AllpassStage { a: -0.32 }
+        dc_r: std.f64.exp(-2.0 * PI * 12.0 / sr)
+        dc_x: 0.0
+        dc_y: 0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Jawari.step(mut j: Jawari, x: f32) -> f32 {
+    let u = j.drive * x.to_f64() + j.bias
+    let du = u - j.u1
+    let shaped = if du.abs() > 0.00001 {
+        (j.bridge.area(u) - j.bridge.area(j.u1)) / du
+    } else {
+        j.bridge.shape(0.5 * (u + j.u1))
+    }
+    j.u1 = u
+    let y = j.ap2.step(j.ap1.step((shaped - j.bridge.shape(j.bias)).to_f32())).to_f64()
+    let d = y - j.dc_x + j.dc_r * j.dc_y
+    j.dc_x = y
+    j.dc_y = if d.abs() < 1.0e-18 { 0.0 } else { d }
+    audio.tanh7(audio.clamp_f32((d / j.drive).to_f32(), -3.0, 3.0))
+}
+
+// ---- Comb: a delay line fed back on itself, tuned to a note ----
+
+pub const COMB_CAP: u64 = 8192
+
+pub struct Comb {
+    ring: Vec<f32>
+    head: u64
+    delay: f32
+    gain: f32
+    damp: f32
+    lp: f32
+    dc_r: f32
+    dc_x: f32
+    dc_y: f32
+}
+
+/// Size and angle of 1 - c * exp(-iw).
+fn one_minus(c: f64, sin: f64, cos: f64) -> (f64, f64) {
+    let re = 1.0 - c * cos
+    let im = c * sin
+    (std.f64.sqrt(re * re + im * im), std.f64.atan2(im, re))
+}
+
+/// `hollow` feeds back upside down, which leaves only odd harmonics and halves the delay. `as_written`
+/// uses the research doc's delay, which allows for the damping filter but not the DC blocker.
+pub fn Comb.new(f0: f64, t60: f64, damp: f64, hollow: bool, as_written: bool, sr: f64) -> Comb {
+    let w = 2.0 * PI * f0 / sr
+    let sin = std.f64.sin(w)
+    let cos = std.f64.cos(w)
+    let dc_r = std.f64.exp(-2.0 * PI * 25.0 / sr)
+    let turn = if hollow { PI } else { 2.0 * PI }
+    let loops = if hollow { 2.0 * f0 } else { f0 }
+    let g = std.num.min(0.96, std.f64.pow(10.0, -3.0 / (loops * t60)))
+    let delay = (turn - std.f64.atan(damp * sin / (1.0 - damp * cos))) / w
+    if !as_written {
+        // Solve for the delay that puts the loop's own ringing exactly on f0. Both filters shift the phase,
+        // and a dying note sees them slightly differently from a steady one, so `r` follows the decay.
+        let r: f64 = 1.0
+        for _ in 0..12u64 {
+            let (dl, pl) = one_minus(damp * r, sin, cos)
+            let (dn, pn) = one_minus(r, sin, cos)
+            let (dr, pr) = one_minus(dc_r * r, sin, cos)
+            delay = (turn - pl + pn - pr) / w
+            r = std.f64.exp(-std.f64.ln(g * (1.0 - damp) * dn / (dl * dr)) / delay)
+        }
+    }
+    Comb {
+        ring: Vec.filled(COMB_CAP, 0.0)
+        head: 0
+        delay: std.num.clamp(delay, 2.0, COMB_CAP.to_f64() - 4.0).to_f32()
+        gain: (if hollow { -g } else { g }).to_f32()
+        damp: damp.to_f32()
+        lp: 0.0
+        dc_r: dc_r.to_f32()
+        dc_x: 0.0
+        dc_y: 0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Comb.step(mut c: Comb, x: f32) -> f32 {
+    let tap = audio.hermite_tap(c.ring, 0, COMB_CAP, c.head, c.delay)
+    c.lp = audio.denorm_guard(tap + c.damp * (c.lp - tap))
+    let d = c.lp - c.dc_x + c.dc_r * c.dc_y
+    c.dc_x = c.lp
+    c.dc_y = audio.denorm_guard(d)
+    let y = audio.denorm_guard(x + audio.tanh7(audio.clamp_f32(c.gain * d, -3.0, 3.0)))
+    c.ring[c.head] = y
+    c.head = (c.head + 1) & (COMB_CAP - 1)
+    y
+}
+
+/// The ringing pitch's error in cents: the phase drift of `f0` between two windowed stretches.
+pub fn comb_error(f0: f64, hollow: bool, as_written: bool, sr: f64) -> f64 {
+    let c = Comb.new(f0, 4.0, 0.2, hollow, as_written, sr)
+    let len = (sr * 0.12).to_u64()
+    let gap = (sr * 0.02).to_u64()
+    let x: Vec<f32> = Vec.with_capacity(len + gap + 2000)
+    for i in 0..(len + gap + 2000) { x.push(c.step(if i == 0 { 0.1 } else { 0.0 })) }
+    let at = 2000u64
+    let a = phase_at(x[at..(at + len)], at, f0, sr)
+    let b = phase_at(x[(at + gap)..(at + gap + len)], at + gap, f0, sr)
+    let d = b - a
+    d -= 2.0 * PI * std.f64.round(d / (2.0 * PI))
+    cents(f0 + d / (2.0 * PI * gap.to_f64() / sr), f0)
+}
+
+/// Phase of `f0` in a stretch of sound, against a reference that starts at sample zero.
+fn phase_at(x: [f32], from: u64, f0: f64, sr: f64) -> f64 {
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..x.len() {
+        let w = 0.5 - 0.5 * std.f64.cos(2.0 * PI * i.to_f64() / x.len().to_f64())
+        let a = 2.0 * PI * f0 * (from + i).to_f64() / sr
+        re += w * x[i].to_f64() * std.f64.cos(a)
+        im -= w * x[i].to_f64() * std.f64.sin(a)
+    }
+    std.f64.atan2(im, re)
+}

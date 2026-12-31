@@ -1,0 +1,311 @@
+/// Spike 2 data, generated once from `~/Code/sound-design/site/data/shruti.js`. Every note is a
+/// just ratio above Sa. `used` marks the notes the raag really sings; the .scl files list all twelve.
+namespace spikes
+
+@derive(Copy)
+pub struct Swara {
+    num: u32
+    den: u32
+    /// The source page's own cents, to check the ratio against.
+    cents: f64
+    used: bool
+}
+
+pub struct Raag {
+    name: str
+    notes: Vec<Swara>
+}
+
+pub fn raags() -> Vec<Raag> {
+    [
+        Raag {
+            name: "Yaman"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: false },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: false },
+                Swara { num: 45, den: 32, cents: 590.22, used: true },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 9, den: 5, cents: 1017.6, used: false },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+        Raag {
+            name: "Bhairav"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 256, den: 243, cents: 90.22, used: true },
+                Swara { num: 9, den: 8, cents: 203.91, used: false },
+                Swara { num: 6, den: 5, cents: 315.64, used: false },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 128, den: 81, cents: 792.18, used: true },
+                Swara { num: 5, den: 3, cents: 884.36, used: false },
+                Swara { num: 9, den: 5, cents: 1017.6, used: false },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+        Raag {
+            name: "Miyan ki Todi"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 256, den: 243, cents: 90.22, used: true },
+                Swara { num: 9, den: 8, cents: 203.91, used: false },
+                Swara { num: 32, den: 27, cents: 294.13, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: false },
+                Swara { num: 4, den: 3, cents: 498.04, used: false },
+                Swara { num: 45, den: 32, cents: 590.22, used: true },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 128, den: 81, cents: 792.18, used: true },
+                Swara { num: 5, den: 3, cents: 884.36, used: false },
+                Swara { num: 9, den: 5, cents: 1017.6, used: false },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+        Raag {
+            name: "Darbari Kanada"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 32, den: 27, cents: 294.13, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: false },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 128, den: 81, cents: 792.18, used: true },
+                Swara { num: 5, den: 3, cents: 884.36, used: false },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: false },
+            ]
+        },
+        Raag {
+            name: "Kafi"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: false },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: false },
+            ]
+        },
+        Raag {
+            name: "Bhimpalasi"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: false },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: false },
+            ]
+        },
+        Raag {
+            name: "Bhupali"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: false },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: false },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 9, den: 5, cents: 1017.6, used: false },
+                Swara { num: 15, den: 8, cents: 1088.27, used: false },
+            ]
+        },
+        Raag {
+            name: "Tilak Kamod"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: false },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 16, den: 9, cents: 996.09, used: false },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+        Raag {
+            name: "Des"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: false },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+        Raag {
+            name: "Khamaj"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: false },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+        Raag {
+            name: "Bhairavi"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: true },
+                Swara { num: 9, den: 8, cents: 203.91, used: false },
+                Swara { num: 6, den: 5, cents: 315.64, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: false },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: true },
+                Swara { num: 5, den: 3, cents: 884.36, used: false },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: false },
+            ]
+        },
+        Raag {
+            name: "Bageshri"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: false },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: false },
+            ]
+        },
+        Raag {
+            name: "Malkauns"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: false },
+                Swara { num: 6, den: 5, cents: 315.64, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: false },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: false },
+                Swara { num: 8, den: 5, cents: 813.69, used: true },
+                Swara { num: 5, den: 3, cents: 884.36, used: false },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: false },
+            ]
+        },
+        Raag {
+            name: "Marwa"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: true },
+                Swara { num: 9, den: 8, cents: 203.91, used: false },
+                Swara { num: 6, den: 5, cents: 315.64, used: false },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: false },
+                Swara { num: 64, den: 45, cents: 609.78, used: true },
+                Swara { num: 3, den: 2, cents: 701.96, used: false },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 9, den: 5, cents: 1017.6, used: false },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+        Raag {
+            name: "Jog"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: false },
+                Swara { num: 9, den: 8, cents: 203.91, used: false },
+                Swara { num: 6, den: 5, cents: 315.64, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: false },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: false },
+                Swara { num: 5, den: 3, cents: 884.36, used: false },
+                Swara { num: 16, den: 9, cents: 996.09, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: false },
+            ]
+        },
+        Raag {
+            name: "Puriya Dhanashree"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: true },
+                Swara { num: 9, den: 8, cents: 203.91, used: false },
+                Swara { num: 6, den: 5, cents: 315.64, used: false },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: false },
+                Swara { num: 45, den: 32, cents: 590.22, used: true },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: true },
+                Swara { num: 5, den: 3, cents: 884.36, used: false },
+                Swara { num: 9, den: 5, cents: 1017.6, used: false },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+        Raag {
+            name: "Hindustani 12 (all notes)"
+            notes: [
+                Swara { num: 1, den: 1, cents: 0.0, used: true },
+                Swara { num: 16, den: 15, cents: 111.73, used: true },
+                Swara { num: 9, den: 8, cents: 203.91, used: true },
+                Swara { num: 6, den: 5, cents: 315.64, used: true },
+                Swara { num: 5, den: 4, cents: 386.31, used: true },
+                Swara { num: 4, den: 3, cents: 498.04, used: true },
+                Swara { num: 45, den: 32, cents: 590.22, used: true },
+                Swara { num: 3, den: 2, cents: 701.96, used: true },
+                Swara { num: 8, den: 5, cents: 813.69, used: true },
+                Swara { num: 5, den: 3, cents: 884.36, used: true },
+                Swara { num: 9, den: 5, cents: 1017.6, used: true },
+                Swara { num: 15, den: 8, cents: 1088.27, used: true },
+            ]
+        },
+    ]
+}

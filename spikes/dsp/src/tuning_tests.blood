@@ -1,0 +1,75 @@
+namespace spikes
+
+test "every raag ratio matches its cents, and no unused note is ever chosen" {
+    let all = raags()
+    assert all.len() == 17
+    for r in all {
+        assert r.notes.len() == 12
+        for s in r.notes { assert (1200.0 * std.f64.log2(s.ratio()) - s.cents).abs() < 0.006 }
+        // Sweep two octaves in 7-cent steps: the result must be exactly a used note.
+        for i in 0..343u64 {
+            let hz = 146.83 * std.f64.exp2((i.to_f64() * 7.0 - 1200.0) / 1200.0)
+            for g in [0.0f64, 0.5, 1.0] {
+                let landed = cents(hz * r.snap(hz, 146.83, g), 146.83)
+                let ok = false
+                for s in r.notes {
+                    if !s.used { continue }
+                    let d = landed - 1200.0 * std.f64.log2(s.ratio())
+                    if (d - 1200.0 * std.f64.round(d / 1200.0)).abs() < 0.000001 { ok = true }
+                }
+                assert ok
+            }
+        }
+    }
+}
+
+test "only Malkauns and Marwa have no Pa" {
+    for r in raags() {
+        assert r.has_pa() == !(r.name == "Malkauns" || r.name == "Marwa")
+        // A clip already on Pa must move off it in those two.
+        if !r.has_pa() { assert (r.snap(150.0, 100.0, 0.0) - 1.0).abs() > 0.01 }
+    }
+}
+
+test "steady notes read within 5 cents at every length the tiers accept" {
+    for ms in [50.0f64, 100.0, 200.0, 300.0] {
+        for hz in [110.0f64, 220.0, 440.0] {
+            let s = read_pitch(make(.Sine, hz, ms))
+            assert s.clarity > 0.72
+            assert cents(s.hz, hz).abs() < 5.0
+            let p = read_pitch(make(.Pluck, hz, ms))
+            assert p.clarity > 0.72
+            assert cents(p.hz, hz).abs() < 5.0
+        }
+    }
+}
+
+test "noise is not a note" {
+    for ms in [50.0f64, 100.0, 200.0, 300.0] {
+        assert read_pitch(make(.Hat, 0.0, ms)).clarity < 0.72
+        assert read_pitch(make(.Snare, 0.0, ms)).clarity < 0.72
+    }
+}
+
+test "no raag note falls between bins of the Ghost mask" {
+    // 48 kHz with 8192 points, 44.1 kHz with 8192, 96 kHz with 16384.
+    for bin in [48000.0f64 / 8192.0, 44100.0 / 8192.0, 96000.0 / 16384.0] {
+        let (db, _) = worst_dropout(bin, true)
+        assert db > -1.6
+    }
+    let (narrow, _) = worst_dropout(48000.0 / 8192.0, false)
+    assert narrow < -10.0
+}
+
+test "an 808 below the window's range reads as nothing, never as a wrong note" {
+    for ms in [50.0f64, 80.0, 90.0, 100.0, 110.0, 150.0, 300.0] {
+        for hz in [36.7f64, 41.2, 49.0, 55.0] {
+            let r = read_pitch(make(.Sub808, hz, ms))
+            assert r.frames == 0 || cents(r.hz, hz).abs() < 40.0
+        }
+    }
+}
+
+test "a kick that keeps falling is caught by its drift" {
+    for ms in [50.0f64, 100.0, 200.0, 300.0] { assert read_pitch(make(.Kick, 0.0, ms)).drift_cents > 90.0 }
+}

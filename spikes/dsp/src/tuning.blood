@@ -1,0 +1,188 @@
+/// Spike 2: pitch detection on short sounds, raag snapping, and the Ghost bed's frequency mask.
+namespace spikes
+
+pub const SR: f64 = 48000.0
+
+/// Test sounds. Each one starts at its attack.
+pub enum Sound {
+    Sine
+    Pluck
+    Sub808
+    Kick
+    Snare
+    Hat
+}
+
+fn sample_at(kind: Sound, t: f64, hz: f64, n: f64) -> f64 {
+    let w = 2.0 * PI * t
+    match kind {
+        .Sine => 0.5 * std.f64.sin(w * hz)
+        .Pluck => {
+            // Eight harmonics, the higher ones dying first.
+            let y: f64 = 0.0
+            for h in 1..9u64 {
+                let k = h.to_f64()
+                y += std.f64.exp(-t * (4.0 + 3.0 * k)) / k * std.f64.sin(w * hz * k)
+            }
+            0.4 * y
+        }
+        // Pitch falls onto the note with a 12 ms time constant, from an octave above.
+        .Sub808 => 0.7 * std.f64.exp(-t * 3.0) * std.f64.sin(2.0 * PI * (hz * t + hz * 0.012 * (1.0 - std.f64.exp(-t / 0.012))))
+        // Pitch keeps falling for the whole hit: 160 Hz towards 45 Hz.
+        .Kick => 0.8 * std.f64.exp(-t * 14.0) * std.f64.sin(2.0 * PI * (45.0 * t + 115.0 * 0.045 * (1.0 - std.f64.exp(-t / 0.045))))
+        .Snare => 0.5 * std.f64.exp(-t * 22.0) * std.f64.sin(w * 185.0) + 0.45 * std.f64.exp(-t * 16.0) * n
+        .Hat => 0.5 * std.f64.exp(-t * 30.0) * n
+    }
+}
+
+pub fn make(kind: Sound, hz: f64, ms: f64) -> Vec<f32> {
+    let n = (SR * ms / 1000.0).to_u64()
+    let seed: u64 = 99
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        v.push(sample_at(kind, i.to_f64() / SR, hz, audio.rng_bipolar(mut seed).to_f64()).to_f32())
+    }
+    v
+}
+
+@derive(Copy)
+pub struct Reading {
+    /// 0 when nothing was found.
+    hz: f64
+    clarity: f64
+    /// How far the first frame's pitch is above the last one's.
+    drift_cents: f64
+    frames: u64
+}
+
+pub fn cents(a: f64, b: f64) -> f64 { 1200.0 * std.f64.log2(a / b) }
+
+/// The research doc's section 3.2: skip the attack, pick a window that fits, read up to five frames,
+/// keep the clearest. (The full engine takes a weighted median; the clearest frame shows the same limits.)
+pub fn read_pitch(x: [f32]) -> Reading {
+    let dur = x.len().to_f64() / SR
+    let skip = if dur < 0.06 { 0.008 } else { std.num.clamp(0.15 * dur, 0.015, 0.030) }
+    let from = (skip * SR).to_u64()
+    let none = Reading { hz: 0.0, clarity: 0.0, drift_cents: 0.0, frames: 0 }
+    if x.len() <= from { return none }
+    let avail = x.len() - from
+    let ms = avail.to_f64() / SR * 1000.0
+    if ms < 35.0 { return none }
+    let (lo, win) = if ms >= 120.0 { (32.7f64, 2048u64) } else if ms >= 70.0 { (55.0f64, 1024u64) } else { (80.0f64, 768u64) }
+    let d = audio.YinDetector.new(48000, lo.to_f32(), 2000.0, win)
+    d.threshold = 0.25
+    let span = d.span()
+    if avail < span { return none }
+    let step = (avail - span) / 4
+    let best = none
+    let first: f64 = 0.0
+    let last: f64 = 0.0
+    for f in 0..5u64 {
+        let at = from + f * step
+        if d.detect(x[at..(at + span)]) is .Some(p) {
+            let hz = p.hz.to_f64()
+            // A note below the window's range comes back as the range's lowest note, sure of itself. The other
+            // frames are then the attack's falling pitch, so the whole reading goes.
+            if hz < lo * 1.03 { return none }
+            if first == 0.0 { first = hz }
+            last = hz
+            best.frames += 1
+            if p.clarity.to_f64() > best.clarity {
+                best.clarity = p.clarity.to_f64()
+                best.hz = hz
+            }
+        }
+    }
+    if best.frames > 0 { best.drift_cents = cents(first, last) }
+    best
+}
+
+/// Milliseconds for one `detect` with the longest window.
+pub fn yin_millis() -> f64 needs { std.sys.Clock } {
+    let x = make(.Pluck, 110.0, 200.0)
+    let d = audio.YinDetector.new(48000, 32.7, 2000.0, 2048)
+    let best: f64 = 1.0e18
+    for _ in 0..20u64 {
+        let t = std.sys.Clock.now()
+        let r = d.detect(x[0..d.span()])
+        let took = (std.sys.Clock.now() - t).to_f64() / 1.0e6
+        if r.is_some() { best = std.num.min(best, took) }
+    }
+    best
+}
+
+pub fn Swara.ratio(s: Swara) -> f64 { s.num.to_f64() / s.den.to_f64() }
+
+pub fn Raag.has_pa(r: Raag) -> bool {
+    for s in r.notes { if s.used && s.num == 3 && s.den == 2 { return true } }
+    false
+}
+
+/// The note to land on for a detected pitch, as a playback ratio. `gravity` 0..1 pulls towards Sa and Pa,
+/// or Ma when the raag has no Pa.
+pub fn Raag.snap(r: Raag, hz: f64, sa: f64, gravity: f64) -> f64 {
+    let rel = cents(hz, sa)
+    let folded = rel - 1200.0 * std.f64.floor(rel / 1200.0)
+    let best_cost: f64 = 1.0e18
+    let best_move: f64 = 0.0
+    for s in r.notes {
+        if !s.used { continue }
+        let c = 1200.0 * std.f64.log2(s.ratio())
+        let d = c - folded
+        if d > 600.0 { d -= 1200.0 }
+        if d < -600.0 { d += 1200.0 }
+        let bias = if s.num == s.den { 180.0 } else if s.num == 3 && s.den == 2 { 110.0 } else if !r.has_pa() && s.num == 4 && s.den == 3 { 65.0 } else { 0.0 }
+        let cost = d.abs() - gravity * bias
+        if cost < best_cost {
+            best_cost = cost
+            best_move = d
+        }
+    }
+    std.f64.exp2(best_move / 1200.0)
+}
+
+/// Width of a note's bump in the Ghost mask, from section 2.3. `wide` turns on the low-end minimum.
+pub fn mask_sigma(f: f64, bin: f64, wide: bool) -> f64 {
+    let erb = 24.7 * (4.37 * f / 1000.0 + 1.0)
+    let s = std.num.min(f * (std.f64.exp2(35.0 / 1200.0) - 1.0), 0.35 * erb)
+    if wide { std.num.max(s, 0.85 * bin) } else { s }
+}
+
+/// The deepest hole, in dB, that any raag note from 45 Hz to 10 kHz falls into because no FFT bin sits
+/// on it. All raags, Sa on all twelve keys. Returns (dB, Hz).
+pub fn worst_dropout(bin: f64, wide: bool) -> (f64, f64) {
+    let worst: f64 = 0.0
+    let at: f64 = 0.0
+    for r in raags() {
+        for key in 0..12u64 {
+            let sa = 32.703195662574829 * std.f64.exp2(key.to_f64() / 12.0)
+            for s in r.notes {
+                if !s.used { continue }
+                for oct in 0..9u64 {
+                    let f = sa * s.ratio() * std.f64.exp2(oct.to_f64())
+                    if f < 45.0 || f > 10000.0 { continue }
+                    let miss = (f / bin - std.f64.round(f / bin)).abs() * bin
+                    let sg = mask_sigma(f, bin, wide)
+                    let db = -miss * miss / (2.0 * sg * sg) * 8.685889638
+                    if db < worst {
+                        worst = db
+                        at = f
+                    }
+                }
+            }
+        }
+    }
+    (worst, at)
+}
+
+/// Lowest frequency where two notes `gap` cents apart still have a dip of 3 dB between their bumps.
+pub fn separation_hz(bin: f64, gap: f64) -> f64 {
+    let f: f64 = 45.0
+    while f < 10000.0 {
+        let half = f * (std.f64.exp2(gap / 1200.0) - 1.0) / 2.0
+        let sg = mask_sigma(f, bin, true)
+        if half * half / (2.0 * sg * sg) * 8.685889638 >= 3.0 { return f }
+        f += 0.5
+    }
+    f
+}

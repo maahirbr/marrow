@@ -1,0 +1,179 @@
+/// Spike 1: what `pkg/audio`'s FFT really does, and what it costs on this Mac.
+namespace spikes
+
+pub const PI: f64 = 3.141592653589793
+
+/// Repeatable white noise in -1..1.
+pub fn noise(n: u64, seed: u64) -> Vec<f32> {
+    let s = seed
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(audio.rng_bipolar(mut s)) }
+    v
+}
+
+pub fn max_diff(a: [f32], b: [f32]) -> f64 {
+    let m: f64 = 0.0
+    for i in 0..a.len() { m = std.num.max(m, (a[i].to_f64() - b[i].to_f64()).abs()) }
+    m
+}
+
+/// Largest error against a plain f64 DFT over 64 spread bins, relative to the largest bin.
+pub fn fft_error(n: u64) -> f64 {
+    let x = noise(n, 7)
+    let re = x.clone()
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    audio.fft_radix2_inplace(mut re, mut im, n)
+    let worst: f64 = 0.0
+    let peak: f64 = 0.0
+    for b in 0..64u64 {
+        let k = b * (n / 2) / 64
+        let sr: f64 = 0.0
+        let si: f64 = 0.0
+        for i in 0..n {
+            let a = -2.0 * PI * ((k * i) % n).to_f64() / n.to_f64()
+            sr += x[i].to_f64() * std.f64.cos(a)
+            si += x[i].to_f64() * std.f64.sin(a)
+        }
+        let dr = sr - re[k].to_f64()
+        let di = si - im[k].to_f64()
+        worst = std.num.max(worst, std.f64.sqrt(dr * dr + di * di))
+        peak = std.num.max(peak, std.f64.sqrt(sr * sr + si * si))
+    }
+    worst / peak
+}
+
+/// Two real channels through one complex FFT, split, joined again and inverted.
+/// Returns (worst split error against separate FFTs, worst round-trip sample error).
+pub fn stereo_pack_error(n: u64) -> (f64, f64) {
+    let l = noise(n, 11)
+    let r = noise(n, 12)
+    let lr = l.clone()
+    let li: Vec<f32> = Vec.filled(n, 0.0)
+    let rr = r.clone()
+    let ri: Vec<f32> = Vec.filled(n, 0.0)
+    audio.fft_radix2_inplace(mut lr, mut li, n)
+    audio.fft_radix2_inplace(mut rr, mut ri, n)
+    let zr = l.clone()
+    let zi = r.clone()
+    audio.fft_radix2_inplace(mut zr, mut zi, n)
+    let split: f64 = 0.0
+    let yr: Vec<f32> = Vec.filled(n, 0.0)
+    let yi: Vec<f32> = Vec.filled(n, 0.0)
+    for k in 0..(n / 2 + 1) {
+        let j = (n - k) % n
+        let xlr = 0.5 * (zr[k] + zr[j])
+        let xli = 0.5 * (zi[k] - zi[j])
+        let xrr = 0.5 * (zi[k] + zi[j])
+        let xri = 0.5 * (zr[j] - zr[k])
+        for d in [xlr - lr[k], xli - li[k], xrr - rr[k], xri - ri[k]] {
+            split = std.num.max(split, d.to_f64().abs())
+        }
+        yr[k] = xlr - xri
+        yi[k] = xli + xrr
+        yr[j] = xlr + xri
+        yi[j] = xrr - xli
+    }
+    audio.ifft_radix2_inplace(mut yr, mut yi, n)
+    (split, std.num.max(max_diff(yr, l), max_diff(yi, r)))
+}
+
+/// The fallback: the same radix-2 FFT with its twiddles worked out once.
+pub struct Plan {
+    n: u64
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+pub fn Plan.new(n: u64) -> Plan {
+    let c: Vec<f32> = Vec.with_capacity(n)
+    let s: Vec<f32> = Vec.with_capacity(n)
+    // One run of twiddles per stage, laid end to end: half = 1, 2, 4 ... n/2.
+    let half: u64 = 1
+    while half < n {
+        for k in 0..half {
+            let a = -PI * k.to_f64() / half.to_f64()
+            c.push(std.f64.cos(a).to_f32())
+            s.push(std.f64.sin(a).to_f32())
+        }
+        half = half * 2
+    }
+    Plan { n, cos: c, sin: s }
+}
+
+pub fn Plan.forward(p: Plan, mut re: [f32], mut im: [f32]) {
+    let n = p.n
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j | bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let half: u64 = 1
+    while half < n {
+        let tw = half - 1
+        let base: u64 = 0
+        while base < n {
+            for k in 0..half {
+                let wr = p.cos[tw + k]
+                let wi = p.sin[tw + k]
+                let a = base + k
+                let b = a + half
+                let xr = re[b] * wr - im[b] * wi
+                let xi = re[b] * wi + im[b] * wr
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] = re[a] + xr
+                im[a] = im[a] + xi
+            }
+            base += half * 2
+        }
+        half = half * 2
+    }
+}
+
+/// Microseconds for one transform, the best of `rounds` batches of 100: (pkg/audio, Plan).
+pub fn fft_micros(n: u64, rounds: u64) -> (f64, f64) needs { std.sys.Clock } {
+    let src = noise(n, 3)
+    let zero: Vec<f32> = Vec.filled(n, 0.0)
+    let re = src.clone()
+    let im = zero.clone()
+    let plan = Plan.new(n)
+    let best_pkg: f64 = 1.0e18
+    let best_plan: f64 = 1.0e18
+    for _ in 0..rounds {
+        let t0 = std.sys.Clock.now()
+        for _ in 0..50u64 {
+            audio.fft_radix2_inplace(mut re, mut im, n)
+            audio.ifft_radix2_inplace(mut re, mut im, n)
+        }
+        let t1 = std.sys.Clock.now()
+        best_pkg = std.num.min(best_pkg, (t1 - t0).to_f64() / 100000.0)
+        let t2: u64 = 0
+        for _ in 0..100u64 {
+            for i in 0..n {
+                re[i] = src[i]
+                im[i] = 0.0
+            }
+            let a = std.sys.Clock.now()
+            plan.forward(mut re.items.slice_mut(0, n), mut im.items.slice_mut(0, n))
+            t2 += std.sys.Clock.now() - a
+        }
+        best_plan = std.num.min(best_plan, t2.to_f64() / 100000.0)
+        for i in 0..n {
+            re[i] = src[i]
+            im[i] = 0.0
+        }
+    }
+    (best_pkg, best_plan)
+}

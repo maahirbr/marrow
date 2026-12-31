@@ -178,6 +178,7 @@ All Step-FX and snapshot reads run inside `@budget(max_heap_allocs: 0)` `marrow_
 
 ### 4.2 Step-FX `c` — Metallic Comb / Formant Ping
 - Fractional delay via `audio.hermite_tap` (`cap = 4096` @ 48 kHz, `8192` @ 192 kHz) tuned to active Raag swara `f0`, compensating for 1-pole loop lowpass phase delay `τ_lp(ω0) = (1/ω0)·atan(a·sin(ω0)/(1 - a·cos(ω0)))`:
+  **Wrong as written: rings up to 200 cents sharp. Use the solver in section 5.1.**
   - Positive feedback (`g > 0`, tube/tanpura): `D = sr/f0 - τ_lp(ω0)`
   - Negative feedback (`g < 0`, hollow metallic gong): `D = sr/(2·f0) - τ_lp(ω0)`
   Smooth delay changes with 3–8 ms slew (`audio.tau_ms_coeff`).
@@ -193,7 +194,7 @@ Upgrades the draft epoch-ring design in `ARCHITECTURE.md` to eliminate two real 
 - **State:** One `_Atomic(MarrowSnapNode *) g_active_snap` (worker publishes with `release`), two `_Atomic(MarrowSnapNode *) g_hp[2]` hazard pins (RT pins active slot `g_hp[hp_active_idx]` and fade-out slot `g_hp[hp_active_idx ^ 1]` with `seq_cst`), and a worker-only `g_retired_head` intrusive list.
 - **Fast path (99.9% of blocks):** 1 `acquire` load of `g_active_snap == rt->cur_snap` — zero fences, zero retries, wait-free.
 - **Swap path (on New Phrase / New Sounds / Keep 1–4):** Never adopt a 3rd snapshot while `xfade_rem > 0`. Pin `cand` into `g_hp[next_idx]` (`seq_cst`), re-verify `g_active_snap == cand` (bounded to 2 retries → strictly wait-free), then run a **10 ms equal-power crossfade** (`g_out = fast_sin01(0.25·(1-u))`, `g_in = fast_sin01(0.25·u)`). Release old pin once `xfade_rem == 0`.
-- **Worker GC (`marrow_gc_retired`):** After swapping `g_active_snap` and issuing one `seq_cst` fence, sweep `g_retired_head` and free every node where `node != g_active_snap && node != g_hp[0] && node != g_hp[1]`. Peak live snapshots **never exceed 3**, even if the DAW is paused indefinitely. On `clap_deactivate` / `AudioOutputUnitStop`, clear `g_hp[0..1]` and drain `g_retired_head`.
+- **Worker GC (`marrow_gc_retired`):** After swapping `g_active_snap` and issuing one `seq_cst` fence, sweep `g_retired_head` and free every node where `node != g_active_snap && node != g_hp[0] && node != g_hp[1]`. Peak live snapshots **never exceed 3 after a sweep (4 while building, see 5.1)**, even if the DAW is paused indefinitely. On `clap_deactivate` / `AudioOutputUnitStop`, clear `g_hp[0..1]` and drain `g_retired_head`.
 - *(Continuous `MarrowParams` knob drags keep the simpler 3-slot atomic copy exchange from `achudio-mini/native/bridge.m`.)*
 
 ---
@@ -204,6 +205,35 @@ Before writing full M1–M3 modules, run these three small, fast `blood test` / 
 1. **Blood `pkg/audio` FFT & Window Audit:** Verify `audio.fft_radix2_inplace` / `ifft_radix2_inplace` scaling (`1/N` vs unscaled), whether `audio.hann_window(N)` is periodic or symmetric, round-trip accuracy of 2-real-in-1-complex stereo packing, and wall-clock time of 100× `2048`-pt and `8192`-pt transforms on this Mac (decides immediately whether `pkg/audio` FFT meets the 10–30 ms budget or needs a 60-line precomputed-twiddle FFT).
 2. **`YinDetector` + Raag `.scl` Calibration Spike:** Verify `audio.YinDetector.detect` `clarity`/`threshold` mapping on 50–300 ms synthetic sine, pluck, 808, and snare clips; confirm `Malkauns`/`Marwa` missing-`Pa` and `u:true` active-swara masking produce exact just-intonation ratios with zero bass-bin dropout in the Ghost mask.
 3. **2-Hazard-Pointer TSan & Step-FX Stability Spike:** Run a 10,000-swap + paused-RT C/TSan stress test confirming 0 data races, 0 leaks, and peak live snapshots `≤ 3`; run `blood test` impulse/overload sweeps (`+24 dBFS`) on Jawari ADAA1 and Comb `c` confirming `all_finite` and `±1 cent` tuning accuracy.
+
+### 5.1 Results (31 Dec 2026, M5 Pro, Blood 0.0.25)
+
+Code and tests: `spikes/dsp/`. **Where this section disagrees with sections 1 to 4, this section wins.** Sounds were synthetic, so real samples still need checking in M1.
+
+**Spike 1, FFT: correct, but use our own planned version.**
+- Forward is unscaled with `exp(-iwn)`, inverse divides by `N`. `hann_window` is periodic, and its squares sum to 1.5 at 75% overlap. Error against an f64 DFT is about 4e-7. Two-real-in-one-complex packing round-trips within 2e-6.
+- `pkg/audio` works out its twiddles again on every call. `Plan` in `spikes/dsp/src/fft.blood` does it once and is about twice as fast:
+
+| Points | `pkg/audio` | `Plan` |
+|---|---|---|
+| 512 | 11 us | 5 us |
+| 2048 | 49 us | 26 us |
+| 8192 | 223 to 250 us | 116 to 143 us |
+
+- Estimate from those times, FFTs only: cross-synthesis of 1.0 s takes about 39 ms with `pkg/audio` and 20 ms with `Plan`. The 2-bar Ghost bed takes about 21 to 23 ms and 11 to 13 ms.
+
+**Spike 2, pitch and raags: works, with one trap.**
+- Sine and pluck read within 5 cents from 50 to 300 ms with clarity above 0.99. Snare and hat return nothing. All 17 raags match their ratios, and snapping never lands on an unused note, including Pa in Malkauns and Marwa.
+- **TRAP:** a note below the window's `min_hz` comes back as `min_hz` itself, looking certain. A 49 Hz 808 lasting 100 ms read as 55.01 Hz with clarity 0.95 and no drift, so it passed every gate in section 3.2. Throw the whole reading away if any frame is under `1.03 * min_hz`.
+- A kick has clarity above 0.9 too. Only its drift gives it away, so the drift gate must stay.
+- One `detect` at the longest window takes 3.6 ms, so five frames take 18 ms per long slice, about 90 s for 5,000 long samples. M1 should run the low tier on a downsampled copy.
+- Ghost mask: the deepest hole is -1.5 dB (-28 dB without the low-end minimum), as predicted. Notes 70.67 cents apart only separate above about 200 Hz, and 90 cents above 155 Hz.
+
+**Spike 3, swap and step-FX: the swap holds, the comb formula was wrong.**
+- 110,201 published phrases, with 200 pauses of 500 each, most of them mid-crossfade: no data races, bad reads or leaks. Freeing at once, on purpose, was caught.
+- The peak is **4** phrases while a new one is being built, and 3 after each sweep. Budget memory for 4. Use `seq_cst` loads and stores, not a separate fence, because ThreadSanitizer cannot check fences.
+- **The comb delay in section 4.2 rings sharp**: 108 cents at 55 Hz, 15 at 440 Hz, and 202 for the hollow version at 55 Hz. It leaves out the 25 Hz DC blocker inside the loop. `Comb.new` solves for the delay with both filters and the decay, and is within 1 cent from 55 to 1760 Hz, both versions, at 48 and 96 kHz.
+- Jawari and comb stay finite and bounded at +24 dBFS and settle afterwards. Both pass `@budget(max_heap_allocs: 0)`. The jawari spike leaves out the high-shelf bloom.
 
 ---
 

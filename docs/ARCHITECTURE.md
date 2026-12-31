@@ -265,7 +265,7 @@ Running STFTs on the worker thread keeps real-time latency at **0 samples**:
 To ensure the RT thread never reads a freed `PhraseSnapshot` (even across a multi-block 10 ms equal-power crossfade or when the DAW pauses audio indefinitely while the user generates new phrases):
 1. Worker publishes each new immutable `PhraseSnapshot` (owning pre-rendered Chimera/Ghost PCM and Keep 1–4 slots) via `_Atomic(MarrowSnapNode *) g_active_snap` (`release`).
 2. RT pins its active snapshot in `g_hp[hp_active_idx]` and any fading-out snapshot in `g_hp[hp_active_idx ^ 1]` (`seq_cst`, bounded 2-try wait-free adoption; steady-state fast path is a single `acquire` load).
-3. `marrow_gc_retired` sweeps the worker-only retired list after a `seq_cst` fence and frees any node not equal to `g_active_snap`, `g_hp[0]`, or `g_hp[1]`. Peak live snapshots never exceed **3** (full protocol and crossfade math in [docs/DSP_RESEARCH.md](DSP_RESEARCH.md) §4.4).
+3. `marrow_gc_retired` sweeps the worker-only retired list after a `seq_cst` fence and frees any node not equal to `g_active_snap`, `g_hp[0]`, or `g_hp[1]`. Peak live snapshots never exceed **3** after a sweep, **4** while a new one is being built (full protocol and crossfade math in [docs/DSP_RESEARCH.md](DSP_RESEARCH.md) §4.4).
 *(Continuous `MarrowParams` knob drags keep the simpler lock-free 3-slot copy exchange from `achudio-mini/native/bridge.m`.)*
 
 ---

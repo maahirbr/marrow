@@ -1,0 +1,67 @@
+namespace spikes
+
+test "forward is unscaled, inverse divides by n" {
+    let re: Vec<f32> = Vec.filled(2048, 1.0)
+    let im: Vec<f32> = Vec.filled(2048, 0.0)
+    audio.fft_radix2_inplace(mut re, mut im, 2048)
+    assert (re[0] - 2048.0).abs() < 0.01
+    assert re[1].abs() < 0.01
+    audio.ifft_radix2_inplace(mut re, mut im, 2048)
+    for x in re { assert (x - 1.0).abs() < 0.00001 }
+}
+
+test "forward uses exp(-i w n)" {
+    let re: Vec<f32> = Vec.filled(2048, 0.0)
+    let im: Vec<f32> = Vec.filled(2048, 0.0)
+    re[1] = 1.0
+    audio.fft_radix2_inplace(mut re, mut im, 2048)
+    // A one-sample delay at a quarter of the sample rate is -i.
+    assert re[512].abs() < 0.000001
+    assert (im[512] + 1.0).abs() < 0.000001
+}
+
+test "forward matches a plain f64 DFT" {
+    assert fft_error(2048) < 0.000002
+    assert fft_error(8192) < 0.000002
+}
+
+test "hann is periodic and overlaps to exactly 1.5 squared at 75 percent" {
+    for n in [2048u64, 8192] {
+        let w = audio.hann_window(n)
+        assert w[0].abs() < 0.000001
+        assert (w[n / 2] - 1.0).abs() < 0.000001
+        assert w[n - 1] > 0.0000001
+        let hop = n / 4
+        for i in 0..hop {
+            let sum: f64 = 0.0
+            for f in 0..4u64 {
+                let x = w[i + f * hop].to_f64()
+                sum += x * x
+            }
+            assert (sum - 1.5).abs() < 0.000002
+        }
+    }
+}
+
+test "two real channels fit in one complex FFT" {
+    for n in [2048u64, 8192] {
+        let (split, round) = stereo_pack_error(n)
+        // Bins of this noise reach about 100, so this is a relative error near 1e-6.
+        assert split < 0.0005
+        assert round < 0.000002
+    }
+}
+
+test "the planned FFT agrees with pkg/audio" {
+    for n in [512u64, 2048, 8192] {
+        let p = Plan.new(n)
+        let a = noise(n, 5)
+        let b = noise(n, 6)
+        let c = a.clone()
+        let d = b.clone()
+        audio.fft_radix2_inplace(mut a, mut b, n)
+        p.forward(mut c.items.slice_mut(0, n), mut d.items.slice_mut(0, n))
+        assert max_diff(a, c) < 0.0005
+        assert max_diff(b, d) < 0.0005
+    }
+}
