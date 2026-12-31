@@ -3,6 +3,7 @@
 #import "marrow_window.h"
 #import "sounds.h"
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 
 static int fails, passes;
 #define CHECK(cond, ...) do { if (cond) passes++; else { fails++; printf("FAIL "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -95,6 +96,19 @@ static NSArray *slots(mw_core *c)
     uint64_t v = 0;
     return [NSJSONSerialization JSONObjectWithData:[mw_view(c, &v) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil][@"slots"];
 }
+
+/* A drag needs a real button held down, which a test hasn't got. This stands in for the system's half of it. */
+static NSArray<NSDraggingItem *> *g_items;
+static id<NSDraggingSource> g_source;
+static NSUInteger g_button;
+static NSUInteger one_button(id c, SEL s) { (void)c, (void)s; return g_button; }
+static id fake_drag(id v, SEL s, NSArray *items, NSEvent *e, id source) { (void)v, (void)s, (void)e; g_items = items, g_source = source; return nil; }
+@interface Drop : NSObject
+@property (nonatomic, strong) NSPasteboard *draggingPasteboard;
+@property (nonatomic, strong) id draggingSource;
+@end
+@implementation Drop
+@end
 
 int main(int argc, char **argv)
 {
@@ -224,6 +238,34 @@ int main(int argc, char **argv)
             CHECK([w settle:files].count == 0, "and never over another file");
             js(@"message = ''; 1");
         }
+
+        /* The same with the button held: a drag starts, with files that stay only if they were dropped somewhere. */
+        Method button = class_getClassMethod(NSEvent.class, @selector(pressedMouseButtons)), begin = class_getInstanceMethod(NSView.class, @selector(beginDraggingSessionWithItems:event:source:));
+        const IMP was = method_setImplementation(button, (IMP)one_button), drag_was = method_setImplementation(begin, (IMP)fake_drag);
+        for (int k = 0; k < 2; k++) {
+            g_items = nil, g_button = 1;
+            mouse(NSEventTypeLeftMouseDown, at(@"xstems"), 0, 1);
+            CHECK(until(20, ^bool { return g_items != nil; }) && g_items.count == 3 && g_source == (id)w, "a drag of three stems");
+            NSArray *urls = [g_items valueForKey:@"item"];
+            for (NSURL *u in urls) CHECK([u isKindOfClass:NSURL.class] && [NSFileManager.defaultManager fileExistsAtPath:u.path], "%s is there", u.path.UTF8String);
+            g_button = 0;
+            [g_source draggingSession:(id)NSNull.null endedAtPoint:NSZeroPoint operation:k ? NSDragOperationCopy : NSDragOperationNone];
+            for (NSURL *u in urls) CHECK([NSFileManager.defaultManager fileExistsAtPath:u.path] == (k == 1), "kept only when dropped");
+            spin(0.1);
+        }
+        method_setImplementation(button, was), method_setImplementation(begin, drag_was);
+
+        /* Dropping in. */
+        NSString *more = make_folder(tmp, 12);
+        Drop *drop = [[Drop alloc] init];
+        drop.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+        [drop.draggingPasteboard writeObjects:@[ [NSURL fileURLWithPath:more] ]];
+        drop.draggingSource = w;
+        CHECK([g_web draggingEntered:(id)drop] == NSDragOperationNone && ![g_web performDragOperation:(id)drop], "our own files aren't taken back");
+        drop.draggingSource = nil;
+        CHECK([g_web draggingEntered:(id)drop] == NSDragOperationCopy && [g_web performDragOperation:(id)drop], "a folder can be dropped");
+        CHECK(until(20, ^bool { return mw_now(c).to_scan == 0 && [js(@"view.samples") intValue] == 12; }), "and is read");
+        [drop.draggingPasteboard releaseGlobally];
 
         /* The page puts what others wrote on screen: a file name is only ever text. */
         CHECK([js(@"document.querySelectorAll('*').length") intValue] < 12, "nothing was added to the page");
