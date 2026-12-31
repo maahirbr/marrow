@@ -28,6 +28,35 @@ test "raags hold their exact ratios" {
     }
 }
 
+test "all 17 raags match the cents on the page they came from" {
+    let want = [
+        "0 203.91 386.31 590.22 701.96 884.36 1088.27",
+        "0 90.22 386.31 498.04 701.96 792.18 1088.27",
+        "0 90.22 294.13 590.22 701.96 792.18 1088.27",
+        "0 203.91 294.13 498.04 701.96 792.18 996.09",
+        "0 203.91 315.64 498.04 701.96 884.36 996.09",
+        "0 203.91 315.64 498.04 701.96 884.36 996.09",
+        "0 203.91 386.31 701.96 884.36",
+        "0.0 203.91 386.31 498.04 701.96 884.36 1088.27",
+        "0.0 203.91 386.31 498.04 701.96 884.36 996.09 1088.27",
+        "0.0 203.91 386.31 498.04 701.96 884.36 996.09 1088.27",
+        "0.0 111.73 315.64 498.04 701.96 813.69 996.09",
+        "0.0 203.91 315.64 498.04 701.96 884.36 996.09",
+        "0.0 315.64 498.04 813.69 996.09",
+        "0.0 111.73 386.31 609.78 884.36 1088.27",
+        "0.0 315.64 386.31 498.04 701.96 996.09",
+        "0.0 111.73 386.31 590.22 701.96 813.69 1088.27",
+        "0 111.73 203.91 315.64 386.31 498.04 590.22 701.96 813.69 884.36 1017.6 1088.27",
+    ]
+    assert want.len() == 17
+    for i in 0..17u64 {
+        let s = Scale.builtin(i + 2)
+        let c = want[i].split(" ")
+        assert c.len() == s.cents.len()
+        for j in 0..c.len() { assert near(s.cents[j], std.num.parse_f64(c[j])?) }
+    }
+}
+
 test "reads a Scala file with comments, Windows line ends and mixed pitches" {
     let s = scl("! x.scl\r\n!\r\nTest scale\r\n 5\r\n!\r\n 9/8 whole tone\r\n 386.314\r\n 3/2\r\n 1000.0 cents\r\n 2\r\n")?
     assert s.name == "Test scale"
@@ -52,10 +81,13 @@ test "an empty name and Latin-1 bytes are fine" {
     let raw = std.bytes.of_str("!  \nX\n1\n2/1\n")
     raw[2] = 233
     assert parse_scl(raw)?.period == 1200.0
+    let marked: Vec<u8> = [239, 187, 191]
+    for b in std.bytes.of_str("! c.scl\n!\nName\n1\n2/1\n") { marked.push(b) }
+    assert parse_scl(marked)?.name == "Name"
 }
 
 test "broken Scala files are refused" {
-    for bad in ["", "name only", "x\n0\n", "x\n3\n9/8\n2/1\n", "x\n1\n0/1\n", "x\n1\n3/0\n", "x\n1\nabc\n", "x\n1\n1/1\n", "x\n1\n-3/2\n", "x\n1\n1/2/3\n", "x\n1\n1.2.3\n", "x\n99999\n2/1\n"] {
+    for bad in ["", "name only", "x\n0\n", "x\n3\n9/8\n2/1\n", "x\n1\n0/1\n", "x\n1\n3/0\n", "x\n1\nabc\n", "x\n1\n1/1\n", "x\n1\n-3/2\n", "x\n1\n1/2/3\n", "x\n1\n1.2.3\n", "x\n99999\n2/1\n", "x\n2\n1.0e30\n2/1\n", "x\n1\n1.0e30\n"] {
         assert (try scl(bad)).is_err()
     }
 }

@@ -82,6 +82,19 @@ test "a hit over a loud ringing note is still placed right" {
     assert (r.onsets[1].to_f64() / 48.0 - 700.0).abs() < 5.0
 }
 
+test "a loop's role counts hits from all of it, in any order" {
+    for hats_first in [true, false] {
+        let x = silence(3400.0)
+        for i in 0..13u64 {
+            let hat = if hats_first { i < 5 } else { i >= 8 }
+            put(mut x, i.to_f64() * 260.0, if hat { .Hat } else { .Kick }, 0.0, 250.0, 0.8)
+        }
+        let r = read(x)
+        assert r.onsets.len() == 13
+        assert r.role == .Kick
+    }
+}
+
 test "pads and noise do not break into hits" {
     assert read(make(.Pad, 220.0, 3000.0)).onsets.len() <= 1
     assert read(make(.Wash, 0.0, 3000.0)).onsets.len() <= 1
@@ -145,15 +158,18 @@ test "empty, silent, tiny and broken sounds are turned away" {
     assert a.analyze(bad).is_none()
     bad[100] = std.f32.INFINITY
     assert a.analyze(bad).is_none()
+    bad[100] = 3.4e38
+    assert a.analyze(bad).is_none()
 }
 
 test "every short length is safe" {
     let a = Analyzer.new()
     let x = make(.Pluck, 300.0, 200.0)
     let n: u64 = 960
+    // An odd step, so uneven channel lengths are covered too.
     while n < x.len() {
         let r = a.analyze(x[0..n])
         assert r.is_some()
-        n += 614
+        n += 613
     }
 }

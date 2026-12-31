@@ -1,6 +1,6 @@
 /// What a sample is like: where its hits are, whether it has a note, how it starts and dies, how bright it
 /// is. Runs on the worker, never the audio thread. Everything here is at 48 kHz; the decoder converts.
-/// The thresholds come from docs/DSP_RESEARCH.md section 3, corrected by section 5.1.
+/// The thresholds come from docs/DSP_RESEARCH.md section 3, corrected by sections 5.1 and 5.2.
 namespace marrow
 
 pub const RATE: f64 = 48000.0
@@ -123,17 +123,16 @@ pub fn Analyzer.analyze(a: Analyzer, stereo: [f32]) -> Option<Analysis> {
     }
     // Describe up to eight hits spread over the loop. The commonest role wins, and the loudest hit with
     // that role stands for the file.
-    let step = std.num.max(1, onsets.len() / MAX_VOICES)
     let seen: Vec<(Descriptor, Role, f64)> = []
-    let i: u64 = 0
-    while i < onsets.len() && seen.len() < MAX_VOICES {
+    let voices = std.num.min(onsets.len(), MAX_VOICES)
+    for v in 0..voices {
+        let i = v * onsets.len() / voices
         let start = onsets[i].to_u64()
         let end = if i + 1 < onsets.len() { onsets[i + 1].to_u64() } else { x.len() }
         if end - start >= MIN_FRAMES {
             let d = a.describe(x[start..end])
             seen.push((d, role_of(d), energy(x[start..end])))
         }
-        i += step
     }
     if seen.is_empty() {
         let desc = a.describe(x)
@@ -191,7 +190,8 @@ fn clean_mono(stereo: [f32]) -> Option<Vec<f32>> {
         peak = std.num.max(peak, y.abs())
         x.push(y.to_f32())
     }
-    if peak < 0.001 { return .None }
+    // The top limit is far past any real sound, and keeps every later sum finite.
+    if peak < 0.001 || peak > 1.0e6 { return .None }
     let g = (1.0 / peak).to_f32()
     for v in mut x { v = v * g }
     .Some(x)
@@ -391,7 +391,6 @@ pub fn Analyzer.onsets(a: Analyzer, x: [f32]) -> Vec<u32> {
             if flux[m] <= 1.5 * kept { continue }
             out.pop() ?? 0
         }
-        if !out.is_empty() && start <= out[out.len() - 1].to_u64() + 480 { continue }
         out.push(start.to_u32())
         kept = flux[m]
         kept_at = m
@@ -560,7 +559,10 @@ fn Analyzer.pitch(a: Analyzer, x: [f32], high: u64, mut d: Descriptor) {
             // A note below the window's range comes back as the range's lowest note, sure of itself. The
             // other readings are then the attack's falling pitch, so all of them go.
             if p.hz.to_f64() < lo * 1.03 {
-                if p.clarity >= 0.72 { return }
+                if p.clarity >= 0.72 {
+                    d.clarity = 0.0
+                    return
+                }
                 continue
             }
             let (hz, whole) = sharpen(y, at * 4, p.hz.to_f64())
@@ -606,7 +608,7 @@ fn Analyzer.quarter(a: Analyzer, x: [f32]) -> Vec<f32> {
 /// repeats, 0 to 1: the slow copy has lost its top, so a snare's body looks like a clean note in it.
 fn sharpen(x: [f32], at: u64, hz: f64) -> (f64, f64) {
     let rough = std.f64.round(RATE / hz).to_u64()
-    let w = std.num.min(2048, x.len() - at)
+    let w = std.num.min(std.num.max(2048, rough * 2 + 16), x.len() - at)
     if w < rough * 2 + 16 || rough < 10 { return (hz, 1.0) }
     w = w - rough - 8
     let diff: Vec<f64> = []

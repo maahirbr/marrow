@@ -31,8 +31,8 @@ One Blood 0.0.25 engine (`libmarrow_engine.a`) wrapped as CLAP, VST3, and Standa
 - Use `~/.blood/toolchains/v0.0.25/blood`; a bare `blood` is not on PATH.
 - `cd spikes/dsp && blood test`: passed=18 failed=0. `blood run --release` prints the measurements.
 - `spikes/dsp/native/run.sh`: PASS three times. The last run is broken on purpose and must be caught.
-- `cd engine && blood test`: passed=28 failed=0. `blood check`: ok. `blood lint` warns `unwired_export` until M4 connects the C interface.
-- `blood build --release -o build/probe && python3 tools/score_apple.py build/probe` (in `engine/`, about 30 s): about 312 notes right, 5 wrong. A big drop means the analysis got worse.
+- `cd engine && blood test`: passed=30 failed=0. `blood check`: ok. `blood lint` warns one `conditional_assert` in the tests, and `unwired_export` until M4 connects the C interface.
+- `blood build --release -o build/probe && python3 tools/score_apple.py build/probe` (in `engine/`, about 30 s): about 313 notes right, 5 wrong. A big drop means the analysis got worse.
 - CLAP/VST3/Standalone build scripts and offline render checks to be added as v1 lands.
 
 @MISTAKES.md

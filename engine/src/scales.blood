@@ -51,7 +51,8 @@ pub fn Scale.builtin(id: u64) -> Scale {
 fn pitch_cents(s: str) -> f64 fails { BadScale } {
     if s.contains(".") {
         let c = std.num.parse_f64(s) ?? std.f64.NAN
-        if !std.f64.is_finite(c) { fail BadScale { why: "not a number: $s" } }
+        // A thousand octaves is past any real scale, and keeps `fold` exact.
+        if !(c.abs() <= 1200000.0) { fail BadScale { why: "not a usable number of cents: $s" } }
         return c
     }
     let parts = s.split("/")
@@ -65,7 +66,9 @@ fn pitch_cents(s: str) -> f64 fails { BadScale } {
 /// ASCII becomes `?`: it can only be in a comment or the name.
 pub fn parse_scl(file: [u8]) -> Scale fails { BadScale } {
     let ascii: Vec<u8> = Vec.with_capacity(file.len())
-    for b in file { ascii.push(if b < 128 { b } else { '?' }) }
+    // Some editors put a three-byte mark in front, which would hide the first line's `!`.
+    let marked = file.len() >= 3 && file[0] == 239 && file[1] == 187 && file[2] == 191
+    for b in file[(if marked { 3u64 } else { 0u64 })..file.len()] { ascii.push(if b < 128 { b } else { '?' }) }
     let text = std.text.from_utf8(ascii) ?? ""
     let lines: Vec<str> = []
     for l in text.lines() { if !l.starts_with("!") { lines.push(l.trim()) } }
