@@ -24,7 +24,29 @@ core_tests() {
     return $ok
 }
 
+ID="Developer ID Application: Maahir Bharat Ram (TZ2L7GL263)" # never ad hoc, so macOS keeps its permissions between builds
+sign() { codesign --force --options runtime --timestamp --sign "$ID" "$1" && codesign --verify --strict "$1"; }
+UI=(shell/shared/marrow_window.m -framework Cocoa -framework WebKit)
+page() { (cd ui && xxd -i -n ui_index_html index.html >../build/ui_html.h); }
+
+window_test() {
+    page
+    clang "${FLAGS[@]}" shell/test/window_test.m "${UI[@]}" "${SHARED[@]}" "${LIB[@]}" -o build/window_test
+    build/window_test build/window.png
+}
+app() {
+    page
+    local out=build/Marrow.app
+    mkdir -p $out/Contents/MacOS $out/Contents/Resources
+    clang "${FLAGS[@]}" shell/standalone/main.m "${UI[@]}" "${SHARED[@]}" "${LIB[@]}" -o $out/Contents/MacOS/Marrow
+    cp shell/standalone/Info.plist $out/Contents/
+    cp shell/standalone/Marrow.icns $out/Contents/Resources/
+    sign $out
+}
+
 case "${1:-all}" in
 engine) engine ;;
 core-test) engine; core_tests ;;
+window-test) engine; window_test ;;
+app) engine; app ;;
 esac

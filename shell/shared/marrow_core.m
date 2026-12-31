@@ -209,9 +209,12 @@ static void save_cache(mw_core *c)
 
 static void job_open(mw_core *c, NSArray<NSString *> *paths, bool restoring)
 {
-    if (paths.count == 1 && [paths[0].pathExtension.lowercaseString isEqualToString:@"scl"]) {
-        NSData *d = [NSData dataWithContentsOfFile:paths[0]];
-        if (d.length == 0 || d.length > 1 << 20 || !marrow_load_scl(c->s, BYTES(d))) {
+    if (!restoring && paths.count == 1 && [paths[0].pathExtension.lowercaseString isEqualToString:@"scl"]) {
+        enum { MOST = 1 << 20 };
+        uint64_t mtime, size;
+        /* The size is checked before the reading, and the reading stops there too in case the file grows. */
+        NSData *d = mw_stat(paths[0], &mtime, &size) && size <= MOST ? [[NSFileHandle fileHandleForReadingAtPath:paths[0]] readDataUpToLength:MOST error:nil] : nil;
+        if (d.length == 0 || !marrow_load_scl(c->s, BYTES(d))) {
             say(c, [NSString stringWithFormat:@"%@ isn't a scale", paths[0].lastPathComponent]);
             return;
         }

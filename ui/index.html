@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Marrow</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #faf6f3; user-select: none; -webkit-user-select: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+  input { position: absolute; display: none; box-sizing: border-box; margin: 0; padding: 0 3px; border: 0; border-radius: 0; outline: 0;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 600; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas><input id="bpm" inputmode="decimal" aria-label="Tempo">
+<script>
+'use strict';
+/* The window of the app and of the plugin. The look is spikes/ui/marrow-ui-ref.html.
+ * Page -> native: post({t, ...}), listed in shell/shared/marrow_window.m.
+ * Native -> page: marrow.view(json) when the phrase changes, marrow.tick(state) up to 30 times a second, when anything changed.
+ * Everything is drawn at 900 x 608 and scaled to the window. */
+const W = 900, H = 608;
+const DENSITY = 0, BREAK = 1, SIZE = 2, PITCH = 3, MORPH = 4, DRIFT = 5, GHOST_LEVEL = 6, LEVEL = 7, GHOST = 8, TIHAI = 9, SLOT = 10;
+const NEW_PHRASE = 0, NEW_SOUNDS = 1, UNDO = 2, REDO = 3, HOLD = 5, KEEP = 6, FORGET = 7;
+const FX = ['', 'r', 's', 'f', 'c', 'd', 'b', 't'];
+const NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const SWARA = ['Sa', 'r', 'R', 'g', 'G', 'M', "M'", 'P', 'd', 'D', 'n', 'N'];
+
+/* red: playing now, held, or an effect. pink: made by the engine (chimera, ghost, tihai). */
+const PALETTES = [
+  { name: 'Porcelain + Blush', bg: '#faf6f3', bone: '#181113', boneMid: '#4e4246', ash: '#82757a', dim: '#e7dce0', pink: '#d96b8c', pinkSoft: '#f4d6df',
+    pinkDim: '#d9aab7', red: '#d11d30', thread: '#c24457', ghostDit: '#e4bcc9', trail: [217, 107, 140, 0.11, 209, 29, 48, 0.22] },
+  { name: 'Light Bone', bg: '#f2ece2', bone: '#171313', boneMid: '#4c443f', ash: '#7f756e', dim: '#ddd4c8', pink: '#cf6c85', pinkSoft: '#edd3d9',
+    pinkDim: '#cfa2ae', red: '#c42029', thread: '#b03f49', ghostDit: '#d6b2bb', trail: [207, 108, 133, 0.12, 196, 32, 41, 0.22] },
+  { name: 'Dark Marrow', bg: '#050404', bone: '#f5f0e8', boneMid: '#c4bbb2', ash: '#807772', dim: '#211c1e', pink: '#f2b6c4', pinkSoft: '#2e1a20',
+    pinkDim: '#693845', red: '#e3343b', thread: '#9c2630', ghostDit: '#522530', trail: [242, 182, 196, 0.07, 227, 52, 59, 0.20] },
+];
+const SANS = 'px "Helvetica Neue", -apple-system, sans-serif', MONO = 'px ui-monospace, "SF Mono", Menlo, monospace';
+const F = { title: '700 15.5' + SANS, body: '500 11' + SANS, bold: '600 11' + SANS, stamp: '600 11.5' + SANS, swara: '600 11' + SANS, mono: '500 10' + MONO, monoB: '600 10' + MONO, lead: '700 22' + SANS };
+
+const canvas = document.getElementById('c'), ctx = canvas.getContext('2d'), entry = document.getElementById('bpm');
+const post = m => { const w = window.webkit; if (w) w.messageHandlers.marrow.postMessage(m); else marrow.sent.push(m); };
+
+let view = null;
+let S = { p: [0.6, 0.2, 0.45, 0.35, 0.4, 0.2, 0.5, 0.5, 1, 1, 0, 14, 2], defs: [], texts: [], pos: -1, slot: 0, bpm: 120, app: true, host: false, play: false, scan: 0, of: 0, fail: false, pal: 0, exp: false };
+let P = PALETTES[0];
+let fxView = false, bars = 1, scale = 1, dpr = 1;
+let message = '', messageEnd = 0;
+let hot = null, press = null, boxes = [], queued = false;
+/* Draws soon, once for however many changes. Not requestAnimationFrame, which stops in a covered window. */
+function touch() { if (!queued) { queued = true; setTimeout(() => { queued = false; render(); }, 0); } }
+
+/* ---------------------------------------------------------------- pieces */
+
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const dithers = new Map();
+/* Only for what the engine makes itself: chimera, ghost, tihai and the knobs' cores. */
+function dither(color, share, px) {
+  const n = Math.max(1, Math.min(15, Math.round(share * 16))), s = Math.max(1, Math.round(px * dpr * scale));
+  const key = color + n + ':' + s;
+  let pat = dithers.get(key);
+  if (!pat) {
+    const t = document.createElement('canvas');
+    t.width = t.height = 4 * s;
+    const q = t.getContext('2d');
+    q.fillStyle = color;
+    BAYER.forEach((v, i) => { if (v < n) q.fillRect((i % 4) * s, (i >> 2) * s, s, s); });
+    pat = ctx.createPattern(t, 'repeat');
+    pat.setTransform(new DOMMatrix().scale(1 / (dpr * scale)));
+    dithers.set(key, pat);
+  }
+  return pat;
+}
+const widths = new Map();
+function width(text, font) {
+  const key = font + text;
+  let w = widths.get(key);
+  if (w === undefined) {
+    if (widths.size > 2000) widths.clear();
+    ctx.font = font;
+    widths.set(key, w = ctx.measureText(text).width);
+  }
+  return w;
+}
+function fit(text, font, room) {
+  if (width(text, font) <= room) return text;
+  let a = 0, b = text.length;
+  while (a < b) { const m = (a + b + 1) >> 1; if (width(text.slice(0, m).trimEnd() + '…', font) <= room) a = m; else b = m - 1; }
+  return text.slice(0, a).trimEnd() + '…';
+}
+function text(s, x, y, font, color, align = 'left') {
+  ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align;
+  ctx.fillText(s, x, y);
+}
+function line(x0, y0, x1, y1, color, w) {
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
+  ctx.strokeStyle = color; ctx.lineWidth = w; ctx.stroke();
+}
+function notched(x, y, w, h, cut) {
+  ctx.beginPath();
+  ctx.moveTo(x, y); ctx.lineTo(x + w - cut, y); ctx.lineTo(x + w, y + cut); ctx.lineTo(x + w, y + h); ctx.lineTo(x, y + h);
+  ctx.closePath();
+}
+/* A place that takes the pointer. `on` is a click, `down` fires at once, `knob` is a param to drag. */
+function box(id, x, y, w, h, o) { boxes.push({ id, x, y, w, h, ...o }); }
+
+/* `y` is the text's baseline. */
+function tab(id, x, y, label, o) {
+  const w = Math.ceil(width(label, F.monoB)) + 18, h = 17, rx = o.right ? x - w : x, ry = y - 12, over = hot === id;
+  const lit = o.pink ? P.pink : P.red;
+  if (o.active && o.pink) {
+    notched(rx, ry, w, h, 4);
+    ctx.fillStyle = P.pinkSoft; ctx.fill();
+    ctx.fillStyle = dither(P.pink, 0.5, 1.5); ctx.fillRect(rx, ry, 9, h); /* beside the words, never under them */
+    ctx.fillStyle = lit; ctx.fillRect(rx, ry, 2.5, h);
+  } else if (o.active) {
+    notched(rx, ry, w, h, 4);
+    ctx.fillStyle = P.bone; ctx.fill();
+  } else {
+    ctx.beginPath(); ctx.moveTo(rx + 4, ry); ctx.lineTo(rx, ry); ctx.lineTo(rx, ry + h); ctx.lineTo(rx + w, ry + h);
+    ctx.strokeStyle = over ? P.ash : P.dim; ctx.lineWidth = 1; ctx.stroke();
+  }
+  if (!o.active || !o.pink) { ctx.fillStyle = o.active ? lit : P.pinkDim; ctx.fillRect(rx + 4, ry + 6, 3.5, 5); }
+  text(label, rx + 11, ry + 12, F.monoB, o.active && !o.pink ? P.bg : over || o.active ? P.bone : P.boneMid);
+  box(id, rx, ry, w, h, o);
+  return w;
+}
+function stamp(id, x, y, label, primary, o) {
+  const w = Math.ceil(width(label, F.stamp)) + 28, h = 24, rx = x - w, ry = y - 16;
+  notched(rx, ry, w, h, 5);
+  ctx.fillStyle = primary ? P.bone : P.pinkSoft; ctx.fill();
+  ctx.fillStyle = primary ? P.red : P.pink; ctx.fillRect(rx, ry, hot === id ? 5 : 3, h);
+  text(label, rx + 14, ry + 15.5, F.stamp, primary ? P.bg : P.bone);
+  box(id, rx, ry, w, h, o);
+  return w;
+}
+function knob(id, x, y, r, label, accent) {
+  const v = S.p[id], col = accent, a0 = Math.PI * 0.78, a1 = Math.PI * 2.22, a = a0 + (a1 - a0) * v, small = r < 20;
+  const n = small ? 9 : 17, core = Math.max(3.5, (r - (small ? 5 : 7)) * (0.28 + v * 0.72)), canal = small ? 2.2 : 3.2;
+  for (let i = 0; i < n; i++) {
+    const u = i / (n - 1), t = a0 + (a1 - a0) * u, big = i % 4 === 0, from = r - (big ? (small ? 3.6 : 5.5) : (small ? 2.4 : 3.2));
+    line(x + Math.cos(t) * from, y + Math.sin(t) * from, x + Math.cos(t) * r, y + Math.sin(t) * r, u <= v + 0.01 ? col : P.dim, big ? 1.4 : 1);
+  }
+  ctx.beginPath(); ctx.arc(x, y, core, 0, Math.PI * 2);
+  ctx.fillStyle = dither(col === P.bone ? P.pink : col, 0.32 + v * 0.55, 1.5); ctx.fill();
+  ctx.strokeStyle = col; ctx.lineWidth = 0.95; ctx.stroke();
+  /* the hollow slit */
+  line(x, y, x + Math.cos(a) * core, y + Math.sin(a) * core, P.bg, small ? 2.6 : 3.4);
+  ctx.beginPath(); ctx.arc(x, y, canal, 0, Math.PI * 2);
+  ctx.fillStyle = P.bg; ctx.fill(); ctx.strokeStyle = P.red; ctx.lineWidth = 1; ctx.stroke();
+  const tip = r + (small ? 2 : 3);
+  line(x + Math.cos(a) * canal, y + Math.sin(a) * canal, x + Math.cos(a) * tip, y + Math.sin(a) * tip, P.red, 1.3);
+  ctx.fillStyle = P.bone; ctx.fillRect(x + Math.cos(a) * tip - 1.5, y + Math.sin(a) * tip - 1.5, 3, 3);
+  text(label, x, KNOB_Y + 42, F.bold, P.bone, 'center');
+  text(S.texts[id] || Math.round(v * 100) + ' %', x, KNOB_Y + 55, F.monoB, col === P.bone ? P.boneMid : col, 'center');
+  box('knob' + id, x - r - 8, y - r - 6, 2 * r + 16, KNOB_Y + 60 - (y - r - 6), { knob: id, tip: KNOB_TIPS[id] });
+}
+const KNOB_TIPS = ['How many hits are heard', 'Opens a gap in the phrase', 'How long each hit rings', 'How far notes wander from Sa', 'How much of the chimera is heard', 'Loosens the timing', 'How loud the ghost bed is', 'Volume'];
+
+/* ---------------------------------------------------------------- the phrase */
+
+const LIST_X = 20, STEP_X = 178, TOP = 64, ROW = 14.4, LOOM_X = 378, LOOM_R = W - 20, LOOM_W = LOOM_R - LOOM_X, STEP_W = LOOM_W / 16;
+const PITCH_H = 236, STRIP = TOP + PITCH_H + 14, STRIP_H = 98, FOCAL_X = 322, FOCAL_Y = TOP + ROW * 12.5, KNOB_Y = H - 78;
+
+const playing = () => S.pos >= 0;
+const shown = () => playing() ? S.slot : S.p[SLOT];
+function phrase() { return view && view.slots && (view.slots[shown()] || view.slots[0]) || null; }
+const heard = h => h[1] <= S.p[DENSITY] && h[2] >= S.p[BREAK];
+const morphed = h => h[1] <= S.p[MORPH] && h[2] >= S.p[BREAK];
+const hz = h => h[7 + Math.round(S.p[PITCH] * 4)];
+const len = h => h[4] + (h[5] - h[4]) * S.p[SIZE] * S.p[SIZE];
+
+/* What is heard of a phrase now, as rows of hits: 24 layers, then the chimera. */
+function rows(ph) {
+  const bar = Math.floor(S.pos / 16), step = S.pos - bar * 16;
+  const answer = playing() && S.p[TIHAI] && ph.tihai.length && ((bar % 4) + 4) % 4 === 3 && step >= ph.tihai_from;
+  const out = ph.layers.map((L, i) => ({
+    name: L.name, held: L.held, lost: L.lost, i,
+    hits: answer ? L.hits.filter(h => h[0] < ph.tihai_from && heard(h)).concat(ph.tihai.filter(t => t.layer === i && t.hit[0] < 16).map(t => t.hit)) : L.hits.filter(heard),
+  }));
+  const names = ph.parents.map(k => ph.layers[k] ? ph.layers[k].name : '');
+  out.push({ name: names.join(' × '), made: true, i: -1, hits: ph.chimera.filter(h => morphed(h) && !(answer && h[0] >= ph.tihai_from)) });
+  return out;
+}
+function noteY(ph, f) {
+  const c = 1200 * Math.log2(f / (16.351597831287414 * 2 ** (ph.root / 12))), at = c - ph.period * Math.floor((c + 1) / ph.period);
+  return TOP + PITCH_H - 11 - Math.max(0, at / ph.period) * (PITCH_H - 22);
+}
+function drawPhrase(ph) {
+  const now = playing() ? Math.floor(S.pos) % 16 : -1, all = rows(ph), live = shown() === 0;
+
+  if (S.p[GHOST]) {
+    ctx.fillStyle = dither(P.ghostDit, 0.08 + 0.4 * S.p[GHOST_LEVEL], 2);
+    ctx.fillRect(LOOM_X, TOP + 6, LOOM_W, PITCH_H - 12);
+  }
+  /* The scale: Sa at the bottom and again at the top. Names give way when an own scale has more notes than fit. */
+  const degrees = ph.cents.concat([ph.period]);
+  let last = 1e9;
+  degrees.forEach((c, i) => {
+    const y = TOP + PITCH_H - 11 - c / ph.period * (PITCH_H - 22), sa = i === 0 || i === degrees.length - 1;
+    line(LOOM_X, y, LOOM_R, y, sa ? P.pinkDim : P.dim, sa ? 1.2 : 0.8);
+    const near = Math.round(c / 100), known = Math.abs(ph.period - 1200) < 1 && Math.abs(c - near * 100) < 45;
+    if (last - y < 11 || (!sa && y - (TOP + 11) < 11)) return;
+    last = y;
+    text(i === degrees.length - 1 ? "Sa'" : i === 0 ? 'Sa' : known ? SWARA[near % 12] : String(Math.round(c)), LOOM_X - 8, y + 3.5, F.swara, sa ? P.bone : P.boneMid, 'right');
+  });
+
+  if (playing()) {
+    const x = LOOM_X + (S.pos % 16) / 16 * LOOM_W, from = Math.max(LOOM_X, x - 44), t = P.trail;
+    const g = ctx.createLinearGradient(x - 44, 0, x, 0);
+    g.addColorStop(0, `rgba(${t[0]},${t[1]},${t[2]},0)`);
+    g.addColorStop(0.65, `rgba(${t[0]},${t[1]},${t[2]},${t[3]})`);
+    g.addColorStop(1, `rgba(${t[4]},${t[5]},${t[6]},${t[7]})`);
+    ctx.fillStyle = g; ctx.fillRect(from, TOP, x - from, STRIP + STRIP_H - TOP);
+    line(x, TOP, x, STRIP + STRIP_H, P.red, 1.1);
+  }
+
+  const drums = all.filter(r => r.hits.some(h => !hz(h))), stripRow = Math.min(12, STRIP_H / Math.max(1, drums.length)), end = STEP_X + 16 * 7 + 3;
+  all.forEach((r, i) => {
+    const y = TOP + i * ROW, mid = y + 6, quiet = !r.hits.length, over = hot === 'row' + i;
+    const firing = r.hits.find(h => Math.floor(h[0]) === now);
+    ctx.beginPath(); ctx.arc(LIST_X + 3, mid, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = r.held ? P.red : r.made ? P.pink : over ? P.pinkDim : P.dim; ctx.fill();
+    const font = r.held || r.made ? F.bold : F.body;
+    text(fit(r.name, font, STEP_X - LIST_X - 22), LIST_X + 12, y + 10, font, r.lost ? P.pinkDim : r.made ? P.pink : r.held || over ? P.bone : quiet ? P.ash : P.boneMid);
+    const at = new Map(r.hits.map(h => [Math.floor(h[0]), h]));
+    for (let s = 0; s < 16; s++) {
+      const h = at.get(s);
+      ctx.fillStyle = !h || (fxView && !h[3]) ? P.dim : s === now || (h[3] && !r.made) ? P.red : r.made ? dither(P.pink, 0.72, 1) : r.held ? P.bone : P.boneMid;
+      ctx.fillRect(STEP_X + s * 7, y + 2, 5, 8);
+    }
+    if (!r.made) box('row' + i, LIST_X - 4, y - 1, end - LIST_X, ROW, live ? { on: () => post({ t: 'do', what: HOLD, a: i, b: r.held ? 0 : 1 }), tip: r.lost ? r.name + ' · the file has moved' : r.held ? r.name + ' · held, click to let go' : r.name + ' · click to hold it' } : { tip: r.name });
+
+    if (r.held || firing || (r.made && !quiet)) {
+      ctx.globalAlpha = firing || r.made ? 0.92 : 0.48;
+      line(end, mid, FOCAL_X, FOCAL_Y, r.made ? P.pink : firing ? P.red : P.thread, firing || r.made ? 1.15 : 0.85);
+      ctx.globalAlpha = 1;
+    }
+    const d = drums.indexOf(r);
+    if (d >= 0) for (let s = 0; s < 16; s++) {
+      const h = at.get(s);
+      ctx.fillStyle = h && !hz(h) ? (s === now || h[3] ? P.red : r.held ? P.bone : P.boneMid) : P.dim;
+      ctx.fillRect(LOOM_X + s * STEP_W + 1, STRIP + d * stripRow, STEP_W - 4, Math.min(6.5, stripRow - 2));
+    }
+    r.hits.forEach(h => {
+      const f = hz(h);
+      if (!f) return;
+      const x = LOOM_X + h[0] * STEP_W + 1, w = Math.min(LOOM_R - x, Math.max(8, len(h) * STEP_W - 3)), ny = noteY(ph, f), on = Math.floor(h[0]) === now;
+      if (r.made) {
+        ctx.fillStyle = P.bg; ctx.fillRect(x, ny - 4.5, w, 9);
+        ctx.fillStyle = dither(P.pink, 0.65, 1.5); ctx.fillRect(x, ny - 4.5, w, 9);
+        ctx.strokeStyle = P.pink; ctx.lineWidth = 0.85; ctx.strokeRect(x + 0.5, ny - 4, w - 1, 8);
+      } else {
+        /* The start is solid and the tail thin, so notes that ring over each other can still be told apart. */
+        ctx.fillStyle = on || h[3] ? P.red : r.held ? P.bone : P.boneMid;
+        ctx.fillRect(x, ny - 3.2, Math.min(w, 9), 6.5);
+        ctx.fillRect(x, ny - 0.8, w, 1.6);
+      }
+      if (h[3]) text(FX[h[3]], x, ny - 6, F.monoB, P.red);
+      if (on) line(FOCAL_X, FOCAL_Y, x, ny, r.made ? P.pink : P.red, 1);
+    });
+  });
+  ctx.beginPath(); ctx.arc(FOCAL_X, FOCAL_Y, 4.2, 0, Math.PI * 2); ctx.fillStyle = P.red; ctx.fill();
+  ctx.beginPath(); ctx.arc(FOCAL_X, FOCAL_Y, 6.8, 0, Math.PI * 2); ctx.strokeStyle = P.pink; ctx.lineWidth = 1; ctx.stroke();
+
+  /* The tihai: its strokes on a bracket under the steps it takes over in every fourth bar. */
+  const on = S.p[TIHAI] > 0, y = STRIP + STRIP_H + 9;
+  if (ph.tihai.length) {
+    const x = LOOM_X + ph.tihai_from * STEP_W, col = on ? P.pink : P.dim;
+    line(x, y, LOOM_R, y, col, 1); line(LOOM_R - 0.5, y - 5, LOOM_R - 0.5, y, col, 1);
+    new Set(ph.tihai.map(t => t.hit[0])).forEach(s => { if (s < 16) line(LOOM_X + s * STEP_W + 0.5, y - 5, LOOM_X + s * STEP_W + 0.5, y, col, 1); });
+  }
+  tab('tihai', LOOM_R, y + 16, 'tihai', { active: on, pink: true, right: true, on: () => toggle(TIHAI), tip: on ? 'Every fourth bar ends on a pattern played three times, landing on Sam' : 'Off' });
+}
+
+/* ---------------------------------------------------------------- the window */
+
+function render() {
+  boxes = [];
+  const pw = Math.round(innerWidth * devicePixelRatio), ph0 = Math.round(innerHeight * devicePixelRatio);
+  if (canvas.width !== pw || canvas.height !== ph0 || dpr !== devicePixelRatio) {
+    canvas.width = pw; canvas.height = ph0; dpr = devicePixelRatio;
+    dithers.clear();
+  }
+  const fitScale = Math.min(innerWidth / W, innerHeight / H);
+  if (fitScale !== scale) { scale = fitScale; dithers.clear(); }
+  P = PALETTES[S.pal] || PALETTES[0];
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = P.bg; ctx.fillRect(0, 0, pw, ph0);
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+
+  const ph = phrase(), some = !!ph && ph.layers.length > 0;
+  /* Top line: transport and tuning on the left, keeps and exports on the right. */
+  text('Marrow', 20, 26, F.title, P.bone);
+  let x = 92;
+  if (some) x += tab('play', x, 25, S.host ? 'host' : S.play ? 'stop' : 'play', { active: S.play || S.host, on: S.host ? null : () => post({ t: 'play', v: S.play ? 0 : 1 }), tip: S.host ? 'Following the host' : 'Space' }) + 8;
+  const word = (id, s, o) => { const w = width(s, F.monoB); text(s, x, 25, F.monoB, hot === id ? P.bone : P.boneMid); if (o) box(id, x - 4, 13, w + 8, 17, o); x += w + 16; };
+  word('bpm', (Math.round(S.bpm * 100) / 100) + ' bpm', S.app ? { bpm: true, tip: 'Drag or click to change the tempo' } : null);
+  if (some) {
+    word('scale', fit(ph.scale || 'Own scale', F.monoB, 130), { down: b => post({ t: 'menu', id: 11, x: b.x * scale, y: (b.y + b.h) * scale }), tip: 'Raag or scale' });
+    word('sa', NOTES[ph.root] + ' Sa', { down: b => post({ t: 'menu', id: 12, x: b.x * scale, y: (b.y + b.h) * scale }), tip: 'The note Sa sits on' });
+
+    x = W - 20;
+    ['midi', 'stems', 'wav'].forEach((name, k) => { x -= tab('x' + name, x, 25, name, { right: true, down: () => post({ t: 'x', id: 2 - k, v: bars }), tip: 'Drag into your project' }) + 4; });
+    x -= tab('bars', x, 25, bars + (bars > 1 ? ' bars' : ' bar'), { right: true, on: () => { bars = bars === 4 ? 1 : bars * 2; touch(); }, tip: 'How much is exported. The tihai comes in the last bar' }) + 4;
+    text(S.exp ? 'MAKING' : 'DRAG', x - 2, 25, F.monoB, S.exp ? P.red : P.ash, 'right');
+    x -= 44;
+    for (let i = 4; i > 0; i--) {
+      const full = !!view.slots[i], on = shown() === i, next = !on && S.p[SLOT] === i, id = 'keep' + i;
+      x -= 18;
+      if (full || on) { notched(x, 13, 18, 17, 3); ctx.fillStyle = on ? P.red : next ? P.pinkDim : P.dim; ctx.fill(); }
+      else line(x, 29.5, x + 18, 29.5, hot === id ? P.ash : P.dim, 1);
+      text(String(i), x + 9, 25, F.monoB, on ? '#fff' : full ? P.bone : P.ash, 'center');
+      box(id, x, 13, 18, 17, { on: e => keep(i, full, e), tip: full ? 'Click to play it, shift-click to replace it, option-click to empty it' : 'Keep this phrase here' });
+      x -= 3;
+    }
+    text('KEEP', x - 4, 25, F.monoB, P.ash, 'right');
+  }
+
+  const scanning = S.of > 0;
+  if (some || scanning) tab('folder', LIST_X, 50, scanning ? `reading ${S.scan} of ${S.of}` : 'samples · ' + (view ? view.samples : 0), { active: scanning, on: () => post({ t: 'folder' }), tip: 'Choose a folder of samples, or drop one anywhere' });
+  if (some) {
+    if (!scanning) tab('steps', STEP_X, 50, fxView ? 'step fx' : 'steps', { active: fxView, on: () => { fxView = !fxView; touch(); }, tip: fxView ? 'Only steps with an effect: r reverse, s stutter, f freeze, c comb, d delay, b buzz, t tape stop' : 'Show only steps with an effect' });
+    tab('ghost', LOOM_R, 50, 'ghost bed', { active: S.p[GHOST] > 0, pink: true, right: true, on: () => toggle(GHOST), tip: 'A soft bed made from the notes in the phrase' });
+    drawPhrase(ph);
+  } else {
+    text(scanning ? 'Listening to your samples' : 'Drop a folder of samples here', LIST_X, 262, F.lead, P.bone);
+    if (!scanning) stamp('choose', LIST_X + Math.ceil(width('Choose a folder', F.stamp)) + 28, 296, 'Choose a folder', true, { on: () => post({ t: 'folder' }) });
+  }
+
+  [['Density', P.bone], ['Break', P.pink], ['Size', P.bone], ['Pitch', P.red], ['Morph', P.pink]].forEach(([l, c], i) => knob(i, 52 + i * 82, KNOB_Y, 23, l, c));
+  [['Drift', P.bone], ['Ghost', P.pink], ['Level', P.bone]].forEach(([l, c], i) => knob(DRIFT + i, 458 + i * 58, KNOB_Y + 10, 13, l, c));
+
+  const note = S.fail ? 'The engine stopped. Close and reopen Marrow' : message;
+  if (note) text(fit(note, F.monoB, 260), W - 20, KNOB_Y - 14, F.monoB, P.red, 'right');
+  if (view && view.samples) {
+    let r = W - 20;
+    r -= stamp('sounds', r, KNOB_Y + 14, 'New sounds', false, { on: () => act(NEW_SOUNDS), tip: 'New samples and a new phrase. Held layers stay' }) + 8;
+    r -= stamp('phrase', r, KNOB_Y + 14, 'New phrase', true, { on: () => act(NEW_PHRASE), tip: 'A new phrase from the same samples. Held layers stay' });
+    const step = (id, ok, what) => {
+      const w = width(id, F.monoB);
+      text(id, r, KNOB_Y + 44, F.monoB, !ok ? P.dim : hot === id ? P.bone : P.boneMid);
+      if (ok) box(id, r - 4, KNOB_Y + 32, w + 8, 17, { on: () => act(what) });
+      r += w + 16;
+    };
+    step('undo', view.undo, UNDO);
+    step('redo', view.redo, REDO);
+  }
+  /* The palette: three chips, the one in use marked in red. */
+  PALETTES.forEach((q, i) => {
+    const cx = W - 58 + i * 14, cy = KNOB_Y + 36;
+    ctx.fillStyle = q.bg; ctx.fillRect(cx, cy, 9, 9);
+    ctx.fillStyle = q.pink; ctx.fillRect(cx, cy + 6, 9, 3);
+    ctx.strokeStyle = S.pal === i ? P.red : P.dim; ctx.lineWidth = 1; ctx.strokeRect(cx - 0.5, cy - 0.5, 10, 10);
+    box('pal' + i, cx - 2, cy - 3, 13, 15, { on: () => { S.pal = i; post({ t: 'pal', v: i }); }, tip: q.name });
+  });
+  if (S.app) return; /* its window has edges of its own */
+  for (let i = 0; i < 3; i++) line(W - 6 - i * 4, H - 4, W - 4, H - 6 - i * 4, hot === 'grip' ? P.boneMid : P.pinkDim, 1);
+  box('grip', W - 16, H - 16, 16, 16, { grip: true, cursor: 'nwse-resize' });
+}
+
+/* ---------------------------------------------------------------- what the pointer does */
+
+const act = what => post({ t: 'do', what, a: 0, b: 0 });
+function set(id, v) { S.p[id] = v; post({ t: 'b', id }); post({ t: 'v', id, v }); post({ t: 'e', id }); }
+const toggle = id => set(id, S.p[id] ? 0 : 1);
+function keep(i, full, e) {
+  if (full && e.altKey) { if (S.p[SLOT] === i) set(SLOT, 0); post({ t: 'do', what: FORGET, a: i - 1, b: 0 }); }
+  else if (!full || e.shiftKey) { if (S.p[SLOT] === 0) post({ t: 'do', what: KEEP, a: i - 1, b: 0 }); }
+  else set(SLOT, S.p[SLOT] === i ? 0 : i);
+}
+const spot = e => [e.clientX / scale, e.clientY / scale];
+function find(e) {
+  const [x, y] = spot(e);
+  for (let i = boxes.length - 1; i >= 0; i--) { const b = boxes[i]; if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) return b; }
+  return null;
+}
+const clampBpm = v => Math.min(300, Math.max(20, v));
+canvas.onpointerdown = e => {
+  if (e.button !== 0) return;
+  if (press) release(); /* a second finger or a lost button */
+  const b = find(e);
+  if (!b) return;
+  canvas.setPointerCapture(e.pointerId);
+  press = { b, y: e.clientY, x: e.clientX, moved: false, v: b.knob !== undefined ? S.p[b.knob] : S.bpm, w: innerWidth };
+  if (b.knob !== undefined) post({ t: 'b', id: b.knob });
+  if (b.down) { b.down(b); press = null; }
+  touch();
+};
+canvas.onpointermove = e => {
+  if (!press) {
+    const b = find(e), id = b ? b.id : null;
+    if (id !== hot) {
+      hot = id; touch();
+      canvas.title = b && b.tip || '';
+      canvas.style.cursor = !b ? 'default' : b.cursor || (b.knob !== undefined || b.bpm ? 'ns-resize' : b.on || b.down ? 'pointer' : 'default');
+    }
+    return;
+  }
+  const dy = (press.y - e.clientY) / scale, b = press.b;
+  if (Math.abs(dy) + Math.abs(press.x - e.clientX) > 3) press.moved = true;
+  if (b.knob !== undefined) {
+    press.v = Math.min(1, Math.max(0, press.v + dy / (e.shiftKey ? 1600 : 160)));
+    press.y = e.clientY;
+    S.p[b.knob] = press.v; S.texts[b.knob] = '';
+    post({ t: 'v', id: b.knob, v: press.v });
+  } else if (b.bpm && press.moved) {
+    press.v = clampBpm(press.v + dy / (e.shiftKey ? 20 : 2));
+    press.y = e.clientY;
+    S.bpm = e.shiftKey ? Math.round(press.v * 10) / 10 : Math.round(press.v);
+    post({ t: 'bpm', v: S.bpm });
+  } else if (b.grip) {
+    /* The window moves under the pointer, so this measures from the corner it started at. */
+    const w = Math.max(0.6 * W, Math.min(2 * W, press.w + (e.clientX - press.x)));
+    post({ t: 'Z', w, h: w * H / W });
+  }
+  touch();
+};
+function release(e) {
+  const p = press;
+  press = null; touch();
+  if (!p) return;
+  if (p.b.knob !== undefined) post({ t: 'e', id: p.b.knob });
+  if (!e || e.type !== 'pointerup') return;
+  const at = find(e);
+  if (p.b.on && at && at.id === p.b.id) p.b.on(e);
+  else if (p.b.bpm && !p.moved) typeBpm(p.b);
+}
+canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = release;
+canvas.onpointerleave = () => { if (!press) { hot = null; touch(); } };
+canvas.ondblclick = e => {
+  const b = find(e);
+  if (b && b.knob !== undefined && S.defs.length) { S.texts[b.knob] = ''; set(b.knob, S.defs[b.knob]); }
+  if (b && b.grip) post({ t: 'Z', w: W, h: H });
+  touch();
+};
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const b = find(e);
+  if (press || !b || b.knob === undefined) return;
+  S.texts[b.knob] = '';
+  set(b.knob, Math.min(1, Math.max(0, S.p[b.knob] - e.deltaY * (e.shiftKey ? 0.0002 : 0.002))));
+  touch();
+}, { passive: false });
+oncontextmenu = e => e.preventDefault();
+
+/* Typing a tempo. The page asks for the keyboard only while the field is open. */
+function typeBpm(b) {
+  Object.assign(entry.style, { display: 'block', left: (b.x + 1) * scale + 'px', top: 13 * scale + 'px', width: 52 * scale + 'px', height: 17 * scale + 'px', fontSize: 10 * scale + 'px', background: P.pinkSoft, color: P.bone });
+  entry.value = String(S.bpm);
+  post({ t: 'F', v: 1 });
+  entry.focus(); entry.select();
+}
+function closeBpm(take) {
+  if (entry.style.display === 'none') return;
+  const v = parseFloat(entry.value.replace(',', '.'));
+  entry.style.display = 'none';
+  entry.blur();
+  post({ t: 'F', v: 0 });
+  if (take && isFinite(v)) { S.bpm = clampBpm(v); post({ t: 'bpm', v: S.bpm }); }
+  touch();
+}
+entry.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') closeBpm(true); if (e.key === 'Escape') closeBpm(false); };
+entry.onblur = () => closeBpm(true);
+
+/* ---------------------------------------------------------------- native */
+
+const marrow = window.marrow = {
+  sent: [],
+  view(v) { view = v; touch(); },
+  tick(s) {
+    const mine = press && press.b.knob;
+    if (mine !== undefined && mine !== null) { s.p[mine] = S.p[mine]; s.texts[mine] = ''; }
+    if (press && press.b.bpm) s.bpm = S.bpm;
+    if (s.msg) { message = s.msg; clearTimeout(messageEnd); messageEnd = setTimeout(() => { message = ''; touch(); }, 6000); }
+    S = s;
+    render();
+  },
+  boxes: () => boxes, /* for the tests */
+};
+onresize = () => { render(); };
+render();
+post({ t: 'ready' });
+</script>
+</body>
+</html>
