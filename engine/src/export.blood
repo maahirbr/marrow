@@ -1,0 +1,251 @@
+/// Writes a phrase out as files to drag into a DAW: one stereo WAV, three stems, or MIDI. Runs on the worker
+/// with its own engine, so what is heard is what is written.
+namespace marrow
+
+/// Ticks per quarter note. A step is a quarter of that.
+const PPQ: u64 = 480
+const TICKS: u64 = 120
+
+@derive(Copy, Eq)
+pub enum Export { Wav, Stems, Midi }
+
+/// `p` with the parts an export decides for itself.
+fn for_export(p: Params, bars: u64, bpm: f64) -> Params {
+    let q = p
+    q.playing = true
+    q.loop_bars = std.num.clamp(bars, 1, 64).to_i64()
+    q.bpm = if std.f64.is_finite(bpm) { std.num.clamp(bpm, 20.0, 999.0) } else { 120.0 }
+    q
+}
+
+/// `bars` bars at 48 kHz that loop without a seam: what is still ringing at the end is already there at the
+/// start.
+pub fn bounce(bank: Bank, p: Params, bars: u64, bpm: f64) -> audio.Buffer {
+    let q = for_export(p, bars, bpm)
+    let frames = std.f64.round(q.loop_bars.to_f64() * 240.0 / q.bpm * RATE).to_u64()
+    // The loop is a whole number of frames, so every pass falls on the same ones.
+    q.bpm = q.loop_bars.to_f64() * 240.0 * RATE / frames.to_f64()
+    let e = Engine.new(RATE)
+    // The ghost has a loop of its own, so its end has to be faded into its start.
+    let seam = std.num.min(4800, frames)
+    // Eight seconds of run-up lets every echo and ring settle into the loop.
+    let passes = (8.0 * RATE / frames.to_f64()).to_u64() + 1
+    let l: Vec<f32> = Vec.filled(512, 0.0)
+    let r: Vec<f32> = Vec.filled(512, 0.0)
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    let start = passes * frames
+    let end = start + frames + seam
+    let at: u64 = 0
+    while at < end {
+        e.render(bank, bank, mut l.items.slice_mut(0, 512), mut r.items.slice_mut(0, 512), Transport {}, q)
+        for i in 0..512u64 {
+            let t = at + i
+            if t < start || t >= end { continue }
+            if t < start + frames {
+                out.push(l[i])
+                out.push(r[i])
+            } else {
+                // What would have come next fades into the start. For everything but the ghost they are the same.
+                let k = t - start - frames
+                let g = k.to_f32() / seam.to_f32()
+                out[k * 2] = l[i] + g * (out[k * 2] - l[i])
+                out[k * 2 + 1] = r[i] + g * (out[k * 2 + 1] - r[i])
+            }
+        }
+        at += 512
+    }
+    audio.Buffer { sample_rate: 48000, samples: out }
+}
+
+// ---- MIDI ----
+
+@derive(Copy)
+struct Note {
+    on: u64
+    off: u64
+    key: u8
+    velocity: u8
+    tuned: bool
+    /// 8192 is no bend. DAWs start at two semitones either way.
+    bend: u32
+}
+
+/// The same hits as `bounce`, as a MIDI file with a track for each layer. `names` are the layers' names.
+/// Notes between the piano's keys are bent into tune. Sounds with no pitch go on the drum channel.
+pub fn midi(ph: Phrase, names: Vec<str>, p: Params, bars: u64, bpm: f64) -> Vec<u8> {
+    let q = for_export(p, bars, bpm)
+    let tracks: Vec<Vec<u8>> = []
+    let head: Vec<u8> = []
+    let tempo = std.f64.round(60000000.0 / q.bpm).to_u32()
+    for b in [0u8, 0xff, 0x51, 3, (tempo >> 16).to_u8(), ((tempo >> 8) & 255).to_u8(), (tempo & 255).to_u8()] { head.push(b) }
+    for b in [0u8, 0xff, 0x58, 4, 4, 2, 24, 8] { head.push(b) }
+    finish_track(mut head, q.loop_bars.to_u64() * STEPS * TICKS)
+    tracks.push(head)
+    let pitched: u64 = 0
+    for layer in 0..(LAYERS + 1) {
+        // A layer can have slices with a pitch and slices without. They need different channels, so tracks.
+        for tuned in [true, false] {
+            let notes: Vec<Note> = []
+            for n in notes_of(ph, layer.to_u32(), q) { if n.tuned == tuned { notes.push(n) } }
+            if notes.is_empty() { continue }
+            let channel: u8 = 9
+            if tuned {
+                // Fifteen channels to share, going past the drums on 10.
+                let c = pitched % 15
+                channel = (if c < 9 { c } else { c + 1 }).to_u8()
+                pitched += 1
+            }
+            tracks.push(track(if layer < names.len() { names[layer] } else { "" }, notes, channel, q.loop_bars.to_u64() * STEPS * TICKS))
+        }
+    }
+    let out = std.bytes.of_str("MThd")
+    put_be(mut out, 6, 4)
+    put_be(mut out, 1, 2)
+    put_be(mut out, tracks.len(), 2)
+    put_be(mut out, PPQ, 2)
+    for t in tracks {
+        for b in std.bytes.of_str("MTrk") { out.push(b) }
+        put_be(mut out, t.len(), 4)
+        for b in t { out.push(b) }
+    }
+    out
+}
+
+/// Every note one layer plays, in order, each ending by the time the next begins, as its voice does.
+fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
+    let out: Vec<Note> = []
+    let end = p.loop_bars.to_u64() * STEPS * TICKS
+    let drift = audio.clamp_f32(p.drift, 0.0, 1.0)
+    for bar in 0..p.loop_bars {
+        for st in 0..STEPS {
+            let (answering, landing) = turnaround(ph, bar, st, p)
+            let at = (bar.to_u64() * STEPS + st) * TICKS
+            if !answering {
+                for i in ph.first[st]..ph.first[st + 1] {
+                    let h = ph.hits[i]
+                    if h.layer == layer && plays(ph, h, i, bar, landing, p) { out.push(note_of(h, at, drift, p)) }
+                }
+                for i in 0..ph.chimera.len() {
+                    let h = ph.chimera[i]
+                    if h.layer == layer && h.step == st && plays(ph, h, i, bar, landing, p) { out.push(note_of(h, at, drift, p)) }
+                }
+            }
+            if answering || landing {
+                let step = if landing { STEPS } else { st }
+                for h in ph.tihai { if h.layer == layer && h.step == step { out.push(note_of(h, at, 0.0, p)) } }
+            }
+        }
+    }
+    for i in 0..out.len() {
+        let limit = if i + 1 < out.len() { out[i + 1].on } else { end }
+        out[i].off = std.num.max(out[i].on + 1, std.num.min(out[i].off, limit))
+    }
+    out
+}
+
+fn note_of(h: Hit, at: u64, drift: f32, p: Params) -> Note {
+    let on = at + (h.late * drift * TICKS.to_f32()).to_u64()
+    let ratio = h.ratios[pitch_at(p)]
+    // A short sample ends before its hit does.
+    let lasts = (h.frames.to_f64() / ratio.to_f64() / RATE * p.bpm / 60.0 * PPQ.to_f64()).to_u64()
+    let off = on + std.num.max(1, std.num.min((h.steps(p) * TICKS.to_f32()).to_u64(), lasts))
+    let top: f32 = match h.family { .Low => 0.62, .Percussive => 0.34, .Tonal => 0.28, .Texture => 0.16 }
+    let loud = std.f32.sqrt(h.left * h.left + h.right * h.right) / top
+    let velocity = std.num.clamp((loud * 100.0).to_u32(), 1, 127).to_u8()
+    if h.hz <= 0.0 {
+        let key = if h.family is .Low { 36u32 } else { 37 + h.layer }
+        return Note { on, off, key: key.to_u8(), velocity, tuned: false, bend: 8192 }
+    }
+    let exact = 69.0 + 12.0 * std.f64.log2(h.hz.to_f64() * ratio.to_f64() / 440.0)
+    let key = std.num.clamp(std.f64.round(exact), 0.0, 127.0)
+    let bend = std.num.clamp(8192.0 + (exact - key) * 4096.0, 0.0, 16383.0)
+    Note { on, off, key: key.to_u8(), velocity, tuned: true, bend: std.f64.round(bend).to_u32() }
+}
+
+fn track(name: str, notes: Vec<Note>, channel: u8, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0xff, 3]
+    let text = std.bytes.of_str(name)
+    put_length(mut out, text.len())
+    for b in text { out.push(b) }
+    let now: u64 = 0
+    let bent: u32 = 8192
+    for n in notes {
+        put_length(mut out, n.on - now)
+        if n.bend != bent {
+            for b in [0xe0u8 | channel, (n.bend & 127).to_u8(), (n.bend >> 7).to_u8(), 0] { out.push(b) }
+            bent = n.bend
+        }
+        for b in [0x90u8 | channel, n.key, n.velocity] { out.push(b) }
+        put_length(mut out, n.off - n.on)
+        for b in [0x80u8 | channel, n.key, 0] { out.push(b) }
+        now = n.off
+    }
+    finish_track(mut out, if end > now { end - now } else { 0 })
+    out
+}
+
+fn finish_track(mut out: Vec<u8>, wait: u64) {
+    put_length(mut out, wait)
+    for b in [0xffu8, 0x2f, 0] { out.push(b) }
+}
+
+/// MIDI's own way of writing a number: seven bits a byte, the top bit set on all but the last.
+fn put_length(mut out: Vec<u8>, n: u64) {
+    let shift: u64 = 21
+    while shift > 0 {
+        if n >> shift > 0 { out.push(((n >> shift) & 127).to_u8() | 128) }
+        shift -= 7
+    }
+    out.push((n & 127).to_u8())
+}
+
+fn put_be(mut out: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { out.push(((n >> ((bytes - 1 - i) * 8)) & 255).to_u8()) } }
+
+// ---- Files ----
+
+/// The names of the 25 layers of a slot: 0 for the live phrase, 1 to 4 for a keep.
+pub fn Session.names(s: Session, slot: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let recipe = s.now
+    if slot > 0 && slot < 5 && s.keeps[slot - 1] is .Some(k) { recipe = k.recipe }
+    for k in recipe.picks { out.push(if k.sample < s.pool.samples.len() { s.pool.samples[k.sample].name.clone() } else { "" }) }
+    out
+}
+
+/// Writes one kind of export into `dir` and returns the paths. `name` is the start of every file name.
+pub fn Session.export(s: Session, bank: Bank, what: Export, p: Params, bars: u64, bpm: f64, dir: str, name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    let base = "$dir/${file_name(name)}"
+    let out: Vec<str> = []
+    match what {
+        .Wav => {
+            out.push("$base.wav")
+            std.sys.Fs.write(out[0], audio.encode_wav_i24(bounce(bank, p, bars, bpm))?)?
+        }
+        .Stems => {
+            for (stem, tail) in [(Stem.Drums, "drums"), (Stem.Tonal, "tonal"), (Stem.Texture, "texture")] {
+                let q = p
+                q.stem = stem
+                let path = "$base-$tail.wav"
+                std.sys.Fs.write(path, audio.encode_wav_i24(bounce(bank, q, bars, bpm))?)?
+                out.push(path)
+            }
+        }
+        .Midi => {
+            let slot = slot_in(bank, p.slot)
+            let names = s.names(slot)
+            let ph = bank.slots[slot]
+            if !ph.chimera.is_empty() && names.len() == LAYERS { names.push("chimera ${names[ph.parents[0]]} x ${names[ph.parents[1]]}") }
+            out.push("$base.mid")
+            std.sys.Fs.write(out[0], midi(ph, names, p, bars, bpm))?
+        }
+    }
+    out
+}
+
+/// Keeps a name from reaching into another folder or hiding the file.
+fn file_name(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) { out.push(if b < 32 || b == 47 || b == 58 || b == 92 || (b == 46 && out.is_empty()) { 45 } else { b }) }
+    if out.is_empty() { return "marrow" }
+    std.text.from_utf8(out) ?? "marrow"
+}

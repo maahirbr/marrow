@@ -169,7 +169,7 @@ test "no samples, or samples of one kind only, still work" {
 
 test "a kept phrase goes to its own slot and stays as it was" {
     let s = session(6)
-    let was = build(s.now, s.pool)
+    let was = s.finish()
     s.keep(2)
     s.keep(9)
     s.new_sounds(7)
@@ -203,4 +203,23 @@ test "the quiet end of a loop stays quiet" {
     let quiet = cut_in(p, 0, Slice { start: half, len: half }, mut pcm)
     assert (peak(pcm, 0, loud.frames * 2) - 1.0).abs() < 0.0001
     assert peak(pcm, quiet.at * 2, pcm.len()) < 0.005
+}
+
+test "the chimera and ghost are the same every time, in tune, and inside their sound" (seed: u64) {
+    let s = session(seed + 500)
+    s.set_scale(14, 2)
+    let scale = Scale.builtin(14)
+    let a = s.finish()
+    let b = s.finish()
+    assert a.pcm.eq(b.pcm) && a.ghost.eq(b.ghost) && a.chimera.len() == b.chimera.len()
+    assert !a.chimera.is_empty() && !a.ghost.is_empty()
+    assert a.parents[0] != a.parents[1]
+    for h in a.chimera {
+        assert h.layer == CHIMERA && h.step < STEPS && (h.at + h.frames) * 2 <= a.pcm.len()
+        assert h.density > 0.0 && h.density <= 0.9
+        if h.hz > 0.0 { for r in h.ratios { assert on_scale(scale, h.hz.to_f64() * r.to_f64(), sa_hz(2)) } }
+    }
+    // Everything cast from samples is as it was.
+    let plain = build(s.now, s.pool)
+    assert plain.hits.len() == a.hits.len() && plain.pcm.eq(a.pcm.slice(0, plain.pcm.len()))
 }

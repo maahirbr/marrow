@@ -1,0 +1,176 @@
+namespace marrow
+
+test "a bounce is the right length and what rings at the end is there at the start" {
+    // One long hit on the last step of the bar.
+    let b = one([hit(15, 24000)], flat())
+    let x = bounce(b, EXACT, 1, 120.0)
+    assert x.samples.len() == 96000 * 2
+    assert x.samples[0] > 0.4 && x.samples[12000 * 2] > 0.4 && x.samples[30000 * 2] == 0.0
+    assert (x.samples[0] - x.samples[x.samples.len() - 2]).abs() < 0.001
+    assert bounce(b, EXACT, 4, 124.0).samples.len() == 371613 * 2
+}
+
+test "a real phrase loops without a click, ghost and all" (seed: u64) {
+    let s = session(seed + 300)
+    let b = s.bank()
+    assert !b.slots[0].ghost.is_empty()
+    // Only the ghost: its own steepest step is the measure.
+    let x = bounce(b, Params { density: -1.0, morph: -1.0, tihai: false, ghost_level: 1.0 }, 2, 133.0).samples
+    let n = x.len()
+    assert largest(x) > 0.2
+    let rough: f32 = 0.0
+    for i in 1..(n / 2) { rough = std.num.max(rough, (x[i * 2] - x[i * 2 - 2]).abs()) }
+    assert (x[0] - x[n - 2]).abs() <= rough && (x[1] - x[n - 1]).abs() <= rough
+}
+
+test "the stems add up to the whole" {
+    let s = session(12)
+    let b = s.bank()
+    let p = Params { gain: 0.3, density: 0.9, morph: 1.0 }
+    let all = bounce(b, p, 1, 124.0).samples
+    let sum: Vec<f32> = Vec.filled(all.len(), 0.0)
+    for stem in [Stem.Drums, Stem.Tonal, Stem.Texture] {
+        let q = p
+        q.stem = stem
+        let x = bounce(b, q, 1, 124.0).samples
+        assert largest(x) > 0.02
+        for i in 0..x.len() { sum[i] += x[i] }
+    }
+    for i in 0..all.len() { assert (all[i] - sum[i]).abs() < 0.0001 }
+}
+
+// ---- MIDI ----
+
+fn be(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v * 256 + b[at + i].to_u64() }
+    v
+}
+
+/// One event out of a file: track, tick, first byte, and two more.
+@derive(Copy, Eq)
+struct Event {
+    track: u64
+    tick: u64
+    kind: u8
+    a: u8
+    b: u8
+}
+
+/// Reads a file back, checking its shape on the way.
+fn events(b: Vec<u8>) -> Vec<Event> fails { Silent } {
+    if !b[0..4].eq(std.bytes.of_str("MThd")) || be(b, 4, 4) != 6 || be(b, 8, 2) != 1 { fail Silent {} }
+    let out: Vec<Event> = []
+    let at: u64 = 14
+    for t in 0..be(b, 10, 2) {
+        if !b[at..(at + 4)].eq(std.bytes.of_str("MTrk")) { fail Silent {} }
+        let end = at + 8 + be(b, at + 4, 4)
+        at += 8
+        let tick: u64 = 0
+        while at < end {
+            let wait: u64 = 0
+            while b[at] >= 128 {
+                wait = (wait + (b[at] & 127).to_u64()) * 128
+                at += 1
+            }
+            tick += wait + b[at].to_u64()
+            at += 1
+            out.push(Event { track: t, tick, kind: b[at], a: b[at + 1], b: b[at + 2] })
+            at += if b[at] == 0xff { 3 + b[at + 2].to_u64() } else { 3 }
+        }
+        if at != end { fail Silent {} }
+    }
+    if at != b.len() { fail Silent {} }
+    out
+}
+
+fn notes_on(e: Vec<Event>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for x in e { if x.kind != 0xff && x.kind & 0xf0 == 0x90 { out.push(x) } }
+    out
+}
+
+test "midi has each hit at its time, on its note, bent into tune" {
+    let h = hit(4, 24000)
+    h.hz = 440.0
+    // Komal Re above A: 90.2 cents, so B flat pulled down by 9.8.
+    h.ratios = [1.0534979; 5]
+    h.late = 0.5
+    let k = hit(8, 24000)
+    k.family = .Low
+    k.layer = 1
+    let b = one([h, k], flat())
+    let e = events(midi(b.slots[0], ["a", "kick"], Params { drift: 1.0, tihai: false }, 2, 120.0))?
+    let n = notes_on(e)
+    assert n.len() == 4
+    assert n[0].tick == 4 * 120 + 60 && n[1].tick == 20 * 120 + 60 && n[0].a == 70
+    assert n[2].tick == 8 * 120 && n[2].a == 36 && n[2].kind == 0x99
+    let bends: u64 = 0
+    for x in e {
+        if x.kind != 0xff && x.kind & 0xf0 == 0xe0 {
+            bends += 1
+            let v = x.a.to_i64() + x.b.to_i64() * 128 - 8192
+            assert v > -406 && v < -396
+        }
+        // Everything ends inside the loop.
+        assert x.tick <= 32 * 120
+    }
+    assert bends == 1
+}
+
+test "midi lists the hits that are heard, no more and no fewer" (seed: u64) {
+    let s = session(seed + 60)
+    let ph = s.bank().slots[0].clone()
+    for p in [Params {}, Params { density: 1.0, gap: 0.0, morph: 1.0 }, Params { tihai: false, density: 0.2 }] {
+        let made = notes_on(events(midi(ph, [], p, 4, 124.0))?).len()
+        // The engine's own count, one layer of flat sound at a time would be slow, so count its decisions.
+        let q = for_export(p, 4, 124.0)
+        let want: u64 = 0
+        for bar in 0..4i64 {
+            for st in 0..STEPS {
+                let (answering, landing) = turnaround(ph, bar, st, q)
+                if !answering {
+                    for i in ph.first[st]..ph.first[st + 1] { if plays(ph, ph.hits[i], i, bar, landing, q) { want += 1 } }
+                    for i in 0..ph.chimera.len() { if ph.chimera[i].step == st && plays(ph, ph.chimera[i], i, bar, landing, q) { want += 1 } }
+                }
+                for t in ph.tihai { if (answering && t.step == st) || (landing && t.step == STEPS) { want += 1 } }
+            }
+        }
+        assert made == want && made > 0
+    }
+}
+
+test "midi and audio start their notes together" {
+    // Hits with every reason to be skipped: density, break, chance, and a tihai.
+    let hits: Vec<Hit> = []
+    for st in 0..STEPS {
+        let h = hit(st, 300)
+        h.chance = 0.6
+        h.density = st.to_f32() / 16.0
+        h.gap = 1.0 - h.density
+        hits.push(h)
+    }
+    let b = one(hits, flat())
+    b.slots[0].seed = 99
+    b.slots[0].tihai_from = 8
+    for st in [8u64, 12, 16] { b.slots[0].tihai.push(hit(st, 300)) }
+    let p = Params { density: 0.8, gap: 0.3, drift: 0.0, tihai: true }
+    let x = bounce(b, p, 4, 120.0).samples
+    let left: Vec<f32> = []
+    for i in 0..(x.len() / 2) { left.push(x[i * 2]) }
+    let n = notes_on(events(midi(b.slots[0], [], p, 4, 120.0))?)
+    assert n.len() > 12
+    assert starts(left) == n.len()
+    for e in n { assert left[e.tick * 50] != 0.0 && (e.tick == 0 || left[e.tick * 50 - 1] == 0.0) }
+}
+
+test "midi numbers of every size, and file names that stay put" {
+    for (n, want) in [(0u64, [0u8].to_vec()), (127, [127u8].to_vec()), (128, [129u8, 0].to_vec()), (16383, [255u8, 127].to_vec()), (2097152, [129u8, 128, 128, 0].to_vec())] {
+        let out: Vec<u8> = []
+        put_length(mut out, n)
+        assert out.eq(want)
+    }
+    assert file_name("../a/b:c") == "-.-a-b-c"
+    assert file_name("") == "marrow"
+    assert file_name("raag 7") == "raag 7"
+}

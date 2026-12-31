@@ -249,6 +249,19 @@ Tuned and scored on about 900 labelled samples that ship with GarageBand and Log
 - **A loop's role is a vote** over up to eight of its hits, and its descriptor is the loudest hit of the winning role.
 - Known weak spots: 16 of 42 bass loops still come out as kick, so they won't be tuned. Some deep electronic kicks come out as bass. Notes under 28 Hz are never read. The cache keeps entries for files that changed or went away, so M4 should drop them. Hit detection holds about 100 KB per second of sound, which relies on the decoder's 30 s cap.
 
+### 5.3 What Milestone 3 changed (31 Dec 2026)
+
+Where this differs from sections 1 and 2, this wins.
+
+- **Phase from loudness works.** Rebuilding phases with the section 1.2 method and measuring the loudness again comes back within about 1.4% on a plucked note. The formulas there are right as written for zero-phase frames.
+- **Morph adds loudness straight, not in quadrature.** The hills carry no phase at that point, so nothing can cancel, and only a straight sum gives back A exactly at the start and B exactly at the end. It lasts as long as the longer sound, because it has to end on B.
+- **Intersect keeps each partial's own shape.** Using the widened copies as the result (section 1.5) flattens each peak, and the phase step then hears several pitches in one: a shared 500 Hz tone came out at a tenth of its level. The widened copies now only decide how much of the real shape stays.
+- **Intersect moves A onto B's note first** when both have a pitch, at most half an octave.
+- **Loudness.** Results are levelled to a peak of 1, by at most 24 dB. A pad crossed with a hi-hat has nothing in common and gives no sound, and that blend is left out.
+- **Ghost uses the middle loudness over time** of each bin in place of the flux gate and the two median filters of section 2.2. An attack lasts a frame or two, so it is never the middle value. One 8192 FFT size does both jobs.
+- **The ghost loop is a fixed 262144 frames** (5.5 s) and not a number of bars. It has no beat, so a tempo change never has to make it again. Exports fade its end into its start over 100 ms.
+- **Cost:** about 0.17 s for a new phrase from real samples with all three blends and the ghost, on the worker.
+
 ---
 
 ## 6. Key Citations

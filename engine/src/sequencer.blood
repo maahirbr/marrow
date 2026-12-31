@@ -12,6 +12,8 @@ pub const STEPS: u64 = 16
 /// Bars before the phrase comes round. With the tihai on, the last of them leads into the first.
 pub const CYCLE: i64 = 4
 pub const SPREADS: u64 = 5
+/// The layer number of the chimera, which comes after the 24 cast from samples.
+pub const CHIMERA: u32 = 24
 /// Longest piece of a sample one hit can hold: 6 s.
 const MAX_CUT: u64 = 288000
 
@@ -50,7 +52,7 @@ pub struct Hit {
     ratios: [f32; 5]
     left: f32
     right: f32
-    /// Heard when the Density knob is above this.
+    /// Heard when the Density knob is above this. For the chimera it is the Morph knob.
     density: f32
     /// Silenced when the Break knob is above this. 2 means never.
     gap: f32
@@ -76,13 +78,19 @@ pub struct Phrase {
     /// Sam: step 0 of the next cycle, stored here as step 16.
     tihai: Vec<Hit>
     tihai_from: u64
+    /// The hits of the layer made by blending two others.
+    chimera: Vec<Hit>
+    /// The two layers it was made from.
+    parents: [u64; 2]
     seed: u64
     /// Interleaved stereo at 48 kHz.
     pcm: Vec<f32>
+    /// The bed: a stereo loop at 48 kHz, `GHOST_FRAMES` long or empty.
+    ghost: Vec<f32>
 }
 
 pub fn Phrase.empty() -> Phrase {
-    Phrase { hits: [], first: Vec.filled(STEPS + 1, 0), tihai: [], tihai_from: STEPS, seed: 0, pcm: [] }
+    Phrase { hits: [], first: Vec.filled(STEPS + 1, 0), tihai: [], tihai_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], ghost: [] }
 }
 
 fn below(mut s: u64, n: u64) -> u64 { std.num.min((audio.rng_u01(mut s).to_f64() * n.to_f64()).to_u64(), n - 1) }
@@ -289,7 +297,13 @@ fn pick_fx(f: Family, mut s: u64) -> Fx {
     }
 }
 
-/// Runs on the worker. Layers whose sample is missing are left out.
+/// The Break setting that silences a step. The silence grows from `from` as the knob turns.
+fn gap_of(st: u64, from: u64) -> f32 {
+    let into = (st + STEPS - from) % STEPS
+    if into < 8 && st != 0 { (into.to_f32() + 0.5) / 8.0 } else { 2.0 }
+}
+
+/// Runs on the worker. Layers whose sample is missing are left out. `Studio.dress` adds the chimera and ghost.
 pub fn build(r: Recipe, p: Pool) -> Phrase {
     let out = Phrase.empty()
     let scale = Scale.builtin(r.scale)
@@ -325,7 +339,6 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
             let stretch = 0.7 + 0.6 * unit(mut s)
             let fx = pick_fx(family, mut s)
             let reach = 2.0 * unit(mut s).to_f64() - 1.0
-            let into = (st + STEPS - gap_at) % STEPS
             let anchor = l == 0 && st == 0
             all.push(Hit {
                 step: st
@@ -337,7 +350,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
                 left: g * pan_l
                 right: g * pan_r
                 density: if anchor { 0.0 } else { joins + (1.0 - joins) * (i.to_f32() + 0.8 * unit(mut s)) / steps.len().to_f32() }
-                gap: if into < 8 && !anchor { (into.to_f32() + 0.5) / 8.0 } else { 2.0 }
+                gap: if anchor { 2.0 } else { gap_of(st, gap_at) }
                 chance: if anchor { 1.0 } else { 0.6 + 0.4 * unit(mut s) }
                 late: if st % 4 == 0 { 0.1 * unit(mut s) } else { 0.4 * unit(mut s) }
                 short: short * stretch
@@ -414,6 +427,102 @@ fn add_tihai(mut out: Phrase, r: Recipe, p: Pool, scale: Scale, sa: f64, voices:
     }
 }
 
+// ---- Chimera and ghost ----
+
+/// Longest sound the worker blends: 1.5 s.
+const BLEND_FRAMES: u64 = 72000
+
+/// A hit's sound as it is first heard: at the pitch it snaps to, or moved `ratio` times that.
+fn as_heard(ph: Phrase, h: Hit, ratio: f64, most: u64) -> Vec<f32> {
+    let step = h.ratios[0].to_f64() * ratio
+    let out: Vec<f32> = []
+    for i in 0..std.num.min((h.frames.to_f64() / step).to_u64(), most) {
+        let (l, r) = read_fast(ph.pcm, h.at, h.frames, i.to_f64() * step, step)
+        out.push(l)
+        out.push(r)
+    }
+    out
+}
+
+/// Adds the two layers that are made and not played from a sample.
+pub fn Studio.dress(st: Studio, mut ph: Phrase, r: Recipe) {
+    let scale = Scale.builtin(r.scale)
+    let sa = sa_hz(r.root)
+    // One hit from each layer that sounds.
+    let layers: Vec<Hit> = []
+    for l in 0..LAYERS {
+        for h in ph.hits {
+            if h.layer.to_u64() == l {
+                layers.push(h)
+                break
+            }
+        }
+    }
+    let s = r.tihai + 2
+    st.add_chimera(mut ph, layers, r, scale, sa, mut s)
+    // The bed comes from the first four sounds that hold a note.
+    let held: Vec<Vec<f32>> = []
+    for h in layers { if held.len() < 4 && h.hz > 0.0 && h.family is .Tonal | .Texture { held.push(as_heard(ph, h, 1.0, HEARD)) } }
+    ph.ghost = st.ghost(held, scale, sa, next_seed(mut s))
+}
+
+/// Blends a note with something else, drums first, all three ways, and gives the results a rhythm.
+fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, scale: Scale, sa: f64, mut s: u64) {
+    let notes: Vec<Hit> = []
+    for h in layers { if h.family is .Tonal | .Texture { notes.push(h) } }
+    if notes.is_empty() { return }
+    let b = notes[below(mut s, notes.len())]
+    let drums: Vec<Hit> = []
+    let rest: Vec<Hit> = []
+    for h in layers {
+        if h.layer == b.layer { continue }
+        if h.family is .Percussive { drums.push(h) }
+        rest.push(h)
+    }
+    if rest.is_empty() { return }
+    let from = if !drums.is_empty() && unit(mut s) < 0.6 { drums } else { rest }
+    let a = from[below(mut s, from.len())]
+    ph.parents = [a.layer.to_u64(), b.layer.to_u64()]
+    let hz_a = a.hz.to_f64() * a.ratios[0].to_f64()
+    let hz_b = b.hz.to_f64() * b.ratios[0].to_f64()
+    // Two notes share the most partials when they are the same note, so for the intersect A moves to B's.
+    let meet: f64 = 1.0
+    if hz_a > 0.0 && hz_b > 0.0 {
+        let apart = std.f64.log2(hz_b / hz_a)
+        meet = std.f64.exp2(apart - std.f64.round(apart))
+    }
+    let y = as_heard(ph, b, 1.0, BLEND_FRAMES)
+    let made: Vec<Cutting> = []
+    for how in [Blend.Cross, Blend.Morph, Blend.Intersect] {
+        let x = as_heard(ph, a, if how is .Intersect { meet } else { 1.0 }, BLEND_FRAMES)
+        let out = st.blend(how, x, y, hz_a, next_seed(mut s))
+        if out.is_empty() { continue }
+        made.push(Cutting { at: ph.pcm.len() / 2, frames: out.len() / 2, hz: hz_b })
+        for v in out { ph.pcm.push(v) }
+    }
+    if made.is_empty() { return }
+    let (pan_l, pan_r) = audio.equal_power_pan(0.8 * (unit(mut s) - 0.5))
+    let q = r.tihai + 1
+    let gap_at = 6 + 2 * below(mut q, 4)
+    let steps = rhythm(.Tonal, CHIMERA.to_u64(), next_seed(mut s))
+    for i in 0..steps.len() {
+        let st = steps[i]
+        let c = made[below(mut s, made.len())]
+        let g: f32 = 0.38 * (if st % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut s) })
+        let reach = 2.0 * unit(mut s).to_f64() - 1.0
+        ph.chimera.push(Hit {
+            step: st, layer: CHIMERA, family: .Tonal, at: c.at, frames: c.frames
+            ratios: ratios(scale, sa, .Tone, c.hz, reach * scale.cents.len().to_f64())
+            left: g * pan_l, right: g * pan_r
+            density: 0.05 + 0.85 * i.to_f32() / steps.len().to_f32()
+            gap: gap_of(st, gap_at)
+            chance: 0.7 + 0.3 * unit(mut s)
+            late: 0.3 * unit(mut s)
+            short: 1.0, long: 10.0, fade: 0.02, fx: .None, hz: c.hz.to_f32(), comb_hz: 440.0
+        })
+    }
+}
+
 // ---- Session ----
 
 /// Everything the main thread edits: the recipe being heard, its history, and the four keep slots.
@@ -422,15 +531,22 @@ pub struct Session {
     now: Recipe
     past: Vec<Recipe>
     future: Vec<Recipe>
-    keeps: Vec<Option<Recipe>>
+    keeps: Vec<Option<Keep>>
+    studio: Studio
+}
+
+/// A kept phrase stays finished, so a change to the live one doesn't make it again.
+pub struct Keep {
+    recipe: Recipe
+    phrase: Phrase
 }
 
 const HISTORY: u64 = 64
 
 pub fn Session.new(move pool: Pool) -> Session {
-    let keeps: Vec<Option<Recipe>> = []
+    let keeps: Vec<Option<Keep>> = []
     for _ in 0..4u64 { keeps.push(.None) }
-    Session { pool, now: Recipe.empty(), past: [], future: [], keeps }
+    Session { pool, now: Recipe.empty(), past: [], future: [], keeps, studio: Studio.new() }
 }
 
 fn Session.change(mut s: Session, move r: Recipe) {
@@ -474,16 +590,22 @@ pub fn Session.redo(mut s: Session) -> bool {
 }
 
 /// Slots are 0 to 3 here.
-pub fn Session.keep(mut s: Session, slot: u64) { if slot < 4 { s.keeps[slot] = .Some(s.now.clone()) } }
+pub fn Session.keep(mut s: Session, slot: u64) { if slot < 4 { s.keeps[slot] = .Some(Keep { recipe: s.now.clone(), phrase: s.finish() }) } }
+
+fn Session.finish(s: Session) -> Phrase {
+    let ph = build(s.now, s.pool)
+    s.studio.dress(mut ph, s.now)
+    ph
+}
 
 /// The live phrase and the four keeps, ready to play. An empty slot plays the live phrase.
 pub fn Session.bank(s: Session) -> Bank {
-    let slots: Vec<Phrase> = [build(s.now, s.pool)]
+    let slots: Vec<Phrase> = [s.finish()]
     let filled: [bool; 5] = [true, false, false, false, false]
     for i in 0..4u64 {
         match s.keeps[i] {
-            .Some(r) => {
-                slots.push(build(r, s.pool))
+            .Some(k) => {
+                slots.push(k.phrase.clone())
                 filled[i + 1] = true
             }
             .None => slots.push(Phrase.empty())

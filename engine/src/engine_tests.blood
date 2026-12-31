@@ -520,3 +520,86 @@ test "a host's block size and a crawling tempo change nothing" {
         assert peak(x.l, 0, 409600) > 0.05
     }
 }
+
+// ---- Chimera and ghost ----
+
+test "the morph knob brings in the chimera, and density does not" {
+    let b = blank()
+    b.slots[0].pcm = flat()
+    let h = hit(0, 4000)
+    h.layer = CHIMERA
+    h.density = 0.3
+    b.slots[0].chimera.push(h)
+    assert starts(play(mut Engine.new(48000.0), b, Params { density: 1.0, morph: 0.2, ..EXACT }, 9000, 512).l) == 0
+    let some = play(mut Engine.new(48000.0), b, Params { density: 0.0, morph: 0.4, ..EXACT }, 9000, 512).l[1000]
+    let more = play(mut Engine.new(48000.0), b, Params { density: 0.0, morph: 1.0, ..EXACT }, 9000, 512).l[1000]
+    assert (some - 0.35).abs() < 0.001 && (more - 0.5).abs() < 0.001
+}
+
+/// A bank whose ghost is a steady tone that fits its loop.
+fn humming(cycles: f64) -> Bank {
+    let b = blank()
+    for i in 0..GHOST_FRAMES {
+        let y = (0.5 * std.f64.sin(2.0 * PI * cycles * i.to_f64() / GHOST_FRAMES.to_f64())).to_f32()
+        b.slots[0].ghost.push(y)
+        b.slots[0].ghost.push(y)
+    }
+    b
+}
+
+test "the ghost fades in, loops, obeys its knobs and stops with the music" {
+    for sr in [44100.0f64, 48000.0, 96000.0] {
+        let e = Engine.new(sr)
+        let b = humming(600.0)
+        let p = Params { ghost_level: 0.8, ..EXACT }
+        let t = play(mut e, b, p, 600000, 512)
+        // Two times through at least, with no jump at the join: the tone is at most this steep.
+        let tilt = (0.4 * 2.0 * PI * 600.0 / GHOST_FRAMES.to_f64() * 48000.0 / sr).to_f32()
+        assert steepest(t.l) < 1.02 * tilt
+        assert peak(t.l, 0, 200) < 0.05
+        assert peak(t.l, 300000, 600000) > 0.39 && peak(t.l, 300000, 600000) < 0.41
+        let off = play(mut e, b, Params { ghost: false, ..p }, 100000, 512)
+        assert steepest(off.l) < 1.1 * tilt && off.l[99999] == 0.0
+        play(mut e, b, p, 50000, 512)
+        let stopped = play(mut e, b, Params { playing: false, ..p }, 100000, 512)
+        assert steepest(stopped.l) < 1.1 * tilt && stopped.l[99999] == 0.0
+    }
+}
+
+test "a new phrase's ghost fades in over the old one, which is held until then" {
+    let first = humming(600.0)
+    let second = humming(900.0)
+    let e = Engine.new(48000.0)
+    let p = Params { ghost_level: 1.0, ..EXACT }
+    let a = play(mut e, first, p, 48000, 512)
+    e.adopt()
+    assert e.fading()
+    let l: Vec<f32> = Vec.filled(480, 0.0)
+    let r: Vec<f32> = Vec.filled(480, 0.0)
+    e.render(second, first, mut l.items.slice_mut(0, 480), mut r.items.slice_mut(0, 480), Transport {}, p)
+    let was = a.l[47999]
+    for x in l {
+        assert (x - was).abs() < 0.02
+        was = x
+    }
+    e.render(second, first, mut l.items.slice_mut(0, 480), mut r.items.slice_mut(0, 480), Transport {}, p)
+    assert !e.fading()
+    // Now only the new bank is read.
+    let t = play(mut e, second, p, 48000, 512)
+    assert cycles(t.l) >= 163 && cycles(t.l) <= 166
+}
+
+test "a keep brings its own ghost on the bar line" {
+    let b = humming(600.0)
+    b.slots[1] = humming(2400.0).slots[0].clone()
+    b.filled[1] = true
+    let e = Engine.new(48000.0)
+    let p = Params { ghost_level: 1.0, ..EXACT }
+    play(mut e, b, p, 30000, 512)
+    // The bar ends at frame 96000.
+    let t = play(mut e, b, Params { slot: 1, ..p }, 126000, 512)
+    let before = cycles(t.l[6000..66000])
+    let after = cycles(t.l[66500..126000])
+    assert before >= 136 && before <= 139 && after >= 540 && after <= 549
+    assert steepest(t.l) < 0.06
+}

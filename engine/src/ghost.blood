@@ -1,0 +1,136 @@
+/// The bed under a phrase: the long tones of its own notes, blurred until nothing moves, and pulled towards
+/// the raag. Made on the worker as a loop with no seam. docs/DSP_RESEARCH.md section 2, with the changes in 5.3.
+namespace marrow
+
+const WIDE: u64 = 8192
+const WIDE_HALF: u64 = 4096
+const WIDE_STEP: u64 = 2048
+/// The loop, 5.5 s. It has no beat, so it doesn't need to match the tempo.
+pub const GHOST_FRAMES: u64 = 262144
+/// Longest stretch of each source to listen to, 1.4 s.
+const HEARD: u64 = 65536
+
+/// `sources` are interleaved stereo, already in tune. Gives nothing when they are silent.
+pub fn Studio.ghost(st: Studio, sources: Vec<Vec<f32>>, scale: Scale, sa: f64, seed: u64) -> Vec<f32> {
+    let power: Vec<f64> = Vec.filled(WIDE_HALF + 1, 0.0)
+    for x in sources { st.steady(x, mut power) }
+    let total: f64 = 0.0
+    for v in power { total += v }
+    if !(total > 0.0) { return [] }
+    let pull = raag_mask(scale, sa)
+    let mag: Vec<f32> = []
+    for k in 0..(WIDE_HALF + 1) {
+        let hz = k.to_f64() * RATE / WIDE.to_f64()
+        // Less at the very bottom, darker as it goes up, and gone above 4.5 kHz.
+        let low = (hz / 48.0) * (hz / 48.0)
+        let shape = low / (1.0 + low) * std.f64.pow(std.num.max(hz, 60.0) / 300.0, -0.33) / std.f64.sqrt(1.0 + std.f64.pow(hz / 4500.0, 4.0))
+        mag.push((std.f64.sqrt(power[k]) * pull[k] * shape).to_f32())
+    }
+    let out: Vec<f32> = Vec.filled(GHOST_FRAMES * 2, 0.0)
+    let re: Vec<f32> = Vec.filled(WIDE, 0.0)
+    let im: Vec<f32> = Vec.filled(WIDE, 0.0)
+    let s = seed
+    for f in 0..(GHOST_FRAMES / WIDE_STEP) {
+        re[0] = 0.0
+        im[0] = 0.0
+        re[WIDE_HALF] = 0.0
+        im[WIDE_HALF] = 0.0
+        for k in 1..WIDE_HALF {
+            let hz = k.to_f64() * RATE / WIDE.to_f64()
+            // Low notes are the same on both sides. Higher up the sides drift apart.
+            let apart = smooth((hz - 180.0) / 270.0).to_f32()
+            let a = audio.rng_u01(mut s)
+            let b = a + apart * (audio.rng_u01(mut s) - 0.5)
+            let lr = mag[k] * audio.fast_sin01(a + 0.25)
+            let li = mag[k] * audio.fast_sin01(a)
+            let rr = mag[k] * audio.fast_sin01(b + 0.25)
+            let ri = mag[k] * audio.fast_sin01(b)
+            re[k] = lr - ri
+            im[k] = li + rr
+            re[WIDE - k] = lr + ri
+            im[WIDE - k] = rr - li
+        }
+        st.wide.forward(mut im, mut re)
+        // Frames that run off the end carry on at the start, which is what makes the loop seamless.
+        for i in 0..WIDE {
+            let t = (f * WIDE_STEP + i) % GHOST_FRAMES
+            out[t * 2] += re[i] * st.wide_hann[i]
+            out[t * 2 + 1] += im[i] * st.wide_hann[i]
+        }
+    }
+    let sum: f64 = 0.0
+    let peak: f32 = 0.0
+    for v in out {
+        sum += (v * v).to_f64()
+        peak = std.num.max(peak, v.abs())
+    }
+    // -18 dB, or a little less if a peak would pass -3 dB.
+    let g = std.num.min((0.1259 / std.f64.sqrt(sum / out.len().to_f64())).to_f32(), 0.7 / peak)
+    if !std.f32.is_finite(g) { return [] }
+    for i in 0..out.len() { out[i] = out[i] * g }
+    out
+}
+
+/// Adds what a sound holds on to: for each bin its middle loudness over time. An attack is over in a frame or
+/// two, so it never becomes the middle value and leaves no hiss in the bed.
+fn Studio.steady(st: Studio, x: Vec<f32>, mut power: Vec<f64>) {
+    let len = std.num.min(x.len() / 2, HEARD)
+    let frames = if len > WIDE { (len - WIDE) / WIDE_STEP + 1 } else { 1 }
+    let all: Vec<f32> = Vec.filled(frames * (WIDE_HALF + 1), 0.0)
+    let re: Vec<f32> = Vec.filled(WIDE, 0.0)
+    let im: Vec<f32> = Vec.filled(WIDE, 0.0)
+    for f in 0..frames {
+        for i in 0..WIDE {
+            let t = f * WIDE_STEP + i
+            re[i] = if t < len { st.wide_hann[i] * 0.5 * (x[t * 2] + x[t * 2 + 1]) } else { 0.0 }
+            im[i] = 0.0
+        }
+        st.wide.forward(mut re, mut im)
+        for k in 0..(WIDE_HALF + 1) { all[k * frames + f] = std.f32.sqrt(re[k] * re[k] + im[k] * im[k]) }
+    }
+    let mid: Vec<f64> = []
+    let sum: f64 = 0.0
+    for k in 0..(WIDE_HALF + 1) {
+        let row = k * frames
+        for i in 1..frames {
+            let v = all[row + i]
+            let j = i
+            while j > 0 && all[row + j - 1] > v {
+                all[row + j] = all[row + j - 1]
+                j -= 1
+            }
+            all[row + j] = v
+        }
+        let m = all[row + (frames - 1) / 2].to_f64()
+        mid.push(m * m)
+        sum += m * m
+    }
+    if sum < 1.0e-9 { return }
+    // Every source counts the same, however loud it was.
+    for k in 0..mid.len() { power[k] += mid[k] / sum }
+}
+
+/// How much of each bin to keep: all of it on Sa, less on the other notes, a quarter between them.
+fn raag_mask(scale: Scale, sa: f64) -> Vec<f64> {
+    let g: Vec<f64> = Vec.filled(WIDE_HALF + 1, 0.25)
+    let bin = RATE / WIDE.to_f64()
+    for i in 0..scale.cents.len() {
+        let c = scale.cents[i]
+        let weight: f64 = if i == 0 { 1.0 } else if (c - 701.955).abs() < 35.0 { 0.85 } else if (c - 498.045).abs() < 35.0 { 0.72 } else { 0.6 }
+        let hz = sa * std.f64.exp2(c / 1200.0)
+        while hz < 10000.0 {
+            // Low down only the pillars stay, so the bottom is a drone and not a chord.
+            if hz >= 45.0 && (hz >= 110.0 || weight > 0.7) {
+                let erb = 24.7 * (4.37 * hz / 1000.0 + 1.0)
+                let wide = std.num.max(std.num.min(hz * 0.020423, 0.35 * erb), 0.85 * bin)
+                let first = std.num.max(0.0, (hz - 4.0 * wide) / bin).to_u64()
+                for k in first..std.num.min(((hz + 4.0 * wide) / bin).to_u64() + 1, WIDE_HALF + 1) {
+                    let d = (k.to_f64() * bin - hz) / wide
+                    g[k] = std.num.max(g[k], 0.25 + 0.75 * weight * std.f64.exp(-0.5 * d * d))
+                }
+            }
+            hz = hz * std.f64.exp2(std.num.max(scale.period, 1.0) / 1200.0)
+        }
+    }
+    g
+}

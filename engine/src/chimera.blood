@@ -1,0 +1,592 @@
+/// Three ways to make one new sound out of two. Runs on the worker and leaves finished audio for the audio
+/// thread, so it adds no latency. The maths is in docs/DSP_RESEARCH.md section 1; what was simplified, and
+/// why, is in section 5.3.
+namespace marrow
+
+const N: u64 = 2048
+const HALF: u64 = 1024
+const BINS: u64 = 1025
+const STEP: u64 = 512
+/// Size of the small FFT that smooths a spectrum into its outline.
+const TINY: u64 = 512
+
+@derive(Copy, Eq)
+pub enum Blend {
+    /// B's notes, spoken with A's shape.
+    Cross
+    /// Starts as A and glides into B, partial by partial.
+    Morph
+    /// Only what the two share.
+    Intersect
+}
+
+/// The FFT plans and windows the worker keeps.
+pub struct Studio {
+    plan: Plan
+    tiny: Plan
+    wide: Plan
+    hann: Vec<f32>
+    wide_hann: Vec<f32>
+}
+
+pub fn Studio.new() -> Studio {
+    Studio { plan: Plan.new(N), tiny: Plan.new(TINY), wide: Plan.new(WIDE), hann: hann(N), wide_hann: hann(WIDE) }
+}
+
+fn hann(n: u64) -> Vec<f32> {
+    let w: Vec<f32> = []
+    for i in 0..n { w.push((0.5 - 0.5 * std.f64.cos(2.0 * PI * i.to_f64() / n.to_f64())).to_f32()) }
+    w
+}
+
+/// Every frame's spectrum, frame after frame. Frame n is centred on sample n * STEP, and phases are measured
+/// from that centre.
+struct Spectrum {
+    frames: u64
+    lr: Vec<f32>
+    li: Vec<f32>
+    rr: Vec<f32>
+    ri: Vec<f32>
+    /// Both channels together.
+    mag: Vec<f32>
+}
+
+fn Spectrum.blank(frames: u64) -> Spectrum {
+    let n = frames * BINS
+    Spectrum { frames, lr: Vec.filled(n, 0.0), li: Vec.filled(n, 0.0), rr: Vec.filled(n, 0.0), ri: Vec.filled(n, 0.0), mag: Vec.filled(n, 0.0) }
+}
+
+/// Reads interleaved stereo as if it were followed by silence.
+fn Studio.listen(st: Studio, x: [f32], frames: u64) -> Spectrum {
+    let s = Spectrum.blank(frames)
+    let re: Vec<f32> = Vec.filled(N, 0.0)
+    let im: Vec<f32> = Vec.filled(N, 0.0)
+    for f in 0..frames {
+        for i in 0..N {
+            // Sample f * STEP + i - HALF, stored with the window's middle first.
+            let at = f * STEP + i
+            let k = (i + HALF) & (N - 1)
+            let there = at >= HALF && (at - HALF) * 2 + 1 < x.len()
+            re[k] = if there { st.hann[i] * x[(at - HALF) * 2] } else { 0.0 }
+            im[k] = if there { st.hann[i] * x[(at - HALF) * 2 + 1] } else { 0.0 }
+        }
+        st.plan.forward(mut re, mut im)
+        // Left went in as the real part and right as the imaginary part; this pulls them apart again.
+        for k in 0..BINS {
+            let j = (N - k) & (N - 1)
+            let b = f * BINS + k
+            let lr = 0.5 * (re[k] + re[j])
+            let li = 0.5 * (im[k] - im[j])
+            let rr = 0.5 * (im[k] + im[j])
+            let ri = 0.5 * (re[j] - re[k])
+            s.lr[b] = lr
+            s.li[b] = li
+            s.rr[b] = rr
+            s.ri[b] = ri
+            s.mag[b] = std.f32.sqrt(0.5 * (lr * lr + li * li + rr * rr + ri * ri))
+        }
+    }
+    s
+}
+
+/// Back to interleaved stereo.
+fn Studio.speak(st: Studio, s: Spectrum, len: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(len * 2, 0.0)
+    let sum: Vec<f32> = Vec.filled(len, 0.0)
+    let re: Vec<f32> = Vec.filled(N, 0.0)
+    let im: Vec<f32> = Vec.filled(N, 0.0)
+    let scale: f32 = 1.0 / N.to_f32()
+    for f in 0..s.frames {
+        for k in 0..BINS {
+            let b = f * BINS + k
+            let j = (N - k) & (N - 1)
+            // The top and bottom bins of a real sound have no imaginary part.
+            let edge = k == 0 || k == HALF
+            let li: f32 = if edge { 0.0 } else { s.li[b] }
+            let ri: f32 = if edge { 0.0 } else { s.ri[b] }
+            re[k] = s.lr[b] - ri
+            im[k] = li + s.rr[b]
+            re[j] = s.lr[b] + ri
+            im[j] = s.rr[b] - li
+        }
+        // Swapping the two parts on the way in and out turns the forward transform into the inverse.
+        st.plan.forward(mut im, mut re)
+        for i in 0..N {
+            let at = f * STEP + i
+            if at < HALF || at - HALF >= len { continue }
+            let t = at - HALF
+            let k = (i + HALF) & (N - 1)
+            let w = st.hann[i]
+            out[t * 2] += re[k] * w * scale
+            out[t * 2 + 1] += im[k] * w * scale
+            sum[t] += w * w
+        }
+    }
+    for t in 0..len {
+        let g = 1.0 / std.num.max(sum[t], 0.001)
+        out[t * 2] = out[t * 2] * g
+        out[t * 2 + 1] = out[t * 2 + 1] * g
+    }
+    out
+}
+
+/// Blends two interleaved stereo sounds. `hz` is A's pitch, 0 when it has none. Gives nothing when they have
+/// too little in common to be heard.
+pub fn Studio.blend(st: Studio, how: Blend, a: Vec<f32>, b: Vec<f32>, hz: f64, seed: u64) -> Vec<f32> {
+    let short = std.num.min(a.len(), b.len()) / 2
+    // A morph ends on B, so it lasts as long as the longer one.
+    let len = if how is .Morph { std.num.max(a.len(), b.len()) / 2 } else { short }
+    if short < 64 { return [] }
+    let frames = (len + HALF) / STEP + 1
+    let x = st.listen(a, frames)
+    let y = st.listen(b, frames)
+    let out: Vec<f32> = match how {
+        .Cross => st.cross(x, y, a, len, hz)
+        .Morph => st.speak(rebuild(morph(x, y), x, y, seed), len)
+        .Intersect => st.speak(rebuild(intersect(x, y), x, y, seed), len)
+    }
+    // Level to a peak of 1, but never by more than 24 dB: past that there was nothing there.
+    let peak: f32 = 0.0
+    for v in out { peak = std.num.max(peak, v.abs()) }
+    if !(peak > 0.0631) || !std.f32.is_finite(peak) { return [] }
+    let tail = std.num.min(len, 480)
+    for t in 0..len {
+        let left = len - 1 - t
+        let g = if left < tail { left.to_f32() / tail.to_f32() / peak } else { 1.0 / peak }
+        out[t * 2] = out[t * 2] * g
+        out[t * 2 + 1] = out[t * 2 + 1] * g
+    }
+    out
+}
+
+// ---- Cross ----
+
+/// Gives B the outline of A's spectrum, frame by frame, and A's rise and fall.
+fn Studio.cross(st: Studio, x: Spectrum, move y: Spectrum, a: Vec<f32>, len: u64, hz: f64) -> Vec<f32> {
+    // Above this quefrency lies A's own pitch, which must not leak into the outline.
+    let order_a = if hz > 0.0 { std.num.clamp(0.5 * RATE / hz, 16.0, 48.0).to_u64() } else { 32 }
+    let lift_a = lifter(order_a)
+    let lift_b = lifter(24)
+    let floor_a: Vec<f32> = Vec.filled(TINY, 0.0)
+    let floor_b: Vec<f32> = Vec.filled(TINY, 0.0)
+    let re: Vec<f32> = Vec.filled(TINY, 0.0)
+    let im: Vec<f32> = Vec.filled(TINY, 0.0)
+    for f in 0..x.frames {
+        coarse(x.mag[(f * BINS)..((f + 1) * BINS)], mut floor_a)
+        coarse(y.mag[(f * BINS)..((f + 1) * BINS)], mut floor_b)
+        for i in 0..TINY {
+            re[i] = floor_a[i]
+            im[i] = floor_b[i]
+        }
+        // Smooth, lift back up to the peaks, and smooth again: the outline settles on top of the partials. Both
+        // spectra are symmetric, so one complex transform carries the two without mixing them.
+        for turn in 0..6u64 {
+            st.tiny.forward(mut re, mut im)
+            for q in 0..TINY {
+                re[q] = re[q] * lift_a[q]
+                im[q] = im[q] * lift_b[q]
+            }
+            st.tiny.forward(mut re, mut im)
+            if turn == 5 { break }
+            for i in 0..TINY {
+                re[i] = std.num.max(re[i], floor_a[i])
+                im[i] = std.num.max(im[i], floor_b[i])
+            }
+        }
+        let top: f32 = -100.0
+        for i in 0..TINY { top = std.num.max(top, im[i]) }
+        // Below 1% of B's loudest there is nothing worth lifting.
+        let least = top - 4.6
+        for k in 0..BINS {
+            let j = k / 4
+            let t = (k % 4).to_f32() / 4.0
+            let n = std.num.min(j + 1, TINY / 2)
+            let ea = re[j] + t * (re[n] - re[j])
+            let eb = std.num.max(im[j] + t * (im[n] - im[j]), least)
+            let g: f32 = if k == 0 || k == HALF { 0.0 } else { std.f32.exp(ea - 0.75 * eb) }
+            let b = f * BINS + k
+            y.lr[b] = y.lr[b] * g
+            y.li[b] = y.li[b] * g
+            y.rr[b] = y.rr[b] * g
+            y.ri[b] = y.ri[b] * g
+        }
+    }
+    let out = st.speak(y, len)
+    // A frame is 43 ms long and smears an attack across it. A's own envelope cuts it sharp again.
+    let up = (1.0 - std.f64.exp(-1.0 / (0.002 * RATE))).to_f32()
+    let down = (1.0 - std.f64.exp(-1.0 / (0.04 * RATE))).to_f32()
+    let env: Vec<f32> = []
+    let e: f32 = 0.0
+    let top: f32 = 0.000001
+    for t in 0..len {
+        let v = std.num.max(a[t * 2].abs(), a[t * 2 + 1].abs())
+        e += (v - e) * (if v > e { up } else { down })
+        env.push(e)
+        top = std.num.max(top, e)
+    }
+    let much: f32 = if hz > 0.0 { 0.25 } else { 0.75 }
+    for t in 0..len {
+        let g = 1.0 - much + much * env[t] / top
+        out[t * 2] = out[t * 2] * g
+        out[t * 2 + 1] = out[t * 2 + 1] * g
+    }
+    out
+}
+
+/// Keeps the slow ripples of a log spectrum and drops the fast ones. Includes the FFT's 1 / size.
+fn lifter(order: u64) -> Vec<f32> {
+    let w: Vec<f32> = Vec.filled(TINY, 0.0)
+    w[0] = 1.0 / TINY.to_f32()
+    for q in 1..(order + 1) {
+        let g = ((0.54 + 0.46 * std.f64.cos(PI * q.to_f64() / order.to_f64())) / TINY.to_f64()).to_f32()
+        w[q] = g
+        w[TINY - q] = g
+    }
+    w
+}
+
+/// A quarter of the bins, each the loudest of its neighbours, as logs, mirrored into a full circle.
+fn coarse(mag: [f32], mut out: Vec<f32>) {
+    let top: f32 = 0.0
+    for m in mag { top = std.num.max(top, m) }
+    let least = 0.0001 * top + 1.0e-12
+    for j in 0..(TINY / 2 + 1) {
+        let m = least
+        for k in (if j == 0 { 0 } else { j * 4 - 1 })..std.num.min(j * 4 + 3, BINS) { m = std.num.max(m, mag[k]) }
+        let v = std.f32.ln(m)
+        out[j] = v
+        out[(TINY - j) & (TINY - 1)] = v
+    }
+}
+
+// ---- Morph ----
+
+/// Loudness per bin, and where each bin takes its left and right from: A's bin k is k, B's is k + BINS.
+struct Sketch {
+    mag: Vec<f32>
+    from: Vec<u32>
+}
+
+/// One hill of a spectrum.
+@derive(Copy)
+struct Hill {
+    lo: u64
+    hi: u64
+    top: f64
+    mass: f64
+}
+
+fn hills(m: [f32]) -> Vec<Hill> {
+    let out: Vec<Hill> = []
+    let lo: u64 = 1
+    while lo < HALF {
+        // Up to the top, then down to the next dip.
+        let k = lo
+        while k + 1 < HALF && m[k + 1] >= m[k] { k += 1 }
+        let hi = k
+        while hi + 1 < HALF && m[hi + 1] < m[hi] { hi += 1 }
+        let mass: f64 = 0.0
+        for i in lo..(hi + 1) { mass += m[i].to_f64() }
+        // A parabola through the top three bins finds the partial between bins.
+        let a = m[k - 1].to_f64()
+        let b = m[k].to_f64()
+        let c = m[k + 1].to_f64()
+        let bend = a - 2.0 * b + c
+        let off = if bend < -1.0e-12 { std.num.clamp(0.5 * (a - c) / bend, -0.5, 0.5) } else { 0.0 }
+        if mass > 0.0 { out.push(Hill { lo, hi, top: k.to_f64() + off, mass }) }
+        lo = hi + 1
+    }
+    out
+}
+
+/// Moves A's spectrum into B's over the length of the sound. Each partial travels to the one that sits at the
+/// same share of the total loudness, so notes glide instead of fading through each other.
+fn morph(x: Spectrum, y: Spectrum) -> Sketch {
+    let s = Sketch { mag: Vec.filled(x.frames * BINS, 0.0), from: Vec.filled(x.frames * BINS, 0) }
+    let best: Vec<f32> = Vec.filled(BINS, 0.0)
+    for f in 0..x.frames {
+        let t = f.to_f64() / std.num.max(x.frames - 1, 1).to_f64()
+        let base = f * BINS
+        let a = x.mag[base..(base + BINS)]
+        let b = y.mag[base..(base + BINS)]
+        let p = hills(a)
+        let q = hills(b)
+        let ma: f64 = 0.0
+        let mb: f64 = 0.0
+        for h in p { ma += h.mass }
+        for h in q { mb += h.mass }
+        for k in 0..BINS { best[k] = 0.0 }
+        // Noise has no partials to move, and a silent side has nowhere to send them: those just fade across.
+        let mix: f64 = if ma < 1.0e-6 || mb < 1.0e-6 { 1.0 } else { smooth((std.num.max(noisiness(a), noisiness(b)) - 0.3) / 0.3) }
+        if mix > 0.0 {
+            for k in 0..BINS {
+                let va = a[k] * (mix * (1.0 - t)).to_f32()
+                let vb = b[k] * (mix * t).to_f32()
+                s.mag[base + k] = va + vb
+                best[k] = std.num.max(va, vb)
+                s.from[base + k] = (if va >= vb { k } else { k + BINS }).to_u32()
+            }
+        }
+        if mix >= 1.0 { continue }
+        let level = (1.0 - mix) * ((1.0 - t) * ma + t * mb)
+        let i: u64 = 0
+        let j: u64 = 0
+        let left_a = p[0].mass / ma
+        let left_b = q[0].mass / mb
+        while i < p.len() && j < q.len() {
+            let d = std.num.min(left_a, left_b)
+            let fa = std.f64.ln(p[i].top * RATE / N.to_f64() + 60.0)
+            let fb = std.f64.ln(q[j].top * RATE / N.to_f64() + 60.0)
+            let to = (std.f64.exp((1.0 - t) * fa + t * fb) - 60.0) * N.to_f64() / RATE
+            // The nearer end lends the hill its shape.
+            let (h, src, offset) = if t < 0.5 { (p[i], a, 0u64) } else { (q[j], b, BINS) }
+            let g = d * level / h.mass
+            let shift = to - h.top
+            let first = std.num.max(1.0, std.f64.floor(h.lo.to_f64() + shift)).to_u64()
+            let last = std.num.clamp(std.f64.ceil(h.hi.to_f64() + shift), 0.0, (HALF - 1).to_f64()).to_u64()
+            for k in first..(last + 1) {
+                let from = k.to_f64() - shift
+                if from <= h.lo.to_f64() - 1.0 || from >= h.hi.to_f64() + 1.0 { continue }
+                let c = std.num.clamp(from, 0.0, HALF.to_f64())
+                let n = c.to_u64()
+                let r = (c - n.to_f64()).to_f32()
+                // Outside its own hill the shape is zero, so neighbours add up without doubling.
+                let v0: f32 = if n >= h.lo && n <= h.hi { src[n] } else { 0.0 }
+                let v1: f32 = if n + 1 >= h.lo && n + 1 <= h.hi { src[n + 1] } else { 0.0 }
+                let v = (v0 + r * (v1 - v0)) * g.to_f32()
+                s.mag[base + k] += v
+                if v > best[k] {
+                    best[k] = v
+                    s.from[base + k] = (std.f64.round(c).to_u64() + offset).to_u32()
+                }
+            }
+            left_a -= d
+            left_b -= d
+            // Rounding leaves crumbs of mass behind; they must not stall the walk.
+            if left_a <= 1.0e-12 {
+                i += 1
+                if i < p.len() { left_a = p[i].mass / ma }
+            }
+            if left_b <= 1.0e-12 {
+                j += 1
+                if j < q.len() { left_b = q[j].mass / mb }
+            }
+        }
+    }
+    s
+}
+
+fn smooth(x: f64) -> f64 {
+    let t = std.num.clamp(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 0 for a pure tone, near 0.8 for noise.
+fn noisiness(m: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    let logs: f64 = 0.0
+    for k in 1..HALF {
+        let p = m[k].to_f64() + 1.0e-9
+        sum += p
+        logs += std.f64.ln(p)
+    }
+    let n = (HALF - 1).to_f64()
+    std.f64.exp(logs / n) / (sum / n)
+}
+
+// ---- Intersect ----
+
+fn intersect(x: Spectrum, y: Spectrum) -> Sketch {
+    let s = Sketch { mag: Vec.filled(x.frames * BINS, 0.0), from: Vec.filled(x.frames * BINS, 0) }
+    // Lets partials that miss each other by a bin or two still meet.
+    let near: Vec<f32> = []
+    for d in 0..5u64 { near.push(std.f64.exp(-(d * d).to_f64() / 4.5).to_f32()) }
+    let wa: Vec<f32> = Vec.filled(BINS, 0.0)
+    let wb: Vec<f32> = Vec.filled(BINS, 0.0)
+    for f in 0..x.frames {
+        let base = f * BINS
+        let a = x.mag[base..(base + BINS)]
+        let b = y.mag[base..(base + BINS)]
+        let ra = rms(a)
+        let rb = rms(b)
+        if ra < 1.0e-6 || rb < 1.0e-6 { continue }
+        spread(a, ra, near, mut wa)
+        spread(b, rb, near, mut wb)
+        let level = std.f32.sqrt(ra * rb)
+        for k in 1..HALF {
+            let both = wa[k] * wb[k]
+            // Near 1 where the two are equally strong, near 0 where one is only noise under the other.
+            let alike = 2.0 * both / (wa[k] * wa[k] + wb[k] * wb[k] + 1.0e-12)
+            let real = a[k] / ra + b[k] / rb
+            // The widened copies only decide how much stays. The shape has to be the partial's own, or the phase
+            // step below hears several pitches in one.
+            let shape = real / (wa[k] + wb[k] + 1.0e-12)
+            s.mag[base + k] = (0.95 * std.f32.sqrt(both * alike) * shape + 0.025 * real) * level
+            s.from[base + k] = (if wa[k] > wb[k] { k } else { k + BINS }).to_u32()
+        }
+    }
+    s
+}
+
+fn rms(m: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for v in m { sum += (v * v).to_f64() }
+    std.f64.sqrt(sum / m.len().to_f64()).to_f32()
+}
+
+fn spread(m: [f32], level: f32, near: Vec<f32>, mut out: Vec<f32>) {
+    for k in 0..BINS {
+        let v = m[k]
+        for d in 1..near.len() {
+            if k >= d { v = std.num.max(v, m[k - d] * near[d]) }
+            if k + d < BINS { v = std.num.max(v, m[k + d] * near[d]) }
+        }
+        out[k] = v / level
+    }
+}
+
+// ---- Phase ----
+
+/// Turns a sketch into a full spectrum: works out phases that fit the loudness, then places every bin left
+/// and right as the sound it came from had it.
+fn rebuild(s: Sketch, x: Spectrum, y: Spectrum, seed: u64) -> Spectrum {
+    let phase = phases(s.mag, x.frames, seed)
+    let out = Spectrum.blank(x.frames)
+    for f in 0..x.frames {
+        for k in 0..BINS {
+            let b = f * BINS + k
+            let m = s.mag[b]
+            if m <= 0.0 { continue }
+            let from = s.from[b].to_u64()
+            let c = f * BINS + from % BINS
+            let src = if from < BINS { (x.lr[c], x.li[c], x.rr[c], x.ri[c], x.mag[c]) } else { (y.lr[c], y.li[c], y.rr[c], y.ri[c], y.mag[c]) }
+            let (lr, li, rr, ri, all) = src
+            let gl: f32 = 1.0
+            let gr: f32 = 1.0
+            let lean: f32 = 0.0
+            // Under 120 Hz everything stays in the middle.
+            if all > 1.0e-9 && k > 5 {
+                gl = std.f32.sqrt(lr * lr + li * li) / all
+                gr = std.f32.sqrt(rr * rr + ri * ri) / all
+                lean = std.f32.atan2(li * rr - lr * ri, lr * rr + li * ri) * 0.5
+            }
+            out.lr[b] = m * gl * std.f32.cos(phase[b] + lean)
+            out.li[b] = m * gl * std.f32.sin(phase[b] + lean)
+            out.rr[b] = m * gr * std.f32.cos(phase[b] - lean)
+            out.ri[b] = m * gr * std.f32.sin(phase[b] - lean)
+        }
+    }
+    out
+}
+
+/// Phase from loudness alone (Prusa and Holighaus 2017). For this window the slope of the log loudness
+/// across bins gives the pitch in each bin, and its slope across frames gives the timing. The loudest bins
+/// are settled first and hand their phase on to their neighbours.
+fn phases(mag: Vec<f32>, frames: u64, seed: u64) -> Vec<f32> {
+    let top: f32 = 0.0
+    for m in mag { top = std.num.max(top, m) }
+    let least = std.num.max(top * 0.000001, 1.0e-20)
+    let logs: Vec<f32> = Vec.with_capacity(mag.len())
+    for m in mag { logs.push(std.f32.ln(std.num.max(m, least))) }
+    let gamma: f64 = 0.25645 * (N * N).to_f64()
+    let by_pitch = ((STEP * N).to_f64() / gamma * 0.5).to_f32()
+    let by_time = (-gamma / (STEP * N).to_f64() * 0.5).to_f32()
+    let out: Vec<f32> = Vec.filled(mag.len(), 0.0)
+    let turn: Vec<f32> = Vec.filled(BINS, 0.0)
+    let turn_was: Vec<f32> = Vec.filled(BINS, 0.0)
+    let tilt: Vec<f32> = Vec.filled(BINS, 0.0)
+    let done: Vec<bool> = Vec.filled(BINS, false)
+    let heap: Vec<(f32, u32)> = []
+    let s = seed
+    for f in 0..frames {
+        let base = f * BINS
+        let before = if f > 0 { base - BINS } else { base }
+        let after = if f + 1 < frames { base + BINS } else { base }
+        for k in 0..BINS {
+            let lo = if k > 0 { k - 1 } else { 0 }
+            let hi = std.num.min(k + 1, HALF)
+            // How far the phase turns in one frame. Whole turns are dropped: each bin adds a quarter.
+            turn[k] = (k % 4).to_f32() * 1.5707964 + by_pitch * (logs[base + hi] - logs[base + lo])
+            tilt[k] = by_time * (logs[after + k] - logs[before + k])
+            done[k] = mag[base + k] <= least
+            // Too quiet to matter: any phase will do.
+            if done[k] { out[base + k] = 6.2831855 * audio.rng_u01(mut s) }
+            else if f > 0 && mag[before + k] > least { heap_push(mut heap, mag[before + k], (k + BINS).to_u32()) }
+        }
+        while true {
+            if heap.is_empty() {
+                // A new island of sound starts wherever it is loudest.
+                let at = BINS
+                let most: f32 = 0.0
+                for k in 0..BINS {
+                    if !done[k] && mag[base + k] > most {
+                        most = mag[base + k]
+                        at = k
+                    }
+                }
+                if at == BINS { break }
+                done[at] = true
+                heap_push(mut heap, most, at.to_u32())
+            }
+            let (_, code) = heap_pop(mut heap)
+            let k = code.to_u64()
+            if k >= BINS {
+                k -= BINS
+                if !done[k] {
+                    done[k] = true
+                    out[base + k] = tidy(out[before + k] + 0.5 * (turn_was[k] + turn[k]))
+                    heap_push(mut heap, mag[base + k], k.to_u32())
+                }
+                continue
+            }
+            if k > 0 && !done[k - 1] {
+                done[k - 1] = true
+                out[base + k - 1] = tidy(out[base + k] - 0.5 * (tilt[k] + tilt[k - 1]))
+                heap_push(mut heap, mag[base + k - 1], (k - 1).to_u32())
+            }
+            if k < HALF && !done[k + 1] {
+                done[k + 1] = true
+                out[base + k + 1] = tidy(out[base + k] + 0.5 * (tilt[k] + tilt[k + 1]))
+                heap_push(mut heap, mag[base + k + 1], (k + 1).to_u32())
+            }
+        }
+        for k in 0..BINS { turn_was[k] = turn[k] }
+    }
+    out
+}
+
+/// Drops whole turns, so the number stays small and exact.
+fn tidy(p: f32) -> f32 { p - 6.2831855 * std.f32.round(p / 6.2831855) }
+
+/// A heap with the loudest bin on top.
+fn heap_push(mut h: Vec<(f32, u32)>, m: f32, code: u32) {
+    h.push((m, code))
+    let i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h[up].0 >= h[i].0 { break }
+        let x = h[up]
+        h[up] = h[i]
+        h[i] = x
+        i = up
+    }
+}
+
+fn heap_pop(mut h: Vec<(f32, u32)>) -> (f32, u32) requires h.len() > 0 {
+    let top = h[0]
+    let last = h.pop() ?? top
+    if h.is_empty() { return top }
+    h[0] = last
+    let i: u64 = 0
+    while true {
+        let c = i * 2 + 1
+        if c >= h.len() { break }
+        if c + 1 < h.len() && h[c + 1].0 > h[c].0 { c += 1 }
+        if h[i].0 >= h[c].0 { break }
+        let x = h[c]
+        h[c] = h[i]
+        h[i] = x
+        i = c
+    }
+    top
+}

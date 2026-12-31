@@ -17,11 +17,33 @@ pub struct Params {
     drift: f32 = 0.2
     gain: f32 = 1.0
     tihai: bool = true
+    /// How much of the chimera is heard.
+    morph: f32 = 0.4
+    ghost: bool = true
+    ghost_level: f32 = 0.5
     /// 0 for the live phrase, 1 to 4 for a keep. Changes on the next bar line.
     slot: u64 = 0
     playing: bool = true
     /// Used when the host gives no tempo.
     bpm: f64 = 124.0
+    /// For export: play one part only, and repeat exactly after this many bars. 0 plays on for ever.
+    stem: Stem = .All
+    loop_bars: i64 = 0
+}
+
+/// The parts a phrase is exported in. Added together they make the whole.
+@derive(Copy, Eq)
+pub enum Stem { All, Drums, Tonal, Texture }
+
+/// A bass that plays notes goes with the notes. The chimera goes with the textures, like the ghost.
+pub fn Hit.stem(h: Hit) -> Stem {
+    if h.layer == CHIMERA { return .Texture }
+    match h.family {
+        .Low => if h.hz > 0.0 { .Tonal } else { .Drums }
+        .Percussive => .Drums
+        .Tonal => .Tonal
+        .Texture => .Texture
+    }
 }
 
 /// Where the host is. Leave `synced` false in the standalone app, which keeps its own time.
@@ -101,6 +123,14 @@ pub struct Engine {
     slot: u64
     slot_before: u64
     slot_from: i64
+    /// The ghost: where it is in its loop, how loud, and whose it is.
+    ghost_pos: f64
+    ghost_gain: f32
+    ghost_slot: u64
+    /// The one it is taking over from, and how much of that is left.
+    ghost_was: u64
+    ghost_was_old: bool
+    ghost_fade: f32
 }
 
 pub fn Engine.new(sr: f64) -> Engine {
@@ -143,6 +173,12 @@ pub fn Engine.new(sr: f64) -> Engine {
         slot: 0
         slot_before: 0
         slot_from: 0
+        ghost_pos: 0.0
+        ghost_gain: 0.0
+        ghost_slot: 0
+        ghost_was: 0
+        ghost_was_old: false
+        ghost_fade: 0.0
     }
 }
 
@@ -156,12 +192,18 @@ pub fn Engine.adopt(mut e: Engine) {
             stop(mut v, 0.01 * e.sr)
         }
     }
+    // Caught in the middle of a change of slot, the louder of the two is the one to fade.
+    if e.ghost_fade <= 0.5 {
+        e.ghost_was = e.ghost_slot
+        e.ghost_fade = if e.ghost_gain > 0.0 { 1.0 } else { 0.0 }
+    }
+    e.ghost_was_old = true
 }
 
 @budget(max_heap_allocs: 0)
 pub fn Engine.fading(e: Engine) -> bool {
     for v in e.voices { if v.on && v.old { return true } }
-    false
+    e.ghost_was_old && e.ghost_fade > 0.0
 }
 
 /// Where the play cursor is, in steps since the song's start.
@@ -189,6 +231,7 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
             e.slot_before = e.slot
             e.slot_from = floor_i64(start)
             e.drift_to = floor_i64(start) - 3
+            if e.ghost_gain == 0.0 { e.ghost_pos = 0.0 }
         }
     } else if e.running {
         e.hush()
@@ -222,6 +265,7 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
             e.voices[k] = v
         }
         e.ring_combs(n)
+        e.haunt(bank, old, n, play, p)
         if e.kick {
             e.duck.trigger_kick(1.0)
             e.duck.hold_rem = (0.016 * e.sr).to_u32()
@@ -243,6 +287,52 @@ fn ceiling(x: f32) -> f32 {
     if a <= 0.7 { return x }
     let y = 0.7 + 0.2999 * audio.tanh7((a - 0.7) / 0.3)
     if x < 0.0 { -y } else { y }
+}
+
+/// Adds the ghost to the ducked bus.
+fn Engine.haunt(mut e: Engine, bank: Bank, old: Bank, n: u64, play: bool, p: Params) {
+    let slot = slot_in(bank, if floor_i64(e.done) >= e.slot_from { e.slot } else { e.slot_before })
+    if slot != e.ghost_slot && e.ghost_fade <= 0.0 {
+        e.ghost_was = e.ghost_slot
+        e.ghost_was_old = false
+        e.ghost_fade = 1.0
+        e.ghost_slot = slot
+    }
+    let on = play && p.ghost && p.stem is .All | .Texture
+    let target: f32 = if on { audio.clamp_f32(p.ghost_level, 0.0, 1.0) } else { 0.0 }
+    let glide = (1.0 - std.f64.exp(-1.0 / (0.05 * e.sr))).to_f32()
+    let fall = (1.0 / (0.01 * e.sr)).to_f32()
+    let step = RATE / e.sr
+    for i in 0..n {
+        e.ghost_gain += glide * (target - e.ghost_gain)
+        if target == 0.0 && e.ghost_gain < 0.00001 { e.ghost_gain = 0.0 }
+        if e.ghost_gain > 0.0 {
+            let (l, r) = read_loop(bank.slots[slot_in(bank, e.ghost_slot)].ghost, e.ghost_pos)
+            if e.ghost_fade > 0.0 {
+                let (a, b) = if e.ghost_was_old { read_loop(old.slots[e.ghost_was].ghost, e.ghost_pos) } else { read_loop(bank.slots[e.ghost_was].ghost, e.ghost_pos) }
+                l += (a - l) * e.ghost_fade
+                r += (b - r) * e.ghost_fade
+            }
+            e.soft[i * 2] += l * e.ghost_gain
+            e.soft[i * 2 + 1] += r * e.ghost_gain
+            e.ghost_pos += step
+            if e.ghost_pos >= GHOST_FRAMES.to_f64() { e.ghost_pos -= GHOST_FRAMES.to_f64() }
+        }
+        if e.ghost_fade > 0.0 { e.ghost_fade = std.num.max(0.0, e.ghost_fade - fall) }
+    }
+}
+
+/// Stereo sample from the ghost's loop, which carries on from its end to its start.
+fn read_loop(x: [f32], pos: f64) -> (f32, f32) {
+    if x.len() != GHOST_FRAMES * 2 { return (0.0, 0.0) }
+    let i = pos.to_u64()
+    let f = (pos - i.to_f64()).to_f32()
+    let last = GHOST_FRAMES - 1
+    let a = ((i + last) & last) * 2
+    let b = (i & last) * 2
+    let c = ((i + 1) & last) * 2
+    let d = ((i + 2) & last) * 2
+    (audio.hermite4(x[a], x[b], x[c], x[d], f), audio.hermite4(x[a + 1], x[b + 1], x[c + 1], x[d + 1], f))
 }
 
 fn Engine.hush(mut e: Engine) { for v in mut e.voices { if v.on { stop(mut v, 0.005 * e.sr) } } }
@@ -267,6 +357,8 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
     let due = here + 0.000001 * rate
     let want = slot_in(bank, p.slot)
     let now = floor_i64(e.done)
+    // The ghost changes over exactly on the bar line.
+    let line = e.slot_from.to_f64()
     if want != e.slot {
         // A second change before the bar line only changes where we are going.
         if now >= e.slot_from {
@@ -275,27 +367,27 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
         }
         e.slot = want
     }
+    if line > due { free = std.num.min(free, std.f64.ceil((line - due) / rate).to_u64()) }
     // A hit can be up to one step late, so the step before may still have some to come.
     for s in (now - 1)..(floor_i64(due + n.to_f64() * rate) + 1) {
         let slot = slot_in(bank, if s >= e.slot_from { e.slot } else { e.slot_before })
         let bar = (s - wrap(s, 16)) / 16
         let st = wrap(s, 16).to_u64()
-        let lap = wrap(bar, CYCLE)
         if s > e.drift_to {
             e.drifts[wrap(s, 8).to_u64()] = audio.clamp_f32(p.drift, 0.0, 1.0)
             e.drift_to = s
         }
-        let has_tihai = p.tihai && !bank.slots[slot].tihai.is_empty()
-        let answering = has_tihai && lap == CYCLE - 1 && st >= bank.slots[slot].tihai_from
-        let landing = has_tihai && lap == 0 && st == 0
+        let (answering, landing) = turnaround(bank.slots[slot], bar, st, p)
         if !answering {
             for i in bank.slots[slot].first[st]..bank.slots[slot].first[st + 1] {
                 let h = bank.slots[slot].hits[i]
-                if h.density > p.density || h.gap < p.gap { continue }
-                // The tihai's last stroke takes this layer's place.
-                if landing && lands(bank.slots[slot].tihai, h.layer) { continue }
-                let dice = audio.hash_event_seed(bank.slots[slot].seed, wrap(bar, 1000000).to_u32(), i.to_u32())
-                if audio.rng_u01(mut dice) >= h.chance { continue }
+                if !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
+                let time = s.to_f64() + (h.late * e.drifts[wrap(s, 8).to_u64()]).to_f64()
+                free = std.num.min(free, e.maybe_start(h, slot, time, due, rate, p))
+            }
+            for i in 0..bank.slots[slot].chimera.len() {
+                let h = bank.slots[slot].chimera[i]
+                if h.step != st || !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
                 let time = s.to_f64() + (h.late * e.drifts[wrap(s, 8).to_u64()]).to_f64()
                 free = std.num.min(free, e.maybe_start(h, slot, time, due, rate, p))
             }
@@ -311,6 +403,34 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
     e.done = std.num.max(e.done, due)
     free
 }
+
+/// Whether a step belongs to the tihai, and whether it is the beat the tihai lands on.
+fn turnaround(ph: Phrase, bar: i64, st: u64, p: Params) -> (bool, bool) {
+    if !p.tihai || ph.tihai.is_empty() { return (false, false) }
+    let round = if p.loop_bars > 0 { p.loop_bars } else { CYCLE }
+    let lap = wrap(bar, round)
+    (lap == round - 1 && st >= ph.tihai_from, lap == 0 && st == 0)
+}
+
+/// Whether hit `i` of its list is heard in this bar.
+fn plays(ph: Phrase, h: Hit, i: u64, bar: i64, landing: bool, p: Params) -> bool {
+    let made = h.layer == CHIMERA
+    if h.density > (if made { p.morph } else { p.density }) || h.gap < p.gap { return false }
+    // The tihai's last stroke takes this layer's place.
+    if landing && lands(ph.tihai, h.layer) { return false }
+    let turn = wrap(bar, if p.loop_bars > 0 { p.loop_bars } else { 1000000 })
+    let dice = audio.hash_event_seed(ph.seed, turn.to_u32(), (if made { i + 100000 } else { i }).to_u32())
+    audio.rng_u01(mut dice) < h.chance
+}
+
+/// How long a hit is asked to last, in steps.
+fn Hit.steps(h: Hit, p: Params) -> f32 {
+    let size = audio.clamp_f32(p.size, 0.0, 1.0)
+    h.short + (h.long - h.short) * size * size
+}
+
+/// Its place among the five settings of the Pitch knob.
+fn pitch_at(p: Params) -> u64 { (audio.clamp_f32(p.spread, 0.0, 1.0) * (SPREADS - 1).to_f32() + 0.5).to_u64() }
 
 fn lands(tihai: Vec<Hit>, layer: u32) -> bool {
     for h in tihai { if h.step == STEPS && h.layer == layer { return true } }
@@ -335,15 +455,16 @@ fn Engine.start(mut e: Engine, h: Hit, slot: u64, rate: f64, p: Params) {
             stop(mut v, 0.003 * e.sr)
         }
     }
-    let pick = (audio.clamp_f32(p.spread, 0.0, 1.0) * (SPREADS - 1).to_f32() + 0.5).to_u64()
-    let step = h.ratios[pick].to_f64() * RATE / e.sr
-    let size = audio.clamp_f32(p.size, 0.0, 1.0)
-    let want = std.num.max(64.0, (h.short + (h.long - h.short) * size * size).to_f64() / rate)
+    let step = h.ratios[pitch_at(p)].to_f64() * RATE / e.sr
+    let want = std.num.max(64.0, h.steps(p).to_f64() / rate)
+    // The Morph knob brings the chimera up as well as adding hits. A stem plays everything, the rest unheard,
+    // so ducking and cut-offs match the whole.
+    let level: f32 = if p.stem != .All && p.stem != h.stem() { 0.0 } else if h.layer == CHIMERA { 0.5 + 0.5 * audio.clamp_f32(p.morph, 0.0, 1.0) } else { 1.0 }
     // Frames the sample lasts at this speed.
     let lasts = std.num.max(32.0, (h.frames - 8).to_f64() / step)
     let v = Voice {
         on: true, slot, layer: h.layer, family: h.family, fx: h.fx, at: h.at, frames: h.frames, step
-        left: h.left, right: h.right, len: std.num.min(want, lasts).to_u64()
+        left: h.left * level, right: h.right * level, len: std.num.min(want, lasts).to_u64()
     }
     match h.fx {
         .Reverse => {
@@ -372,8 +493,8 @@ fn Engine.start(mut e: Engine, h: Hit, slot: u64, rate: f64, p: Params) {
             // Shorter at high tempo, so it has rung out before another hit needs the comb. It sleeps at -100 dB.
             let ring = std.num.clamp(10.0 / rate / e.sr, 0.15, 1.2)
             e.combs[v.unit].tune(h.comb_hz.to_f64(), ring, 0.25, h.layer % 2 == 1, e.sr)
-            e.comb_left[v.unit] = h.left
-            e.comb_right[v.unit] = h.right
+            e.comb_left[v.unit] = v.left
+            e.comb_right[v.unit] = v.right
             e.comb_rest[v.unit] = v.len + (ring * 5.0 / 3.0 * e.sr).to_u64()
         }
         .Buzz => {
