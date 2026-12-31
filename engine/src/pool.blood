@@ -1,0 +1,228 @@
+/// The loaded samples, the job each one is suited to, and a cache so a folder is only analysed once.
+namespace marrow
+
+@derive(Copy, Eq)
+pub enum Role {
+    /// A bass note steady enough to tune.
+    Bass
+    /// Low and falling: never tuned.
+    Kick
+    Drone
+    Noise
+    /// A bell, a tabla, a marimba.
+    PitchedHit
+    Hit
+    Tone
+}
+
+/// The four families the layers are cast from.
+@derive(Copy, Eq)
+pub enum Family { Low, Percussive, Tonal, Texture }
+
+pub fn Role.family(r: Role) -> Family {
+    match r {
+        .Bass | .Kick => .Low
+        .Drone | .Noise => .Texture
+        .PitchedHit | .Hit => .Percussive
+        .Tone => .Tonal
+    }
+}
+
+/// Whether playback may move it onto the scale.
+pub fn Role.tunes(r: Role) -> bool { r is .Bass | .Drone | .PitchedHit | .Tone }
+
+/// Section 3.3 of the research doc as corrected by 5.2, first match wins.
+pub fn role_of(d: Descriptor) -> Role {
+    if d.sub >= 0.45 || (d.sub + d.low_mid >= 0.72 && d.centroid_hz < 260.0) {
+        // A kick gives itself away by falling. Short bass notes are common in loops, so length is no test.
+        if !d.pitched || d.drift_cents >= 90.0 { return .Kick }
+        if d.hz <= 140.0 { return .Bass }
+    }
+    if (d.active_ms >= 650.0 && d.attack_ms >= 22.0 && d.crest_db < 14.0) || (d.active_ms >= 1200.0 && d.decay_ms >= 450.0 && d.sharpness < 0.08) {
+        return if d.pitched && d.flatness < 0.18 { .Drone } else { .Noise }
+    }
+    if d.attack_ms <= 12.0 && (d.crest_db >= 11.5 || d.decay_ms <= 180.0) {
+        return if d.pitched && d.flatness < 0.15 && d.decay_ms >= 55.0 { .PitchedHit } else { .Hit }
+    }
+    if d.pitched { return .Tone }
+    if d.active_ms >= 450.0 && d.flatness >= 0.3 { .Noise } else { .Hit }
+}
+
+/// Names one version of one file. A changed file has a new time or size, so it is analysed again.
+@derive(Copy, Eq, Hash)
+pub struct FileKey {
+    path: u64
+    mtime_ns: u64
+    size: u64
+}
+
+pub fn FileKey.of(path: str, mtime_ns: u64, size: u64) -> FileKey {
+    let h = std.hash.blake3(std.bytes.of_str(path))
+    FileKey { path: std.bytes.load_u64_le(h, 0), mtime_ns, size }
+}
+
+pub struct Sample {
+    name: str
+    key: FileKey
+    /// Interleaved stereo at 48 kHz.
+    pcm: Vec<f32>
+    info: Analysis
+}
+
+pub struct Pool {
+    samples: Vec<Sample>
+    cache: Cache
+    analyzer: Analyzer
+}
+
+pub fn Pool.new(move cache: Cache) -> Pool { Pool { samples: [], cache, analyzer: Analyzer.new() } }
+
+/// Adds a decoded file and returns its number, or `.None` if it holds no usable sound.
+pub fn Pool.add(mut p: Pool, name: str, key: FileKey, move pcm: Vec<f32>) -> Option<u64> {
+    let info = match p.cache.get(key, pcm.len() / 2) {
+        .Some(known) => known
+        .None => {
+            let .Some(fresh) = p.analyzer.analyze(pcm) else { return .None }
+            p.cache.put(key, fresh.clone())
+            fresh
+        }
+    }
+    p.samples.push(Sample { name: name.clone(), key, pcm, info })
+    .Some(p.samples.len() - 1)
+}
+
+/// Numbers of the samples in one family.
+pub fn Pool.cast(p: Pool, f: Family) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.samples.len() { if p.samples[i].info.role.family() == f { out.push(i) } }
+    out
+}
+
+// ---- Cache file ----
+// Header, 32 bytes: magic, version, record size, records, onsets, then a hash of all the rest.
+// Records, 128 bytes each. Onsets, 4 bytes each. Little-endian.
+
+const MAGIC: str = "MRRWD100"
+/// Raise this whenever the analysis changes its answers, so old caches are thrown away.
+pub const ANALYSIS_VERSION: u32 = 1
+const HEAD: u64 = 32
+const REC: u64 = 128
+
+pub struct Cache { known: Map<FileKey, Analysis> }
+
+pub fn Cache.new() -> Cache { Cache { known: Map.new() } }
+
+/// `frames` guards against an entry whose hits lie outside this sound.
+pub fn Cache.get(c: Cache, k: FileKey, frames: u64) -> Option<Analysis> {
+    let .Some(a) = c.known.lookup(k) else { return .None }
+    for o in a.onsets { if o.to_u64() >= frames { return .None } }
+    .Some(a)
+}
+
+pub fn Cache.put(mut c: Cache, k: FileKey, move a: Analysis) { c.known.insert(k, a) }
+
+pub fn Cache.encode(c: Cache) -> Vec<u8> {
+    let recs: Vec<u8> = []
+    let hits: Vec<u8> = []
+    let count: u32 = 0
+    let total: u32 = 0
+    for k in c.known.keys_view() {
+        let .Some(a) = c.known.lookup(k) else { continue }
+        recs.push_u64_le(k.path)
+        recs.push_u64_le(k.mtime_ns)
+        recs.push_u64_le(k.size)
+        recs.push_u32_le(total)
+        recs.push_u32_le(a.onsets.len().to_u32())
+        recs.push_u32_le(role_number(a.role))
+        recs.push_u32_le(mode_number(a.mode))
+        recs.push_u32_le(if a.desc.pitched { 1 } else { 0 })
+        for f in floats(a.desc) { recs.push_u32_le(std.f32.to_bits(f)) }
+        for o in a.onsets { hits.push_u32_le(o) }
+        total += a.onsets.len().to_u32()
+        count += 1
+        while recs.len() % REC != 0 { recs.push(0) }
+    }
+    let out = std.bytes.of_str(MAGIC)
+    out.push_u32_le(ANALYSIS_VERSION)
+    out.push_u32_le(REC.to_u32())
+    out.push_u32_le(count)
+    out.push_u32_le(total)
+    let sum = checksum(out, recs, hits)
+    out.push_u64_le(sum)
+    for b in recs { out.push(b) }
+    for b in hits { out.push(b) }
+    out
+}
+
+/// Anything damaged, cut short or from another version gives an empty cache.
+pub fn Cache.decode(b: [u8]) -> Cache {
+    let c = Cache.new()
+    if b.len() < HEAD || !b[0..8].eq(std.bytes.of_str(MAGIC)) { return c }
+    if std.bytes.load_u32_le(b, 8) != ANALYSIS_VERSION || std.bytes.load_u32_le(b, 12) != REC.to_u32() { return c }
+    let count = std.bytes.load_u32_le(b, 16).to_u64()
+    let total = std.bytes.load_u32_le(b, 20).to_u64()
+    let hits = HEAD + count * REC
+    if b.len() != hits + total * 4 { return c }
+    if checksum(b[0..24], b[HEAD..hits], b[hits..b.len()]) != std.bytes.load_u64_le(b, 24) { return c }
+    for i in 0..count {
+        let r = HEAD + i * REC
+        let first = std.bytes.load_u32_le(b, r + 24).to_u64()
+        let n = std.bytes.load_u32_le(b, r + 28).to_u64()
+        let .Some(role) = role_from(std.bytes.load_u32_le(b, r + 32)) else { return Cache.new() }
+        let .Some(mode) = mode_from(std.bytes.load_u32_le(b, r + 36)) else { return Cache.new() }
+        if first + n > total { return Cache.new() }
+        let onsets: Vec<u32> = []
+        for j in first..(first + n) { onsets.push(std.bytes.load_u32_le(b, hits + j * 4)) }
+        let f: Vec<f32> = []
+        for j in 0..13u64 { f.push(std.f32.from_bits(std.bytes.load_u32_le(b, r + 44 + j * 4))) }
+        let key = FileKey { path: std.bytes.load_u64_le(b, r), mtime_ns: std.bytes.load_u64_le(b, r + 8), size: std.bytes.load_u64_le(b, r + 16) }
+        let desc = Descriptor {
+            active_ms: f[0], attack_ms: f[1], decay_ms: f[2], crest_db: f[3], sharpness: f[4], sub: f[5], low_mid: f[6]
+            centroid_hz: f[7], flatness: f[8], hz: f[9], clarity: f[10], drift_cents: f[11], spread_cents: f[12]
+            pitched: std.bytes.load_u32_le(b, r + 40) != 0
+        }
+        c.put(key, Analysis { desc, role, mode, onsets })
+    }
+    c
+}
+
+/// An unreadable or missing file is an empty cache: it only costs a fresh analysis.
+pub fn Cache.load(path: str) -> Cache needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    Cache.decode(bytes)
+}
+
+/// Writes beside the old file, then swaps it in, so a crash never leaves half a cache.
+pub fn Cache.save(c: Cache, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    std.sys.Fs.write(tmp, c.encode())?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+fn checksum(head: [u8], recs: [u8], hits: [u8]) -> u64 {
+    let h = std.hash.Blake3.new()
+    h.update(head)
+    h.update(recs)
+    h.update(hits)
+    std.bytes.load_u64_le(h.finish(), 0)
+}
+
+fn floats(d: Descriptor) -> [f32; 13] {
+    [d.active_ms, d.attack_ms, d.decay_ms, d.crest_db, d.sharpness, d.sub, d.low_mid, d.centroid_hz, d.flatness, d.hz, d.clarity, d.drift_cents, d.spread_cents]
+}
+
+fn role_number(r: Role) -> u32 {
+    match r { .Bass => 0, .Kick => 1, .Drone => 2, .Noise => 3, .PitchedHit => 4, .Hit => 5, .Tone => 6 }
+}
+
+fn role_from(n: u32) -> Option<Role> {
+    match n { 0 => .Some(.Bass), 1 => .Some(.Kick), 2 => .Some(.Drone), 3 => .Some(.Noise), 4 => .Some(.PitchedHit), 5 => .Some(.Hit), 6 => .Some(.Tone), _ => .None }
+}
+
+fn mode_number(m: SliceMode) -> u32 {
+    match m { .Whole => 0, .Equal => 1, .Onsets => 2, .Random => 3 }
+}
+
+fn mode_from(n: u32) -> Option<SliceMode> {
+    match n { 0 => .Some(.Whole), 1 => .Some(.Equal), 2 => .Some(.Onsets), 3 => .Some(.Random), _ => .None }
+}

@@ -1,0 +1,133 @@
+/// Tunings: major, minor, 17 raags and any Scala .scl file, and moving a detected pitch onto one.
+namespace marrow
+
+pub struct BadScale { why: str }
+
+/// Notes as cents above Sa: sorted, inside one period, the first always 0.
+pub struct Scale {
+    name: str
+    cents: Vec<f64>
+    /// 1200 for scales that repeat at the octave.
+    period: f64
+}
+
+/// Only the notes each raag sings, from `~/Code/sound-design/site/data/shruti.js`. The .scl files beside it
+/// list all twelve notes, so they can't be used for this.
+const RAAGS: [(str, str); 17] = [
+    ("Yaman", "1/1 9/8 5/4 45/32 3/2 5/3 15/8"),
+    ("Bhairav", "1/1 256/243 5/4 4/3 3/2 128/81 15/8"),
+    ("Miyan ki Todi", "1/1 256/243 32/27 45/32 3/2 128/81 15/8"),
+    ("Darbari Kanada", "1/1 9/8 32/27 4/3 3/2 128/81 16/9"),
+    ("Kafi", "1/1 9/8 6/5 4/3 3/2 5/3 16/9"),
+    ("Bhimpalasi", "1/1 9/8 6/5 4/3 3/2 5/3 16/9"),
+    ("Bhupali", "1/1 9/8 5/4 3/2 5/3"),
+    ("Tilak Kamod", "1/1 9/8 5/4 4/3 3/2 5/3 15/8"),
+    ("Des", "1/1 9/8 5/4 4/3 3/2 5/3 16/9 15/8"),
+    ("Khamaj", "1/1 9/8 5/4 4/3 3/2 5/3 16/9 15/8"),
+    ("Bhairavi", "1/1 16/15 6/5 4/3 3/2 8/5 16/9"),
+    ("Bageshri", "1/1 9/8 6/5 4/3 3/2 5/3 16/9"),
+    ("Malkauns", "1/1 6/5 4/3 8/5 16/9"),
+    ("Marwa", "1/1 16/15 5/4 64/45 5/3 15/8"),
+    ("Jog", "1/1 6/5 5/4 4/3 3/2 16/9"),
+    ("Puriya Dhanashree", "1/1 16/15 5/4 45/32 3/2 8/5 15/8"),
+    ("Hindustani 12 (all notes)", "1/1 16/15 9/8 6/5 5/4 4/3 45/32 3/2 8/5 5/3 9/5 15/8"),
+]
+
+pub const SCALE_COUNT: u64 = 19
+
+/// 0 major, 1 minor, 2 to 18 the raags. Anything else is major.
+pub fn Scale.builtin(id: u64) -> Scale {
+    if id == 1 { return Scale { name: "Minor", cents: [0.0, 200.0, 300.0, 500.0, 700.0, 800.0, 1000.0], period: 1200.0 } }
+    if id >= 2 && id < SCALE_COUNT {
+        let (name, notes) = RAAGS[id - 2]
+        let cents: Vec<f64> = []
+        for n in notes.split(" ") { cents.push(pitch_cents(n) ?? 0.0) }
+        return Scale { name: name.clone(), cents, period: 1200.0 }
+    }
+    Scale { name: "Major", cents: [0.0, 200.0, 400.0, 500.0, 700.0, 900.0, 1100.0], period: 1200.0 }
+}
+
+/// One Scala pitch: cents when it has a dot, else a ratio such as `3/2` or `2`.
+fn pitch_cents(s: str) -> f64 fails { BadScale } {
+    if s.contains(".") {
+        let c = std.num.parse_f64(s) ?? std.f64.NAN
+        if !std.f64.is_finite(c) { fail BadScale { why: "not a number: $s" } }
+        return c
+    }
+    let parts = s.split("/")
+    let num = std.num.parse_u64(parts[0].trim()) ?? 0
+    let den = if parts.len() == 2 { std.num.parse_u64(parts[1].trim()) ?? 0 } else { 1 }
+    if num == 0 || den == 0 || parts.len() > 2 { fail BadScale { why: "not a ratio: $s" } }
+    1200.0 * std.f64.log2(num.to_f64() / den.to_f64())
+}
+
+/// Reads a Scala file. Its last pitch is the period. Old files are often Latin-1, so anything outside
+/// ASCII becomes `?`: it can only be in a comment or the name.
+pub fn parse_scl(file: [u8]) -> Scale fails { BadScale } {
+    let ascii: Vec<u8> = Vec.with_capacity(file.len())
+    for b in file { ascii.push(if b < 128 { b } else { '?' }) }
+    let text = std.text.from_utf8(ascii) ?? ""
+    let lines: Vec<str> = []
+    for l in text.lines() { if !l.starts_with("!") { lines.push(l.trim()) } }
+    if lines.len() < 2 { fail BadScale { why: "no notes" } }
+    let count = std.num.parse_u64(first_word(lines[1])) ?? 0
+    if count == 0 || count > 1024 { fail BadScale { why: "bad note count" } }
+    if lines.len() < 2 + count { fail BadScale { why: "fewer notes than it says" } }
+    let raw: Vec<f64> = []
+    for i in 0..count { raw.push(pitch_cents(first_word(lines[2 + i]))?) }
+    let period = raw[count - 1]
+    if period < 1.0 { fail BadScale { why: "the last note must be above the first" } }
+    let all: Vec<f64> = [0.0]
+    for i in 0..(count - 1) { all.push(fold(raw[i], period)) }
+    all.sort_by() { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let cents: Vec<f64> = []
+    for c in all { if cents.is_empty() || c - cents[cents.len() - 1] > 0.001 { cents.push(c) } }
+    Scale { name: lines[0].clone(), cents, period }
+}
+
+fn first_word(s: str) -> str {
+    for i in 0..s.len() { if s.byte(i) == ' ' || s.byte(i) == '\t' { return s[0..i] } }
+    s.clone()
+}
+
+pub fn fold(c: f64, period: f64) -> f64 {
+    let r = c - period * std.f64.floor(c / period)
+    if r >= period { 0.0 } else { r }
+}
+
+/// The note closest to `target` cents, within 35 cents.
+fn Scale.near(s: Scale, target: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let dist: f64 = 35.0
+    for i in 0..s.cents.len() {
+        let d = (s.cents[i] - target).abs()
+        if d <= dist {
+            dist = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// The playback ratio that puts `hz` on a note of the scale. `gravity` 0 to 1 pulls towards Sa, and towards
+/// Pa, or Ma in a scale without Pa.
+pub fn Scale.snap(s: Scale, hz: f64, sa: f64, gravity: f64) -> f64 requires hz > 0.0 && sa > 0.0 {
+    let at = fold(1200.0 * std.f64.log2(hz / sa), s.period)
+    let pa = s.near(701.955)
+    let pillar = if pa.is_some() { pa } else { s.near(498.045) }
+    let strength = if pa.is_some() { 110.0 } else { 65.0 }
+    let best: f64 = 1.0e18
+    let shift: f64 = 0.0
+    for i in 0..s.cents.len() {
+        let d = s.cents[i] - at
+        if d > s.period / 2.0 { d -= s.period }
+        if d < -s.period / 2.0 { d += s.period }
+        let bias = if i == 0 { 180.0 } else if pillar is .Some(p) && p == i { strength } else { 0.0 }
+        let cost = d.abs() - gravity * bias
+        if cost < best {
+            best = cost
+            shift = d
+        }
+    }
+    std.f64.exp2(shift / 1200.0)
+}

@@ -235,6 +235,20 @@ Code and tests: `spikes/dsp/`. **Where this section disagrees with sections 1 to
 - **The comb delay in section 4.2 rings sharp**: 108 cents at 55 Hz, 15 at 440 Hz, and 202 for the hollow version at 55 Hz. It leaves out the 25 Hz DC blocker inside the loop. `Comb.new` solves for the delay with both filters and the decay, and is within 1 cent from 55 to 1760 Hz, both versions, at 48 and 96 kHz.
 - Jawari and comb stay finite and bounded at +24 dBFS and settle afterwards. Both pass `@budget(max_heap_allocs: 0)`. The jawari spike leaves out the high-shelf bloom.
 
+### 5.2 Corrections from real samples (Milestone 1, 31 Dec 2026)
+
+Tuned and scored on about 900 labelled samples that ship with GarageBand and Logic (`engine/tools/score_apple.py`), so these numbers are not from unseen data. **This section wins over section 3.** Of 392 named notes: 312 right, 27 an octave out (some are layered sounds), 5 wrong, 48 left unpitched, mostly very low or very short.
+
+- **Onset floor is 0.3, not 0.05.** At 0.05, 254 of 412 single notes were heard as two or more hits; at 0.3 it is 65, and the two busiest drum loops looked at kept every hit.
+- **Peak threshold:** `flux > 0.15 + 1.5 * local median` over 21 frames. The doc left this open.
+- **Pitch is read at 12 kHz, then refined at 48 kHz.** The clarity used is the lower of the two, because a snare with its top removed looks like a clean note.
+- **Readings start where the attack reaches 80%,** not at the peak. A swelling note peaks at its very end and left nothing to read.
+- **A single reading an exact octave out is folded back** before the spread is measured. It was refusing good notes.
+- **Kick or bass is decided by pitch fall, not length.** The 130 ms rule called 45 of 48 bass loops kicks. Low sounds with a steady note above 140 Hz go on down the tree.
+- **Four or more hits are cut at the hits,** even in a level loop.
+- **A loop's role is a vote** over up to eight of its hits, and its descriptor is the loudest hit of the winning role.
+- Known weak spots: 17 of 42 bass loops still come out as kick, so they won't be tuned. Some deep electronic kicks come out as bass. Notes under 28 Hz are never read.
+
 ---
 
 ## 6. Key Citations

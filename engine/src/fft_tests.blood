@@ -1,0 +1,21 @@
+namespace marrow
+
+test "the planned FFT agrees with pkg/audio" {
+    for n in [1024u64, 2048, 8192] {
+        let seed: u64 = 5
+        let a: Vec<f32> = Vec.with_capacity(n)
+        let b: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            a.push(audio.rng_bipolar(mut seed))
+            b.push(audio.rng_bipolar(mut seed))
+        }
+        let c = a.clone()
+        let d = b.clone()
+        Plan.new(n).forward(mut a.items.slice_mut(0, n), mut b.items.slice_mut(0, n))
+        audio.fft_radix2_inplace(mut c, mut d, n)
+        for i in 0..n {
+            assert (a[i] - c[i]).abs() < 0.0005
+            assert (b[i] - d[i]).abs() < 0.0005
+        }
+    }
+}

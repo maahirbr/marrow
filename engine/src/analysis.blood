@@ -1,0 +1,672 @@
+/// What a sample is like: where its hits are, whether it has a note, how it starts and dies, how bright it
+/// is. Runs on the worker, never the audio thread. Everything here is at 48 kHz; the decoder converts.
+/// The thresholds come from docs/DSP_RESEARCH.md section 3, corrected by section 5.1.
+namespace marrow
+
+pub const RATE: f64 = 48000.0
+
+@derive(Copy, Eq)
+pub enum SliceMode {
+    /// One hit, played whole.
+    Whole
+    /// A steady loop, cut on the grid.
+    Equal
+    /// Cut at each hit.
+    Onsets
+    /// Nothing to cut at: a pad or a field recording.
+    Random
+}
+
+@derive(Copy)
+pub struct Slice {
+    start: u64
+    len: u64
+}
+
+/// A loop is described by one typical hit, not by the whole file.
+@derive(Copy)
+pub struct Descriptor {
+    /// Length above -40 dB of its own peak.
+    active_ms: f32 = 0.0
+    attack_ms: f32 = 0.0
+    /// From the peak until it has halved.
+    decay_ms: f32 = 0.0
+    crest_db: f32 = 0.0
+    /// The biggest jump in level within 5 ms, 0 to 1.
+    sharpness: f32 = 0.0
+    /// Shares of the energy at 20 to 120 Hz and 120 to 350 Hz.
+    sub: f32 = 0.0
+    low_mid: f32 = 0.0
+    centroid_hz: f32 = 0.0
+    /// 0 for a pure tone, near 1 for noise.
+    flatness: f32 = 0.0
+    /// 0 when no pitch was read at all. Trust it only when `pitched`.
+    hz: f32 = 0.0
+    clarity: f32 = 0.0
+    /// How far the pitch falls (positive) or rises over the reading.
+    drift_cents: f32 = 0.0
+    spread_cents: f32 = 0.0
+    pitched: bool = false
+}
+
+pub struct Analysis {
+    desc: Descriptor
+    role: Role
+    mode: SliceMode
+    /// Frames where hits start.
+    onsets: Vec<u32>
+}
+
+/// The tables the analysis needs, made once and used for every sample.
+pub struct Analyzer {
+    p1024: Plan
+    p2048: Plan
+    p8192: Plan
+    h1024: Vec<f32>
+    h2048: Vec<f32>
+    /// FFT bins where the onset detector's triangular bands start, peak and end.
+    bands: Vec<u64>
+    lowpass: Vec<f32>
+}
+
+const HOP: u64 = 256
+const LAG: u64 = 3
+/// Silent frames before the sound, so a hit on its first sample still counts as a rise.
+const LEAD: u64 = 4
+const FIR: u64 = 48
+const MIN_FRAMES: u64 = 480
+const MAX_VOICES: u64 = 8
+
+pub fn Analyzer.new() -> Analyzer {
+    let bands: Vec<u64> = []
+    let i: u64 = 0
+    loop {
+        let hz = 30.0 * std.f64.exp2(i.to_f64() / 24.0)
+        if hz > 17000.0 { break }
+        let bin = std.num.max(1, std.f64.round(hz * 1024.0 / RATE).to_u64())
+        if bands.is_empty() || bin > bands[bands.len() - 1] { bands.push(bin) }
+        i += 1
+    }
+    // Windowed sinc at 5 kHz, for going down to 12 kHz.
+    let lowpass: Vec<f32> = []
+    let sum: f64 = 0.0
+    for k in 0..FIR {
+        let t = k.to_f64() - (FIR - 1).to_f64() / 2.0
+        let a = 2.0 * PI * 5000.0 / RATE * t
+        let w = 0.5 - 0.5 * std.f64.cos(2.0 * PI * (k.to_f64() + 0.5) / FIR.to_f64())
+        let h = std.f64.sin(a) / a * w
+        sum += h
+        lowpass.push(h.to_f32())
+    }
+    for h in mut lowpass { h = h / sum.to_f32() }
+    Analyzer {
+        p1024: Plan.new(1024)
+        p2048: Plan.new(2048)
+        p8192: Plan.new(8192)
+        h1024: audio.hann_window(1024)
+        h2048: audio.hann_window(2048)
+        bands
+        lowpass
+    }
+}
+
+/// `.None` for sound that is empty, silent or not finite.
+pub fn Analyzer.analyze(a: Analyzer, stereo: [f32]) -> Option<Analysis> {
+    let .Some(x) = clean_mono(stereo) else { return .None }
+    let onsets = a.onsets(x)
+    let env = follow(x)
+    let (from, to) = active(env)
+    let mode = pick_mode(x, env[from..to], onsets)
+    if mode is .Whole | .Random || onsets.len() < 2 {
+        let desc = a.describe(x)
+        return .Some(Analysis { desc, role: role_of(desc), mode, onsets })
+    }
+    // Describe up to eight hits spread over the loop. The commonest role wins, and the loudest hit with
+    // that role stands for the file.
+    let step = std.num.max(1, onsets.len() / MAX_VOICES)
+    let seen: Vec<(Descriptor, Role, f64)> = []
+    let i: u64 = 0
+    while i < onsets.len() && seen.len() < MAX_VOICES {
+        let start = onsets[i].to_u64()
+        let end = if i + 1 < onsets.len() { onsets[i + 1].to_u64() } else { x.len() }
+        if end - start >= MIN_FRAMES {
+            let d = a.describe(x[start..end])
+            seen.push((d, role_of(d), energy(x[start..end])))
+        }
+        i += step
+    }
+    if seen.is_empty() {
+        let desc = a.describe(x)
+        return .Some(Analysis { desc, role: role_of(desc), mode, onsets })
+    }
+    let best: u64 = 0
+    let best_votes: u64 = 0
+    for k in 0..seen.len() {
+        let votes: u64 = 0
+        for o in seen { if o.1 == seen[k].1 { votes += 1 } }
+        if votes > best_votes || (votes == best_votes && seen[k].2 > seen[best].2) {
+            best = k
+            best_votes = votes
+        }
+    }
+    .Some(Analysis { desc: seen[best].0, role: seen[best].1, mode, onsets })
+}
+
+fn energy(x: [f32]) -> f64 {
+    let e: f64 = 0.0
+    for v in x { e += v.to_f64() * v.to_f64() }
+    e
+}
+
+/// Stereo to mono without letting opposite channels cancel, then a 20 Hz DC blocker, then peak 1.
+fn clean_mono(stereo: [f32]) -> Option<Vec<f32>> {
+    let n = stereo.len() / 2
+    if n < MIN_FRAMES { return .None }
+    let el: f64 = 0.0
+    let er: f64 = 0.0
+    let em: f64 = 0.0
+    for i in 0..n {
+        let l = stereo[i * 2].to_f64()
+        let r = stereo[i * 2 + 1].to_f64()
+        el += l * l
+        er += r * r
+        em += (l + r) * (l + r)
+    }
+    if !std.f64.is_finite(el + er + em) { return .None }
+    // The louder side alone keeps its real waveform, which pitch reading needs.
+    let cancels = std.f64.sqrt(em) < 0.25 * std.f64.sqrt(std.num.max(el, er))
+    let x: Vec<f32> = Vec.with_capacity(n)
+    let x1: f64 = 0.0
+    let y1: f64 = 0.0
+    let peak: f64 = 0.0
+    for i in 0..n {
+        let l = stereo[i * 2].to_f64()
+        let r = stereo[i * 2 + 1].to_f64()
+        let m = if !cancels { 0.5 * (l + r) } else if el >= er { l } else { r }
+        // The first sample is taken as the resting level, so an offset makes no thump.
+        if i == 0 && m.abs() < 0.05 { x1 = m }
+        let y = m - x1 + 0.99738 * y1
+        x1 = m
+        y1 = y
+        peak = std.num.max(peak, y.abs())
+        x.push(y.to_f32())
+    }
+    if peak < 0.001 { return .None }
+    let g = (1.0 / peak).to_f32()
+    for v in mut x { v = v * g }
+    .Some(x)
+}
+
+// ---- Shape in time ----
+
+/// Peak level each millisecond, falling with a 25 ms time constant.
+fn follow(x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len() / 48 + 1)
+    let k = std.f64.exp(-1.0 / (0.025 * RATE)).to_f32()
+    let e: f32 = 0.0
+    let top: f32 = 0.0
+    for i in 0..x.len() {
+        e = std.num.max(x[i].abs(), e * k)
+        top = std.num.max(top, e)
+        if i % 48 == 47 || i + 1 == x.len() {
+            out.push(top)
+            top = 0.0
+        }
+    }
+    out
+}
+
+fn top_of(env: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for e in env { m = std.num.max(m, e) }
+    m
+}
+
+/// First and one-past-last millisecond above -40 dB of the peak.
+fn active(env: [f32]) -> (u64, u64) {
+    let floor = 0.01 * top_of(env)
+    let from: u64 = 0
+    while from + 1 < env.len() && env[from] < floor { from += 1 }
+    let to = env.len()
+    while to > from + 1 && env[to - 1] < floor { to -= 1 }
+    (from, to)
+}
+
+/// 1 for a constant level, lower the more it moves: geometric over plain mean, in 10 ms steps.
+fn steadiness(env: [f32]) -> f64 {
+    let log: f64 = 0.0
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    let i: u64 = 0
+    while i < env.len() {
+        let e = std.num.max(env[i].to_f64(), 0.001)
+        log += std.f64.ln(e)
+        sum += e
+        n += 1.0
+        i += 10
+    }
+    if n == 0.0 { 1.0 } else { std.f64.exp(log / n) / (sum / n) }
+}
+
+fn crest(x: [f32]) -> f64 {
+    let p: f64 = 0.0
+    for v in x { p = std.num.max(p, v.to_f64().abs()) }
+    let r = std.f64.sqrt(energy(x) / std.num.max(1, x.len()).to_f64())
+    if r <= 0.0 { 0.0 } else { 20.0 * std.f64.log10(p / r) }
+}
+
+fn pick_mode(x: [f32], env: [f32], onsets: [u32]) -> SliceMode {
+    let ms = env.len().to_f64()
+    let n = onsets.len()
+    if ms < 350.0 && n <= 1 { return .Whole }
+    if n >= 3 {
+        let sum: f64 = 0.0
+        let sq: f64 = 0.0
+        for i in 1..n {
+            let d = (onsets[i] - onsets[i - 1]).to_f64()
+            sum += d
+            sq += d * d
+        }
+        let k = (n - 1).to_f64()
+        let mean = sum / k
+        let cv = std.f64.sqrt(std.num.max(0.0, sq / k - mean * mean)) / mean
+        let rate = RATE / mean
+        if cv <= 0.22 && rate >= 1.2 && rate <= 16.0 { return .Equal }
+    }
+    let steady = steadiness(env)
+    // Four clear hits are a riff, however level it is.
+    if n >= 4 || (n >= 2 && (crest(x) >= 12.0 || steady < 0.72)) { return .Onsets }
+    if ms >= 800.0 && steady >= 0.72 { return .Random }
+    // One long hit that dies away, such as a bell or a crash.
+    if n <= 1 { .Whole } else { .Onsets }
+}
+
+/// Cuts `frames` up. `seed` only matters for `.Random`. Slices always lie inside the sample.
+pub fn cut(mode: SliceMode, onsets: [u32], frames: u64, seed: u64) -> Vec<Slice> {
+    let out: Vec<Slice> = []
+    if frames == 0 { return out }
+    match mode {
+        .Whole => out.push(Slice { start: 0, len: frames })
+        .Equal => {
+            // The nearest of 4, 8, 16 and 32 to the number of hits heard.
+            let parts: u64 = 4
+            while parts < 32 && onsets.len() * 10 > parts * 14 { parts = parts * 2 }
+            for i in 0..parts {
+                let a = frames * i / parts
+                let b = frames * (i + 1) / parts
+                if b > a { out.push(Slice { start: a, len: b - a }) }
+            }
+        }
+        .Onsets => {
+            for i in 0..onsets.len() {
+                let a = onsets[i].to_u64()
+                let b = if i + 1 < onsets.len() { onsets[i + 1].to_u64() } else { frames }
+                if b > a && b <= frames { out.push(Slice { start: a, len: b - a }) }
+            }
+            if out.is_empty() { out.push(Slice { start: 0, len: frames }) }
+        }
+        .Random => {
+            let s = seed
+            for _ in 0..16u64 {
+                let want = ((0.25 + 0.75 * audio.rng_u01(mut s).to_f64()) * RATE).to_u64()
+                let len = std.num.min(want, frames)
+                let room = (frames - len).to_f64()
+                let start = std.num.min((audio.rng_u01(mut s).to_f64() * room).to_u64(), frames - len)
+                out.push(Slice { start, len })
+            }
+        }
+    }
+    out
+}
+
+// ---- Hits ----
+
+/// SuperFlux: how much louder each narrow band got over the last 16 ms, ignoring small pitch wobble.
+pub fn Analyzer.onsets(a: Analyzer, x: [f32]) -> Vec<u32> {
+    let k = a.bands.len() - 2
+    // Stop before the window reaches the end: a sound that is cut off splashes across every band.
+    let count = if x.len() > 512 { (x.len() - 512) / HOP + LEAD + 1 } else { LEAD + 1 }
+    let level: Vec<f32> = Vec.with_capacity(count * k)
+    let re: Vec<f32> = Vec.filled(1024, 0.0)
+    let im: Vec<f32> = Vec.filled(1024, 0.0)
+    for m in 0..count {
+        for i in 0..1024u64 {
+            // Sample number plus LEAD * HOP + 512, so it never goes below zero.
+            let at = m * HOP + i
+            let off = LEAD * HOP + 512
+            re[i] = if at >= off && at - off < x.len() { x[at - off] * a.h1024[i] } else { 0.0 }
+            im[i] = 0.0
+        }
+        a.p1024.forward(mut re.items.slice_mut(0, 1024), mut im.items.slice_mut(0, 1024))
+        for b in 0..k {
+            let lo = a.bands[b]
+            let mid = a.bands[b + 1]
+            let hi = a.bands[b + 2]
+            let sum: f64 = 0.0
+            let area: f64 = 0.0
+            for q in (lo + 1)..hi {
+                let w = if q <= mid { (q - lo).to_f64() / (mid - lo).to_f64() } else { (hi - q).to_f64() / (hi - mid).to_f64() }
+                sum += w * std.f64.sqrt((re[q] * re[q] + im[q] * im[q]).to_f64())
+                area += w
+            }
+            // Scaled so a full-level tone is 1.
+            level.push(std.f64.log1p(100.0 * sum / area * 4.0 / 1024.0).to_f32())
+        }
+    }
+    let flux: Vec<f32> = Vec.filled(count, 0.0)
+    for m in LAG..count {
+        let sum: f32 = 0.0
+        for b in 0..k {
+            let old = (m - LAG) * k
+            let was = level[old + b]
+            if b > 0 { was = std.num.max(was, level[old + b - 1]) }
+            if b + 1 < k { was = std.num.max(was, level[old + b + 1]) }
+            sum += std.num.max(0.0, level[m * k + b] - was)
+        }
+        flux[m] = sum / k.to_f32()
+    }
+    let sorted = flux.clone()
+    sorted.sort_by() { p, q => order(p.to_f64(), q.to_f64()) }
+    let norm = std.num.max(sorted[(count - 1) * 98 / 100], 0.3)
+    for f in mut flux { f = f / norm }
+
+    let out: Vec<u32> = []
+    let kept: f32 = 0.0
+    let kept_at: u64 = 0
+    for m in LAG..count {
+        let lo = if m > 10 { m - 10 } else { 0 }
+        let hi = std.num.min(m + 11, count)
+        let around: Vec<f64> = []
+        for i in lo..hi { around.push(flux[i].to_f64()) }
+        if flux[m].to_f64() < 0.15 + 1.5 * median(around) { continue }
+        let peak = true
+        for i in (if m > 3 { m - 3 } else { 0 })..std.num.min(m + 4, count) {
+            if flux[i] > flux[m] || (flux[i] == flux[m] && i < m) { peak = false }
+        }
+        if !peak { continue }
+        let start = refine(x, if m > LEAD { (m - LEAD) * HOP } else { 0 })
+        if start + 2400 > x.len() && !out.is_empty() { continue }
+        // Within 50 ms of the last hit, only a much stronger one takes its place.
+        if !out.is_empty() && m - kept_at < 10 {
+            if flux[m] <= 1.5 * kept { continue }
+            out.pop() ?? 0
+        }
+        if !out.is_empty() && start <= out[out.len() - 1].to_u64() + 480 { continue }
+        out.push(start.to_u32())
+        kept = flux[m]
+        kept_at = m
+    }
+    out
+}
+
+/// Walks back from a rough hit time to where the sound starts, then to an upward zero crossing.
+fn refine(x: [f32], rough: u64) -> u64 {
+    let from = if rough > 1200 { rough - 1200 } else { 0 }
+    let to = std.num.min(rough + 640, x.len())
+    if to < from + 128 { return from }
+    // Level of 64 samples, every 16.
+    let level: Vec<f64> = []
+    let at = from
+    while at + 64 <= to {
+        level.push(std.f64.sqrt(energy(x[at..(at + 64)]) / 64.0))
+        at += 16
+    }
+    let top: f64 = 0.0
+    for l in level { top = std.num.max(top, l) }
+    let i: u64 = 0
+    // The steepest rise marks this hit, even with the last one still ringing in front of it.
+    let rise: f64 = 0.0
+    for j in 4..level.len() {
+        let r = level[j] - level[j - 4]
+        if r > rise {
+            rise = r
+            i = j
+        }
+    }
+    let low = level[i]
+    let low_at = i
+    while i > 0 && level[i] > 0.12 * top {
+        i -= 1
+        if level[i] < low {
+            low = level[i]
+            low_at = i
+        } else if level[i] > 1.5 * low {
+            break
+        }
+    }
+    let start = from + low_at * 16
+    for back in 0..64u64 {
+        if start < back + 1 { return 0 }
+        let p = start - back
+        if x[p - 1] <= 0.0 && x[p] >= 0.0 { return p }
+    }
+    start
+}
+
+fn order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+fn median(move v: Vec<f64>) -> f64 {
+    if v.is_empty() { return 0.0 }
+    v.sort_by() { a, b => order(a, b) }
+    v[v.len() / 2]
+}
+
+// ---- One hit ----
+
+/// Describes one stretch of sound as a single hit.
+pub fn Analyzer.describe(a: Analyzer, x: [f32]) -> Descriptor {
+    let d = Descriptor {}
+    if x.len() < MIN_FRAMES { return d }
+    let env = follow(x)
+    let (from, to) = active(env)
+    let top = top_of(env)
+    if top <= 0.0 { return d }
+    d.active_ms = (to - from).to_f32()
+    let start = from
+    while start < to && env[start] < 0.1 * top { start += 1 }
+    let high = start
+    while high + 1 < to && env[high] < 0.8 * top { high += 1 }
+    d.attack_ms = (high - start).to_f32()
+    let peak = high
+    while peak + 1 < to && env[peak] < top { peak += 1 }
+    let half = peak
+    while half < to && env[half] > 0.5 * top { half += 1 }
+    d.decay_ms = (half - peak).to_f32()
+    for i in from..to {
+        let was: f32 = if i >= from + 5 { env[i - 5] } else { 0.0 }
+        d.sharpness = std.num.max(d.sharpness, (env[i] - was) / top)
+    }
+    let body = x[(from * 48)..std.num.min(to * 48, x.len())]
+    d.crest_db = crest(body).to_f32()
+    a.spectrum(body, mut d)
+    a.pitch(body, (high - from) * 48, mut d)
+    d.pitched = d.clarity >= 0.72 && d.flatness < 0.25 && d.spread_cents <= 65.0 && d.active_ms >= 25.0 && d.hz > 0.0
+    d
+}
+
+/// Average spectrum of up to 200 windows, and what it says about brightness and noise.
+fn Analyzer.spectrum(a: Analyzer, x: [f32], mut d: Descriptor) {
+    let hop = std.num.max(1024, x.len() / 200)
+    let power: Vec<f64> = Vec.filled(1025, 0.0)
+    let re: Vec<f32> = Vec.filled(2048, 0.0)
+    let im: Vec<f32> = Vec.filled(2048, 0.0)
+    let at: u64 = 0
+    loop {
+        for i in 0..2048u64 {
+            re[i] = if at + i < x.len() { x[at + i] * a.h2048[i] } else { 0.0 }
+            im[i] = 0.0
+        }
+        a.p2048.forward(mut re.items.slice_mut(0, 2048), mut im.items.slice_mut(0, 2048))
+        for k in 1..1025u64 { power[k] += (re[k] * re[k] + im[k] * im[k]).to_f64() }
+        at += hop
+        if at + 1024 >= x.len() { break }
+    }
+    let hz = RATE / 2048.0
+    let total: f64 = 0.0
+    let sub: f64 = 0.0
+    let low_mid: f64 = 0.0
+    let moment: f64 = 0.0
+    let log: f64 = 0.0
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for k in 1..1025u64 {
+        let f = k.to_f64() * hz
+        let p = power[k]
+        total += p
+        moment += p * f
+        if f <= 120.0 { sub += p } else if f <= 350.0 { low_mid += p }
+        // Stops at 12 kHz: an MP3's missing top would make noise look like a tone.
+        if f >= 100.0 && f <= 12000.0 {
+            log += std.f64.ln(p + 1.0e-12)
+            sum += p + 1.0e-12
+            n += 1.0
+        }
+    }
+    if total <= 0.0 { return }
+    d.sub = (sub / total).to_f32()
+    d.low_mid = (low_mid / total).to_f32()
+    d.centroid_hz = (moment / total).to_f32()
+    d.flatness = (std.f64.exp(log / n) / (sum / n)).to_f32()
+}
+
+// ---- Pitch ----
+
+/// Five readings from the end of the attack `high`, at a quarter of the rate, each sharpened at the full rate.
+fn Analyzer.pitch(a: Analyzer, x: [f32], high: u64, mut d: Descriptor) {
+    let dur = x.len().to_f64() / RATE
+    let skip = if dur < 0.06 { 0.008 } else { std.num.clamp(0.15 * dur, 0.015, 0.030) }
+    let from = std.num.min(high, x.len()) + (skip * RATE).to_u64()
+    if from >= x.len() { return }
+    // The first second is enough, and long drones would only cost time.
+    let y = x[from..std.num.min(from + 48000, x.len())]
+    let ms = y.len().to_f64() / RATE * 1000.0
+    if ms < 35.0 { return }
+    let (lo, win) = if ms >= 120.0 { (27.5f64, 512u64) } else if ms >= 70.0 { (55.0f64, 256u64) } else { (80.0f64, 192u64) }
+    let slow = a.quarter(y)
+    let yin = audio.YinDetector.new(12000, lo.to_f32(), 2000.0, win)
+    yin.threshold = 0.25
+    let span = yin.span()
+    if slow.len() < span { return }
+    let step = (slow.len() - span) / 4
+    let logs: Vec<f64> = []
+    let weights: Vec<f64> = []
+    for f in 0..5u64 {
+        if f > 0 && step == 0 { break }
+        let at = f * step
+        let frame = slow[at..(at + span)]
+        let level = std.f64.sqrt(energy(frame) / span.to_f64())
+        if level < 0.0079 { continue }
+        if yin.detect(frame) is .Some(p) {
+            // A note below the window's range comes back as the range's lowest note, sure of itself. The
+            // other readings are then the attack's falling pitch, so all of them go.
+            if p.hz.to_f64() < lo * 1.03 {
+                if p.clarity >= 0.72 { return }
+                continue
+            }
+            let (hz, whole) = sharpen(y, at * 4, p.hz.to_f64())
+            let c = std.num.min(p.clarity.to_f64(), whole)
+            d.clarity = std.num.max(d.clarity, c.to_f32())
+            logs.push(std.f64.log2(hz))
+            weights.push(level * c * c)
+        }
+    }
+    if logs.is_empty() { return }
+    let mid = weighted_median(logs, weights)
+    // One reading an exact octave out is the detector slipping, not the sound moving.
+    for l in mut logs {
+        let oct = std.f64.round(l - mid)
+        if (l - mid - oct).abs() < 0.05 { l = l - oct }
+    }
+    let mean: f64 = 0.0
+    for l in logs { mean += l / logs.len().to_f64() }
+    let dev: f64 = 0.0
+    for l in logs { dev += (l - mean) * (l - mean) / logs.len().to_f64() }
+    d.spread_cents = (1200.0 * std.f64.sqrt(dev)).to_f32()
+    d.drift_cents = (1200.0 * (logs[0] - logs[logs.len() - 1])).to_f32()
+    d.hz = a.right_octave(y, std.f64.exp2(mid)).to_f32()
+    if d.hz > 1.8 * d.centroid_hz { d.clarity = 0.0 }
+}
+
+/// Every fourth sample after a low-pass.
+fn Analyzer.quarter(a: Analyzer, x: [f32]) -> Vec<f32> {
+    let n = x.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for k in 0..n {
+        let s: f32 = 0.0
+        for i in 0..FIR {
+            let at = k * 4 + i
+            if at >= FIR / 2 && at - FIR / 2 < x.len() { s += a.lowpass[i] * x[at - FIR / 2] }
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Finds the period again at the full rate, close to a rough one. Also says how well the whole sound
+/// repeats, 0 to 1: the slow copy has lost its top, so a snare's body looks like a clean note in it.
+fn sharpen(x: [f32], at: u64, hz: f64) -> (f64, f64) {
+    let rough = std.f64.round(RATE / hz).to_u64()
+    let w = std.num.min(2048, x.len() - at)
+    if w < rough * 2 + 16 || rough < 10 { return (hz, 1.0) }
+    w = w - rough - 8
+    let diff: Vec<f64> = []
+    for t in (rough - 6)..(rough + 7) {
+        let s: f64 = 0.0
+        for j in 0..w {
+            let e = x[at + j].to_f64() - x[at + j + t].to_f64()
+            s += e * e
+        }
+        diff.push(s)
+    }
+    let b: u64 = 0
+    for i in 0..13u64 { if diff[i] < diff[b] { b = i } }
+    let t0 = rough - 6 + b
+    let both = energy(x[at..(at + w)]) + energy(x[(at + t0)..(at + t0 + w)])
+    let whole = if both > 0.0 { 1.0 - diff[b] / both } else { 0.0 }
+    if b == 0 || b == 12 { return (hz, whole) }
+    let curve = diff[b - 1] - 2.0 * diff[b] + diff[b + 1]
+    let t = t0.to_f64()
+    if curve > 0.0 { t += 0.5 * (diff[b - 1] - diff[b + 1]) / curve }
+    (RATE / t, whole)
+}
+
+fn weighted_median(v: [f64], w: [f64]) -> f64 {
+    let total: f64 = 0.0
+    for x in w { total += x }
+    // The value with at most half the weight on either side.
+    for i in 0..v.len() {
+        let below: f64 = 0.0
+        let above: f64 = 0.0
+        for j in 0..v.len() {
+            if v[j] < v[i] { below += w[j] }
+            if v[j] > v[i] { above += w[j] }
+        }
+        if below <= 0.5 * total && above <= 0.5 * total { return v[i] }
+    }
+    v[0]
+}
+
+/// Moves a reading that is an octave out, by looking at which harmonics are really there.
+fn Analyzer.right_octave(a: Analyzer, x: [f32], hz: f64) -> f64 {
+    let n = std.num.min(8192, x.len())
+    let re: Vec<f32> = Vec.filled(8192, 0.0)
+    let im: Vec<f32> = Vec.filled(8192, 0.0)
+    for i in 0..n { re[i] = x[i] * (0.5 - 0.5 * std.f64.cos(2.0 * PI * i.to_f64() / n.to_f64())).to_f32() }
+    a.p8192.forward(mut re.items.slice_mut(0, 8192), mut im.items.slice_mut(0, 8192))
+    let e = peak_near(re, im, hz)
+    // Below this the window can't tell the two octaves apart, and every low note would drop.
+    if 0.5 * hz > 3.0 * RATE / n.to_f64() && peak_near(re, im, 0.5 * hz) > 0.35 * e && peak_near(re, im, 1.5 * hz) > 0.15 * e { return 0.5 * hz }
+    if hz > 3.0 * RATE / n.to_f64() && e < 0.08 * std.num.max(peak_near(re, im, 2.0 * hz), peak_near(re, im, 4.0 * hz)) && peak_near(re, im, 3.0 * hz) < 0.05 * peak_near(re, im, 2.0 * hz) { return 2.0 * hz }
+    hz
+}
+
+/// Strongest power within 2.5% of `f`, in an 8192-point spectrum.
+fn peak_near(re: [f32], im: [f32], f: f64) -> f64 {
+    let c = f * 8192.0 / RATE
+    let r = std.num.max(1.0, 0.025 * c)
+    let from = std.f64.round(std.num.max(1.0, c - r)).to_u64()
+    let to = std.f64.round(std.num.min(4095.0, c + r)).to_u64()
+    let m: f64 = 0.0
+    for k in from..(to + 1) { m = std.num.max(m, (re[k] * re[k] + im[k] * im[k]).to_f64()) }
+    m
+}

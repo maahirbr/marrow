@@ -1,0 +1,68 @@
+namespace marrow
+
+fn filled() -> Pool {
+    let p = Pool.new(Cache.new())
+    p.add("sub", FileKey.of("/s/sub.wav", 1, 2), make(.Sub808, 49.0, 900.0))
+    p.add("hat", FileKey.of("/s/hat.wav", 1, 2), make(.Hat, 0.0, 150.0))
+    p.add("pad", FileKey.of("/s/pad.wav", 1, 2), make(.Pad, 220.0, 2000.0))
+    p
+}
+
+fn same(a: Analysis, b: Analysis) -> bool {
+    let fa = floats(a.desc)
+    let fb = floats(b.desc)
+    for i in 0..13u64 { if fa[i] != fb[i] { return false } }
+    a.role == b.role && a.mode == b.mode && a.desc.pitched == b.desc.pitched && a.onsets.eq(b.onsets)
+}
+
+test "samples are cast by family" {
+    let p = filled()
+    assert p.cast(.Low).eq([0u64])
+    assert p.cast(.Percussive).eq([1u64])
+    assert p.cast(.Texture).eq([2u64])
+    assert p.cast(.Tonal).is_empty()
+    assert p.add("nothing", FileKey.of("/s/quiet.wav", 1, 2), silence(300.0)).is_none()
+    assert p.samples.len() == 3
+}
+
+test "the cache gives back exactly what went in" {
+    let p = filled()
+    let bytes = p.cache.encode()
+    let back = Cache.decode(bytes)
+    assert back.known.len() == 3
+    for s in p.samples {
+        let .Some(a) = back.get(s.key, s.pcm.len() / 2) else { fail Silent {} }
+        assert same(a, s.info)
+    }
+}
+
+test "a changed file is not found, nor one whose hits no longer fit" {
+    let p = filled()
+    let k = p.samples[0].key
+    assert p.cache.get(k, 43200).is_some()
+    assert p.cache.get(FileKey { mtime_ns: 9, ..k }, 43200).is_none()
+    assert p.cache.get(FileKey { size: 9, ..k }, 43200).is_none()
+    assert p.cache.get(k, 0).is_none()
+}
+
+test "a damaged cache is an empty cache" {
+    let good = filled().cache.encode()
+    for n in [0u64, 7, 31, 32, 200, good.len() - 1] { assert Cache.decode(good[0..n]).known.is_empty() }
+    let i: u64 = 0
+    while i < good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 1
+        assert Cache.decode(bad).known.is_empty()
+        i += 1
+    }
+}
+
+test "saving swaps the file in, and a missing file is empty" {
+    provide { std.sys.MemFs } {
+        assert Cache.load("/c.bin").known.is_empty()
+        let p = filled()
+        p.cache.save("/c.bin")?
+        assert Cache.load("/c.bin").known.len() == 3
+        assert !std.sys.Fs.exists("/c.bin.tmp")?
+    }
+}

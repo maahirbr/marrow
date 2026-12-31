@@ -1,0 +1,34 @@
+/// Prints what the analysis hears in WAV files, to judge it on real sounds. Not part of the plugin.
+/// The files must be 48 kHz stereo: `afconvert -f WAVE -d LEF32@48000 -c 2 in.aif out.wav`.
+namespace marrow.probe
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let a = marrow.Analyzer.new()
+    std.sys.Stdio.write_out("role\tmode\thits\tpitched\thz\tclarity\tspread\tdrift\tactive\tattack\tdecay\tcrest\tsharp\tsub\tlowmid\tcentroid\tflat\tms\tfile\n")?
+    for path in std.os.args() {
+        let wav = audio.decode_wav(std.sys.Fs.read(path)?) ?? audio.Buffer { sample_rate: 0, samples: [] }
+        if wav.sample_rate != 48000 {
+            std.sys.Stdio.write_out("unreadable or not 48 kHz\t$path\n")?
+            continue
+        }
+        let t = std.sys.Clock.now()
+        let r = a.analyze(wav.samples)
+        let took = (std.sys.Clock.now() - t).to_f64() / 1.0e6
+        let .Some(x) = r else {
+            std.sys.Stdio.write_out("silent\t$path\n")?
+            continue
+        }
+        let d = x.desc
+        let nums: Vec<str> = []
+        for f in [d.hz, d.clarity, d.spread_cents, d.drift_cents, d.active_ms, d.attack_ms, d.decay_ms, d.crest_db, d.sharpness, d.sub, d.low_mid, d.centroid_hz, d.flatness, took.to_f32()] { nums.push(audio.fmt_fixed(f, 2)) }
+        std.sys.Stdio.write_out("${role(x.role)}\t${mode(x.mode)}\t${x.onsets.len()}\t${d.pitched}\t${std.text.join(nums, "\t")}\t$path\n")?
+    }
+}
+
+fn role(r: marrow.Role) -> str {
+    match r { .Bass => "bass", .Kick => "kick", .Drone => "drone", .Noise => "noise", .PitchedHit => "pitched-hit", .Hit => "hit", .Tone => "tone" }
+}
+
+fn mode(m: marrow.SliceMode) -> str {
+    match m { .Whole => "whole", .Equal => "equal", .Onsets => "onsets", .Random => "random" }
+}

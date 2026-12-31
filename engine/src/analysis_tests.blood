@@ -1,0 +1,159 @@
+namespace marrow
+
+struct Silent {}
+
+fn cents_off(a: f32, b: f64) -> f64 { (1200.0 * std.f64.log2(a.to_f64() / b)).abs() }
+
+fn read(x: [f32]) -> Analysis {
+    let r = Analyzer.new().analyze(x)
+    assert r.is_some()
+    r.unwrap_or(Analysis { desc: Descriptor {}, role: .Hit, mode: .Whole, onsets: [] })
+}
+
+test "steady notes read within 5 cents, short or long, low or high" {
+    let a = Analyzer.new()
+    for ms in [60.0f64, 100.0, 200.0, 1500.0] {
+        for hz in [110.0f64, 220.0, 440.0, 1046.5] {
+            let .Some(s) = a.analyze(make(.Sine, hz, ms)) else { fail Silent {} }
+            assert s.desc.pitched
+            assert cents_off(s.desc.hz, hz) < 5.0
+            let .Some(p) = a.analyze(make(.Pluck, hz, ms)) else { fail Silent {} }
+            assert p.desc.pitched
+            assert cents_off(p.desc.hz, hz) < 5.0
+        }
+    }
+}
+
+test "a low 808 reads right or not at all" {
+    let a = Analyzer.new()
+    for ms in [50.0f64, 80.0, 90.0, 100.0, 110.0, 130.0, 150.0, 300.0, 900.0] {
+        for hz in [32.7f64, 41.2, 49.0, 55.0] {
+            let .Some(r) = a.analyze(make(.Sub808, hz, ms)) else { fail Silent {} }
+            assert !r.desc.pitched || cents_off(r.desc.hz, hz) < 40.0
+            if ms >= 300.0 { assert r.desc.pitched && cents_off(r.desc.hz, hz) < 12.0 }
+        }
+    }
+}
+
+test "a note that swells to its very end still reads" {
+    let x = make(.Sine, 220.0, 1500.0)
+    let n = x.len()
+    for i in 0..n { x[i] = x[i] * (0.05 + 0.95 * i.to_f32() / n.to_f32()) }
+    let r = read(x)
+    assert r.desc.pitched && cents_off(r.desc.hz, 220.0) < 5.0
+}
+
+test "drums and noise have no note" {
+    for ms in [60.0f64, 100.0, 200.0, 300.0] {
+        assert !read(make(.Hat, 0.0, ms)).desc.pitched
+        assert !read(make(.Snare, 0.0, ms)).desc.pitched
+        assert !read(make(.Kick, 0.0, ms)).desc.pitched
+    }
+    assert !read(make(.Wash, 0.0, 2000.0)).desc.pitched
+}
+
+test "each kind of sound gets its role" {
+    assert read(make(.Sub808, 49.0, 900.0)).role == .Bass
+    // A bass note as short as the ones in a loop.
+    assert read(make(.Pluck, 98.0, 160.0)).role == .Bass
+    assert read(make(.Kick, 0.0, 300.0)).role == .Kick
+    assert read(make(.Snare, 0.0, 300.0)).role == .Hit
+    assert read(make(.Hat, 0.0, 150.0)).role == .Hit
+    assert read(make(.Pluck, 330.0, 400.0)).role == .PitchedHit
+    assert read(make(.Pad, 220.0, 3000.0)).role == .Drone
+    assert read(make(.Wash, 0.0, 3000.0)).role == .Noise
+}
+
+test "hits are found within 3 ms, whatever came before them" {
+    let x = silence(2100.0)
+    let at = [0.0f64, 260.0, 530.0, 790.0, 1300.0, 1560.0]
+    let kinds: Vec<Sound> = [.Kick, .Hat, .Snare, .Hat, .Kick, .Snare]
+    for i in 0..6u64 { put(mut x, at[i], kinds[i], 0.0, 300.0, 0.8) }
+    let r = read(x)
+    assert r.onsets.len() == 6
+    for i in 0..6u64 { assert (r.onsets[i].to_f64() / 48.0 - at[i]).abs() < 3.0 }
+}
+
+test "a hit over a loud ringing note is still placed right" {
+    let x = make(.Pluck, 110.0, 1500.0)
+    put(mut x, 700.0, .Snare, 0.0, 300.0, 1.0)
+    let r = read(x)
+    assert r.onsets.len() == 2
+    assert (r.onsets[1].to_f64() / 48.0 - 700.0).abs() < 5.0
+}
+
+test "pads and noise do not break into hits" {
+    assert read(make(.Pad, 220.0, 3000.0)).onsets.len() <= 1
+    assert read(make(.Wash, 0.0, 3000.0)).onsets.len() <= 1
+    assert read(make(.Sine, 220.0, 2000.0)).onsets.len() <= 1
+}
+
+test "slice modes" {
+    assert read(make(.Snare, 0.0, 200.0)).mode == .Whole
+    assert read(make(.Pad, 220.0, 3000.0)).mode == .Random
+    // One long bell-like hit stays whole.
+    assert read(make(.Pluck, 330.0, 1500.0)).mode == .Whole
+    let steady = silence(2000.0)
+    for i in 0..8u64 { put(mut steady, i.to_f64() * 250.0, if i % 4 == 0 { .Kick } else { .Hat }, 0.0, 200.0, 0.8) }
+    let s = read(steady)
+    assert s.mode == .Equal
+    let c = cut(s.mode, s.onsets, 96000, 1)
+    assert c.len() == 8
+    assert c[1].start == 12000 && c[1].len == 12000
+    let loose = silence(2000.0)
+    for t in [0.0f64, 130.0, 700.0, 900.0, 1650.0] { put(mut loose, t, .Snare, 0.0, 120.0, 0.8) }
+    let l = read(loose)
+    assert l.mode == .Onsets
+    assert cut(l.mode, l.onsets, 96000, 1).len() == 5
+}
+
+test "slices never leave the sample" (seed: u64) {
+    let s = seed + 1
+    for mode in [SliceMode.Whole, SliceMode.Equal, SliceMode.Onsets, SliceMode.Random] {
+        for frames in [1u64, 3, 480, 50000, 1000000] {
+            let onsets: Vec<u32> = [0, 100, 40000]
+            let c = cut(mode, onsets, frames, s)
+            assert c.len() > 0
+            for x in c { assert x.len > 0 && x.start + x.len <= frames }
+        }
+    }
+    assert cut(.Random, [], 0, s).len() == 0
+}
+
+test "opposite channels do not cancel out" {
+    let x = make(.Pluck, 220.0, 400.0)
+    for i in 0..(x.len() / 2) { x[i * 2 + 1] = -x[i * 2] }
+    let r = read(x)
+    assert r.desc.pitched && cents_off(r.desc.hz, 220.0) < 5.0
+}
+
+test "level and a DC offset change nothing that matters" {
+    let x = make(.Pluck, 220.0, 400.0)
+    for v in mut x { v = v * 0.02 + 0.03 }
+    let r = read(x)
+    assert r.role == .PitchedHit && cents_off(r.desc.hz, 220.0) < 5.0
+}
+
+test "empty, silent, tiny and broken sounds are turned away" {
+    let a = Analyzer.new()
+    assert a.analyze([]).is_none()
+    assert a.analyze([0.5]).is_none()
+    assert a.analyze(silence(500.0)).is_none()
+    assert a.analyze(make(.Snare, 0.0, 5.0)).is_none()
+    let bad = make(.Snare, 0.0, 200.0)
+    bad[100] = std.f32.NAN
+    assert a.analyze(bad).is_none()
+    bad[100] = std.f32.INFINITY
+    assert a.analyze(bad).is_none()
+}
+
+test "every short length is safe" {
+    let a = Analyzer.new()
+    let x = make(.Pluck, 300.0, 200.0)
+    let n: u64 = 960
+    while n < x.len() {
+        let r = a.analyze(x[0..n])
+        assert r.is_some()
+        n += 614
+    }
+}

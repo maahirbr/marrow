@@ -1,0 +1,72 @@
+/// A radix-2 FFT with its twiddles worked out once. `pkg/audio`'s repeats that work on every call and
+/// takes about twice as long (docs/DSP_RESEARCH.md section 5.1).
+namespace marrow
+
+pub const PI: f64 = 3.141592653589793
+
+pub struct Plan {
+    n: u64
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+/// `n` must be a power of two.
+pub fn Plan.new(n: u64) -> Plan requires n >= 2 && n & (n - 1) == 0 {
+    let c: Vec<f32> = Vec.with_capacity(n)
+    let s: Vec<f32> = Vec.with_capacity(n)
+    // One run of twiddles per stage, laid end to end: half = 1, 2, 4 ... n/2.
+    let half: u64 = 1
+    while half < n {
+        for k in 0..half {
+            let a = -PI * k.to_f64() / half.to_f64()
+            c.push(std.f64.cos(a).to_f32())
+            s.push(std.f64.sin(a).to_f32())
+        }
+        half = half * 2
+    }
+    Plan { n, cos: c, sin: s }
+}
+
+/// In place, unscaled, `exp(-i w n)`.
+@budget(max_heap_allocs: 0)
+pub fn Plan.forward(p: Plan, mut re: [f32], mut im: [f32]) requires re.len() == p.n && im.len() == p.n {
+    let n = p.n
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j | bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let half: u64 = 1
+    while half < n {
+        let tw = half - 1
+        let base: u64 = 0
+        while base < n {
+            for k in 0..half {
+                let wr = p.cos[tw + k]
+                let wi = p.sin[tw + k]
+                let a = base + k
+                let b = a + half
+                let xr = re[b] * wr - im[b] * wi
+                let xi = re[b] * wi + im[b] * wr
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] = re[a] + xr
+                im[a] = im[a] + xi
+            }
+            base += half * 2
+        }
+        half = half * 2
+    }
+}

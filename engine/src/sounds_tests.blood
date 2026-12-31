@@ -1,0 +1,50 @@
+/// Made-up sounds for the tests. Each starts at its attack.
+namespace marrow
+
+enum Sound { Sine, Pluck, Sub808, Kick, Snare, Hat, Pad, Wash }
+
+fn sample_at(kind: Sound, t: f64, hz: f64, n: f64) -> f64 {
+    let w = 2.0 * PI * t
+    match kind {
+        .Sine => 0.5 * std.f64.sin(w * hz)
+        .Pluck => {
+            let y: f64 = 0.0
+            for h in 1..9u64 {
+                let k = h.to_f64()
+                y += std.f64.exp(-t * (4.0 + 3.0 * k)) / k * std.f64.sin(w * hz * k)
+            }
+            0.4 * y
+        }
+        // Pitch falls onto the note from an octave above, 12 ms time constant.
+        .Sub808 => 0.7 * std.f64.exp(-t * 3.0) * std.f64.sin(2.0 * PI * (hz * t + hz * 0.012 * (1.0 - std.f64.exp(-t / 0.012))))
+        // Pitch keeps falling: 160 Hz towards 45 Hz.
+        .Kick => 0.8 * std.f64.exp(-t * 14.0) * std.f64.sin(2.0 * PI * (45.0 * t + 115.0 * 0.045 * (1.0 - std.f64.exp(-t / 0.045))))
+        .Snare => 0.5 * std.f64.exp(-t * 22.0) * std.f64.sin(w * 185.0) + 0.45 * std.f64.exp(-t * 16.0) * n
+        .Hat => 0.5 * std.f64.exp(-t * 60.0) * n
+        .Pad => 0.3 * std.num.min(1.0, t / 0.2) * (std.f64.sin(w * hz) + 0.5 * std.f64.sin(w * hz * 2.0) + 0.25 * std.f64.sin(w * hz * 3.0))
+        .Wash => 0.3 * std.num.min(1.0, t / 0.2) * n
+    }
+}
+
+fn frames_of(ms: f64) -> u64 { (RATE * ms / 1000.0).to_u64() }
+
+/// Mixes a sound into interleaved stereo.
+fn put(mut out: Vec<f32>, at_ms: f64, kind: Sound, hz: f64, ms: f64, gain: f64) {
+    let at = frames_of(at_ms)
+    let seed: u64 = 99 + at
+    for i in 0..frames_of(ms) {
+        let k = (at + i) * 2
+        if k + 1 >= out.len() { return }
+        let v = (gain * sample_at(kind, i.to_f64() / RATE, hz, audio.rng_bipolar(mut seed).to_f64())).to_f32()
+        out[k] = out[k] + v
+        out[k + 1] = out[k + 1] + v
+    }
+}
+
+fn silence(ms: f64) -> Vec<f32> { Vec.filled(frames_of(ms) * 2, 0.0) }
+
+fn make(kind: Sound, hz: f64, ms: f64) -> Vec<f32> {
+    let v = silence(ms)
+    put(mut v, 0.0, kind, hz, ms, 1.0)
+    v
+}
