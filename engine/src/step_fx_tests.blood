@@ -1,0 +1,111 @@
+namespace marrow
+
+/// +24 dB over full scale.
+const HOT: f32 = 15.849
+
+/// Impulse, full-scale-breaking noise, a sweep, a stuck DC level, then silence.
+fn abuse() -> Vec<f32> {
+    let v: Vec<f32> = [HOT, -HOT, HOT]
+    let s: u64 = 21
+    for _ in 0..24000u64 { v.push(HOT * (2.0 * audio.rng_u01(mut s) - 1.0)) }
+    let phase: f64 = 0.0
+    for i in 0..48000u64 {
+        phase += 20.0 * std.f64.pow(1000.0, i.to_f64() / 48000.0) / 48000.0
+        v.push(HOT * std.f64.sin(2.0 * PI * phase).to_f32())
+    }
+    for _ in 0..4800u64 { v.push(HOT) }
+    for _ in 0..96000u64 { v.push(0.0) }
+    v
+}
+
+test "the jawari curve is smooth and its integral is right" {
+    let b = Bridge {}
+    let u: f64 = -4.0
+    while u < 4.0 {
+        let slope = (b.area(u + 0.0001) - b.area(u - 0.0001)) / 0.0002
+        assert (slope - b.shape(u)).abs() < 0.00001
+        u += 0.0013
+    }
+}
+
+test "jawari survives +24 dB and settles to silence" {
+    for z in [0.0f64, 0.5, 1.0] {
+        let j = Jawari.new(z, 48000.0)
+        let last: f32 = 0.0
+        for x in abuse() {
+            last = j.step(x)
+            assert std.f32.is_finite(last)
+            assert last.abs() <= 1.0
+        }
+        assert last.abs() < 0.00001
+    }
+}
+
+test "jawari has no glitch where it switches to the midpoint formula" {
+    // A very quiet, slow tone keeps every step near the 1e-5 switch. The curve is a straight line here.
+    let j = Jawari.new(0.0, 48000.0)
+    let worst: f64 = 0.0
+    let prev: f64 = 0.0
+    for i in 0..48000u64 {
+        let y = j.step((0.0008 * std.f64.sin(2.0 * PI * 100.0 * i.to_f64() / 48000.0)).to_f32()).to_f64()
+        if i > 4800 { worst = std.num.max(worst, (y - prev).abs()) }
+        prev = y
+    }
+    // The tone's own steepest step is 1.05e-5.
+    assert worst < 0.0000115
+}
+
+test "the comb survives +24 dB and dies away" {
+    let c = Comb.new()
+    for hollow in [false, true] {
+        for f0 in [40.0f64, 146.83, 880.0, 4000.0] {
+            c.tune(f0, 8.0, 0.1, hollow, 48000.0)
+            let last: f32 = 0.0
+            for x in abuse() {
+                last = c.step(x)
+                assert std.f32.is_finite(last)
+                assert last.abs() <= HOT + 1.0
+            }
+            assert last.abs() < 0.02
+        }
+    }
+}
+
+test "the comb rings within 1 cent of its note" {
+    for sr in [48000.0f64, 96000.0] {
+        for hollow in [false, true] {
+            for f0 in [55.0f64, 73.42, 146.83, 220.0, 440.0, 880.0, 1760.0] {
+                assert comb_error(f0, hollow, sr).abs() < 1.0
+            }
+        }
+    }
+}
+
+/// How far the comb's ring is from `f0`, in cents.
+fn comb_error(f0: f64, hollow: bool, sr: f64) -> f64 {
+    let c = Comb.new()
+    c.tune(f0, 4.0, 0.2, hollow, sr)
+    let len = (sr * 0.12).to_u64()
+    let gap = (sr * 0.02).to_u64()
+    let x: Vec<f32> = Vec.with_capacity(len + gap + 2000)
+    for i in 0..(len + gap + 2000) { x.push(c.step(if i == 0 { 0.1 } else { 0.0 })) }
+    let at = 2000u64
+    let a = phase_at(x[at..(at + len)], at, f0, sr)
+    let b = phase_at(x[(at + gap)..(at + gap + len)], at + gap, f0, sr)
+    let d = b - a
+    d -= 2.0 * PI * std.f64.round(d / (2.0 * PI))
+    1200.0 * std.f64.log2(1.0 + d / (2.0 * PI * gap.to_f64() / sr) / f0)
+}
+
+/// Phase of `f0` in a stretch of sound, against a reference that starts at sample zero.
+fn phase_at(x: [f32], from: u64, f0: f64, sr: f64) -> f64 {
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..x.len() {
+        let w = 0.5 - 0.5 * std.f64.cos(2.0 * PI * i.to_f64() / x.len().to_f64())
+        let a = 2.0 * PI * f0 * (from + i).to_f64() / sr
+        re += w * x[i].to_f64() * std.f64.cos(a)
+        im -= w * x[i].to_f64() * std.f64.sin(a)
+    }
+    std.f64.atan2(im, re)
+}

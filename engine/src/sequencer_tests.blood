@@ -1,0 +1,168 @@
+namespace marrow
+
+/// A small pool with every family in it.
+fn band() -> Pool {
+    let p = Pool.new(Cache.new())
+    p.add("sub", FileKey.of("a", 1, 1), make(.Sub808, 49.0, 700.0))
+    p.add("kick", FileKey.of("b", 1, 1), make(.Kick, 0.0, 250.0))
+    p.add("hat", FileKey.of("c", 1, 1), make(.Hat, 0.0, 120.0))
+    p.add("snare", FileKey.of("d", 1, 1), make(.Snare, 0.0, 250.0))
+    p.add("pluck", FileKey.of("e", 1, 1), make(.Pluck, 330.0, 500.0))
+    p.add("tone", FileKey.of("f", 1, 1), swell(220.0, 500.0))
+    p.add("pad", FileKey.of("g", 1, 1), make(.Pad, 220.0, 1500.0))
+    p
+}
+
+/// A note that takes 15 ms to speak, so it is cast as a tone and not a hit.
+fn swell(hz: f64, ms: f64) -> Vec<f32> {
+    let v = make(.Sine, hz, ms)
+    for i in 0..(v.len() / 2) {
+        let g = std.num.min(1.0, i.to_f32() / 960.0)
+        v[i * 2] = v[i * 2] * g
+        v[i * 2 + 1] = v[i * 2 + 1] * g
+    }
+    v
+}
+
+fn session(seed: u64) -> Session {
+    let s = Session.new(band())
+    s.new_sounds(seed)
+    s
+}
+
+fn same_picks(a: Recipe, b: Recipe) -> bool { a.picks.eq(b.picks) && a.tihai == b.tihai && a.scale == b.scale && a.root == b.root }
+
+test "the test band covers every family" {
+    let p = band()
+    for f in [Family.Low, Family.Percussive, Family.Tonal, Family.Texture] { assert !p.cast(f).is_empty() }
+}
+
+test "the same recipe always builds the same phrase" (seed: u64) {
+    let s = session(seed)
+    let a = build(s.now, s.pool)
+    let b = build(s.now, s.pool)
+    assert a.hits.len() > 40
+    assert a.pcm.eq(b.pcm)
+    assert a.hits.len() == b.hits.len()
+    for i in 0..a.hits.len() {
+        assert a.hits[i].step == b.hits[i].step && a.hits[i].at == b.hits[i].at && a.hits[i].ratios.eq(b.hits[i].ratios)
+    }
+}
+
+test "hits are well formed and the first beat always sounds" (seed: u64) {
+    let s = session(seed)
+    let p = build(s.now, s.pool)
+    assert p.first[0] == 0 && p.first[STEPS] == p.hits.len()
+    let beat = false
+    for st in 0..STEPS {
+        for i in p.first[st]..p.first[st + 1] {
+            let h = p.hits[i]
+            assert h.step == st
+            assert (h.at + h.frames) * 2 <= p.pcm.len()
+            assert h.density >= 0.0 && h.density < 1.0
+            assert h.gap > 0.0
+            assert h.late >= 0.0 && h.late < 1.0
+            if st == 0 && h.density == 0.0 && h.gap == 2.0 && h.chance == 1.0 { beat = true }
+        }
+    }
+    assert beat
+}
+
+test "every pitch of every hit is on the raag" (seed: u64) {
+    let s = session(seed)
+    // Malkauns on D.
+    s.set_scale(14, 2)
+    let scale = Scale.builtin(14)
+    let p = build(s.now, s.pool)
+    let tuned: u64 = 0
+    for h in p.hits {
+        for r in h.ratios {
+            if h.hz == 0.0 {
+                assert r == 1.0
+                continue
+            }
+            tuned += 1
+            assert on_scale(scale, h.hz.to_f64() * r.to_f64(), sa_hz(2))
+            assert r > 0.49 && r < 2.01
+        }
+    }
+    assert tuned > 0
+}
+
+fn on_scale(s: Scale, hz: f64, sa: f64) -> bool {
+    let at = fold(1200.0 * std.f64.log2(hz / sa), s.period)
+    for c in s.cents { if (at - c).abs() < 0.5 || s.period - (at - c).abs() < 0.5 { return true } }
+    false
+}
+
+test "walking the scale" {
+    let s = Scale.builtin(14)
+    // From Sa in Malkauns: up five notes is an octave, down one is komal Ni an octave below.
+    assert (s.walk(100.0, 100.0, 0.0, 5) - 1200.0).abs() < 0.001
+    assert (s.walk(100.0, 100.0, 0.0, -5) + 1200.0).abs() < 0.001
+    assert (s.walk(100.0, 100.0, 0.0, -1) + 203.91).abs() < 0.01
+    assert (s.walk(100.0, 100.0, 0.0, -6) + 1403.91).abs() < 0.01
+    assert (s.walk(100.0, 100.0, 0.0, 1) - 315.641).abs() < 0.01
+}
+
+test "held layers stay, the rest change" {
+    let s = session(3)
+    s.hold(2, true)
+    s.hold(5, true)
+    let was = s.now.clone()
+    s.new_phrase(77)
+    for i in 0..LAYERS {
+        assert s.now.picks[i].sample == was.picks[i].sample
+        assert (s.now.picks[i].rhythm == was.picks[i].rhythm) == (i == 2 || i == 5)
+    }
+    s.new_sounds(78)
+    assert s.now.picks[2] == was.picks[2] && s.now.picks[5] == was.picks[5]
+}
+
+test "undo and redo walk back and forth" {
+    let s = session(1)
+    let a = s.now.clone()
+    s.new_phrase(2)
+    let b = s.now.clone()
+    s.new_sounds(3)
+    assert s.undo() && same_picks(s.now, b)
+    assert s.undo() && same_picks(s.now, a)
+    assert s.redo() && same_picks(s.now, b)
+    // Undo leaves the hold marks as they are now.
+    s.hold(4, true)
+    assert s.undo() && s.now.picks[4].held && s.now.picks[4].sample == a.picks[4].sample
+    assert s.redo()
+    s.hold(4, false)
+    // A new change forgets the redo.
+    s.new_phrase(4)
+    assert !s.redo()
+    for i in 0..200u64 { s.new_phrase(i) }
+    let n: u64 = 0
+    while s.undo() { n += 1 }
+    assert n == 64
+}
+
+test "every tihai says its figure three times, evenly, and lands on Sam" (seed: u64) {
+    let s = session(seed * 31 + 5)
+    let p = build(s.now, s.pool)
+    let steps: Vec<u64> = []
+    for h in p.tihai { if h.layer == p.tihai[0].layer { steps.push(h.step) } }
+    assert steps.len() % 3 == 0 && steps.len() >= 6
+    let n = steps.len() / 3
+    let apart = steps[n] - steps[0]
+    for i in 0..(n * 2) { assert steps[i + n] - steps[i] == apart }
+    assert steps[0] == p.tihai_from
+    assert steps[steps.len() - 1] == STEPS
+}
+
+test "no samples, or samples of one kind only, still work" {
+    let none = Session.new(Pool.new(Cache.new()))
+    none.new_sounds(1)
+    none.new_phrase(2)
+    assert build(none.now, none.pool).hits.is_empty()
+    let p = Pool.new(Cache.new())
+    p.add("hat", FileKey.of("a", 1, 1), make(.Hat, 0.0, 120.0))
+    let one = Session.new(p)
+    one.new_sounds(1)
+    assert build(one.now, one.pool).hits.len() > 40
+}

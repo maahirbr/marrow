@@ -1,0 +1,290 @@
+namespace marrow
+
+struct Take {
+    l: Vec<f32>
+    r: Vec<f32>
+}
+
+/// The same `render` the speaker gets, into a buffer.
+fn play(mut e: Engine, b: Bank, p: Params, frames: u64, block: u64) -> Take {
+    let none = blank()
+    let t = Take { l: Vec.filled(frames, 9.0), r: Vec.filled(frames, 9.0) }
+    let at: u64 = 0
+    while at < frames {
+        let n = std.num.min(block, frames - at)
+        e.render(b, none, mut t.l.items.slice_mut(at, at + n), mut t.r.items.slice_mut(at, at + n), Transport {}, p)
+        at += n
+    }
+    t
+}
+
+fn blank() -> Bank {
+    let slots: Vec<Phrase> = []
+    for _ in 0..5u64 { slots.push(Phrase.empty()) }
+    Bank { slots, filled: [true, false, false, false, false] }
+}
+
+/// A bank with one phrase made of these hits, all of them the same half second of sound.
+fn one(hits: Vec<Hit>, move pcm: Vec<f32>) -> Bank {
+    let b = blank()
+    let p = Phrase.empty()
+    for st in 0..STEPS {
+        p.first[st] = p.hits.len()
+        for h in hits { if h.step == st { p.hits.push(h) } }
+    }
+    p.first[STEPS] = p.hits.len()
+    p.pcm = pcm
+    b.slots[0] = p
+    b
+}
+
+fn hit(step: u64, frames: u64) -> Hit {
+    Hit {
+        step, layer: 0, family: .Percussive, at: 0, frames, ratios: [1.0; 5], left: 0.5, right: 0.5, density: 0.0, gap: 2.0
+        chance: 1.0, late: 0.0, short: 4.0, long: 4.0, fade: 0.004, fx: .None, hz: 0.0, comb_hz: 293.66
+    }
+}
+
+/// 120 bpm: a step is exactly 6000 frames.
+const EXACT: Params = Params { bpm: 120.0, tihai: false, drift: 0.0 }
+
+fn peak(x: [f32], from: u64, to: u64) -> f32 {
+    let m: f32 = 0.0
+    for i in from..to { m = std.num.max(m, x[i].abs()) }
+    m
+}
+
+fn finite(t: Take) -> bool {
+    for i in 0..t.l.len() { if !(t.l[i].abs() < 1.0 && t.r[i].abs() < 1.0) { return false } }
+    true
+}
+
+test "hits land on their exact frame, every bar" {
+    let b = one([hit(0, 4000), hit(3, 4000), hit(15, 4000)], Vec.filled(8000, 1.0))
+    let e = Engine.new(48000.0)
+    let t = play(mut e, b, EXACT, 200000, 512)
+    for bar in 0..2u64 {
+        for st in [0u64, 3, 15] {
+            let at = (bar * 16 + st) * 6000
+            assert t.l[at] != 0.0
+            if at > 0 { assert t.l[at - 1] == 0.0 }
+            assert (t.l[at + 1000] - 0.5).abs() < 0.0001
+            assert t.l[at + 4100] == 0.0
+        }
+    }
+}
+
+test "any block size gives the same sound" {
+    let s = session(11)
+    let b = s.bank()
+    let p = Params { density: 0.9, gap: 0.1, drift: 0.7, bpm: 137.3 }
+    let a = play(mut Engine.new(44100.0), b, p, 300000, 512)
+    for block in [1u64, 97, 4096] {
+        let frames: u64 = if block == 1 { 30000 } else { 300000 }
+        let c = play(mut Engine.new(44100.0), b, p, frames, block)
+        for i in 0..frames { assert (a.l[i] - c.l[i]).abs() < 0.0005 && (a.r[i] - c.r[i]).abs() < 0.0005 }
+    }
+}
+
+test "full phrases are finite, in range and not silent" (seed: u64) {
+    let s = session(seed + 40)
+    let b = s.bank()
+    let t = play(mut Engine.new(48000.0), b, Params { density: 1.0, gap: 0.0, size: 0.8, spread: 1.0, drift: 1.0, gain: 2.0 }, 400000, 512)
+    assert finite(t)
+    assert peak(t.l, 0, 48000) > 0.05
+}
+
+test "every effect works on its own, at any pitch and rate" {
+    for sr in [44100.0f64, 48000.0, 192000.0] {
+        for ratio in [0.5f32, 1.0, 2.0] {
+            for fx in [Fx.Reverse, Fx.Stutter, Fx.Freeze, Fx.Comb, Fx.Delay, Fx.Buzz, Fx.TapeStop] {
+                let h = hit(0, 24000)
+                h.fx = fx
+                h.hz = 220.0
+                h.ratios = [ratio; 5]
+                let t = play(mut Engine.new(sr), one([h], make(.Sine, 220.0, 500.0)), EXACT, 90000, 256)
+                assert finite(t)
+                assert peak(t.l, 0, 20000) > 0.05
+            }
+        }
+    }
+}
+
+test "very short sounds are safe under every effect" {
+    for frames in [1u64, 63, 64, 65, 100, 700] {
+        for fx in [Fx.None, Fx.Reverse, Fx.Stutter, Fx.Freeze, Fx.Comb, Fx.Buzz, Fx.TapeStop] {
+            let h = hit(0, frames)
+            h.fx = fx
+            h.hz = 30.0
+            h.ratios = [2.0; 5]
+            assert finite(play(mut Engine.new(48000.0), one([h], Vec.filled(frames * 2, 0.9)), EXACT, 30000, 128))
+        }
+    }
+}
+
+test "reverse ends where the sound began" {
+    // A ramp: played backwards it falls.
+    let pcm: Vec<f32> = []
+    for i in 0..12000u64 {
+        pcm.push(i.to_f32() / 12000.0)
+        pcm.push(i.to_f32() / 12000.0)
+    }
+    let h = hit(0, 12000)
+    h.fx = .Reverse
+    let t = play(mut Engine.new(48000.0), one([h], pcm), EXACT, 12000, 512)
+    assert t.l[500] > 0.4 && t.l[11000] < 0.06
+    for i in 200..11500u64 { assert t.l[i + 1] <= t.l[i] }
+}
+
+test "freeze holds a steady note long after the sound has ended" {
+    let h = hit(0, 9600)
+    h.fx = .Freeze
+    h.hz = 220.0
+    h.short = 12.0
+    h.long = 12.0
+    let t = play(mut Engine.new(48000.0), one([h], make(.Sine, 220.0, 200.0)), EXACT, 72000, 512)
+    // The sine is at half level and the hit halves it again.
+    for w in 0..20u64 {
+        let m = peak(t.l, 10000 + w * 2500, 12500 + w * 2500)
+        assert m > 0.22 && m < 0.28
+    }
+}
+
+test "the comb rings on after its sound, then stops" {
+    let h = hit(0, 2400)
+    h.fx = .Comb
+    let e = Engine.new(48000.0)
+    let b = one([h], make(.Hat, 0.0, 50.0))
+    let t = play(mut e, b, EXACT, 40000, 512)
+    assert peak(t.l, 12000, 20000) > 0.001
+    let quiet = play(mut e, b, Params { playing: false }, 200000, 512)
+    assert peak(quiet.l, 150000, 200000) == 0.0
+}
+
+fn count(p: Phrase, d: f32, g: f32) -> u64 {
+    let n: u64 = 0
+    for h in p.hits { if h.density <= d && h.gap >= g { n += 1 } }
+    n
+}
+
+test "density only ever adds hits, and break only removes them" {
+    let s = session(8)
+    let p = build(s.now, s.pool)
+    let last: u64 = 0
+    for i in 0..11u64 {
+        let n = count(p, i.to_f32() / 10.0, 0.0)
+        assert n >= last
+        last = n
+    }
+    assert last == p.hits.len()
+    assert count(p, 0.0, 0.0) >= 1
+    assert count(p, 1.0, 1.0) < last
+}
+
+test "a full break leaves half the bar with no new hits, but keeps the first beat" (seed: u64) {
+    let s = session(seed + 90)
+    let p = build(s.now, s.pool)
+    let empty: u64 = 0
+    for st in 0..STEPS {
+        let left: u64 = 0
+        for i in p.first[st]..p.first[st + 1] { if p.hits[i].gap >= 1.0 { left += 1 } }
+        if st == 0 { assert left > 0 }
+        if left == 0 { empty += 1 }
+    }
+    assert empty >= 7
+}
+
+/// Is a hit sounding just after this step? The take began at frame `from`.
+fn on(t: Take, from: u64, step: u64) -> bool { t.l[step * 6000 + 500 - from] > 0.1 }
+
+test "the tihai takes over the end of every fourth bar and lands on Sam" {
+    let h = hit(0, 1000)
+    let b = one([hit(4, 1000), hit(12, 1000)], Vec.filled(2000, 1.0))
+    // Strokes at 6, 11 and 16.
+    b.slots[0].tihai_from = 6
+    for st in [6u64, 11, 16] { b.slots[0].tihai.push(Hit { step: st, ..h }) }
+    let t = play(mut Engine.new(48000.0), b, Params { tihai: true, ..EXACT }, 16 * 6000 * 5, 512)
+    // Bars 1 to 3 are plain, apart from Sam at the very start.
+    assert on(t, 0, 0) && on(t, 0, 4) && on(t, 0, 12) && on(t, 0, 16 + 4) && on(t, 0, 32 + 12)
+    assert !on(t, 0, 6) && !on(t, 0, 16) && !on(t, 0, 32 + 6)
+    // Bar 4 keeps step 4, loses 12, and gains the tihai. Then Sam.
+    assert on(t, 0, 48 + 4) && !on(t, 0, 48 + 12)
+    assert on(t, 0, 48 + 6) && on(t, 0, 48 + 11) && on(t, 0, 64)
+}
+
+test "a keep comes in on the next bar line and not before" {
+    let b = one([hit(0, 1000), hit(8, 1000)], Vec.filled(2000, 1.0))
+    let k = one([hit(4, 1000), hit(12, 1000)], Vec.filled(2000, 1.0))
+    b.slots[1] = k.slots[0].clone()
+    b.filled[1] = true
+    let e = Engine.new(48000.0)
+    let a = play(mut e, b, EXACT, 30000, 512)
+    let c = play(mut e, b, Params { slot: 1, ..EXACT }, 162000, 512)
+    assert a.l[500] > 0.1
+    assert on(c, 30000, 8) && !on(c, 30000, 12) && !on(c, 30000, 16) && on(c, 30000, 20) && !on(c, 30000, 24) && on(c, 30000, 28)
+    // An empty keep plays the live phrase.
+    assert finite(play(mut e, b, Params { slot: 3, ..EXACT }, 100000, 512))
+}
+
+test "the host's clock is followed, with rounding, count-ins, jumps and stops" {
+    let b = one([hit(0, 1000), hit(4, 1000)], Vec.filled(2000, 1.0))
+    let none = blank()
+    let e = Engine.new(48000.0)
+    let l: Vec<f32> = Vec.filled(512, 0.0)
+    let r: Vec<f32> = Vec.filled(512, 0.0)
+    let starts: u64 = 0
+    let was: f32 = 0.0
+    // Two bars of count-in and two of song, with the position off by up to 20 microbeats.
+    for k in 0..750u64 {
+        let wobble = if k % 2 == 0 { 0.00002 } else { -0.00002 }
+        let t = Transport { synced: true, playing: true, bpm: 120.0, beats: -8.0 + k.to_f64() * 512.0 / 24000.0 + wobble }
+        e.render(b, none, mut l.items.slice_mut(0, 512), mut r.items.slice_mut(0, 512), t, EXACT)
+        for x in l {
+            if was == 0.0 && x != 0.0 { starts += 1 }
+            was = x
+        }
+    }
+    assert starts == 8
+    // A jump to bar 101 plays its first beat at once.
+    e.render(b, none, mut l.items.slice_mut(0, 512), mut r.items.slice_mut(0, 512), Transport { synced: true, playing: true, bpm: 120.0, beats: 400.0 }, EXACT)
+    assert l[200] > 0.4
+    for _ in 0..4u64 { e.render(b, none, mut l.items.slice_mut(0, 512), mut r.items.slice_mut(0, 512), Transport { synced: true, playing: false }, EXACT) }
+    assert l[511] == 0.0
+    // Nonsense from the host must not stop the sound for good.
+    for bad in [std.f64.NAN, std.f64.INFINITY, 1.0e300, -1.0e300] {
+        e.render(b, none, mut l.items.slice_mut(0, 512), mut r.items.slice_mut(0, 512), Transport { synced: true, playing: true, bpm: bad, beats: bad }, EXACT)
+        for x in l { assert x.abs() < 1.0 }
+    }
+}
+
+test "swapping the phrase mid-note fades instead of clicking" {
+    let h = hit(0, 24000)
+    let old = one([h], make(.Sine, 110.0, 500.0))
+    let new = blank()
+    let e = Engine.new(48000.0)
+    let a = play(mut e, old, EXACT, 5000, 500)
+    e.adopt()
+    let l: Vec<f32> = Vec.filled(600, 0.0)
+    let r: Vec<f32> = Vec.filled(600, 0.0)
+    assert e.fading()
+    e.render(new, old, mut l.items.slice_mut(0, 600), mut r.items.slice_mut(0, 600), Transport {}, EXACT)
+    assert !e.fading()
+    // The sine's own steepest step is 0.0036.
+    let was = a.l[4999]
+    for x in l {
+        assert (x - was).abs() < 0.0045
+        was = x
+    }
+    assert was == 0.0
+}
+
+test "a zero-length block is fine, and so are wild knobs" {
+    let s = session(2)
+    let b = s.bank()
+    let e = Engine.new(48000.0)
+    play(mut e, b, EXACT, 0, 512)
+    for x in [std.f32.NAN, std.f32.INFINITY, -1.0e30, 1.0e30] {
+        let p = Params { density: x, gap: x, size: x, spread: x, drift: x, gain: x, slot: 99, bpm: x.to_f64() }
+        assert finite(play(mut e, b, p, 50000, 512))
+    }
+}

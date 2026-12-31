@@ -1,0 +1,110 @@
+/// Renders the sequencer to WAV files, to listen to and to time. Not part of the plugin.
+/// `demo OUT_FOLDER SEED SCALE ROOT a.wav b.wav ...`, with 48 kHz stereo files as for the probe.
+namespace marrow.demo
+
+const BPM: f64 = 124.0
+
+struct Out {
+    l: Vec<f32>
+    r: Vec<f32>
+}
+
+/// Adds `bars` bars to the take. The engine keeps its place between calls.
+fn render(mut o: Out, mut e: marrow.Engine, bank: marrow.Bank, old: marrow.Bank, bars: u64, p: marrow.Params) {
+    let from = o.l.len()
+    let frames = (bars.to_f64() * 240.0 / BPM * 48000.0).to_u64()
+    for _ in 0..frames {
+        o.l.push(0.0)
+        o.r.push(0.0)
+    }
+    let at = from
+    while at < from + frames {
+        let to = std.num.min(at + 512, from + frames)
+        e.render(bank, old, mut o.l.items.slice_mut(at, to), mut o.r.items.slice_mut(at, to), marrow.Transport {}, p)
+        at = to
+    }
+}
+
+fn save(o: Out, path: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    let x: Vec<f32> = []
+    let peak: f32 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..o.l.len() {
+        x.push(o.l[i])
+        x.push(o.r[i])
+        peak = std.num.max(peak, std.num.max(o.l[i].abs(), o.r[i].abs()))
+        sum += (o.l[i] * o.l[i] + o.r[i] * o.r[i]).to_f64()
+    }
+    let rms = std.f64.sqrt(sum / (2.0 * o.l.len().to_f64()))
+    let buf = audio.Buffer { sample_rate: 48000, samples: x }
+    std.sys.Stdio.write_out("$path\tpeak ${audio.fmt_fixed(peak, 3)}\trms ${audio.fmt_fixed((20.0 * std.f64.log10(rms)).to_f32(), 1)} dB\tfinite ${buf.all_finite()}\n")?
+    audio.write_wav_i16(path, buf)?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, audio.Error } {
+    let args = std.os.args()
+    if args.len() < 5 {
+        std.sys.Stdio.write_out("demo OUT_FOLDER SEED SCALE ROOT a.wav b.wav ...\n")?
+        return
+    }
+    let dir = args[0]
+    let seed = std.text.parse_u64(args[1]) ?? 1
+    let pool = marrow.Pool.new(marrow.Cache.new())
+    for path in args.slice(4, args.len()) {
+        let wav = audio.decode_wav(std.sys.Fs.read(path)?) ?? audio.Buffer { sample_rate: 0, samples: [] }
+        if wav.sample_rate == 48000 { pool.add(path, marrow.FileKey.of(path, 0, 0), wav.samples) }
+    }
+    let s = marrow.Session.new(pool)
+    s.new_sounds(seed)
+    s.set_scale(std.text.parse_u64(args[2]) ?? 0, std.text.parse_u64(args[3]) ?? 0)
+    let t = std.sys.Clock.now()
+    let bank = s.bank()
+    std.sys.Stdio.write_out("${s.pool.samples.len()} samples, ${bank.slots[0].hits.len()} hits, phrase built in ${audio.fmt_fixed((std.sys.Clock.now() - t).to_f32() / 1.0e6, 1)} ms\n")?
+    let plain = marrow.Params { bpm: BPM, tihai: false }
+
+    let straight = Out { l: [], r: [] }
+    let e = marrow.Engine.new(48000.0)
+    let t = std.sys.Clock.now()
+    render(mut straight, mut e, bank, bank, 8, plain)
+    let took = (std.sys.Clock.now() - t).to_f64() / 1.0e9
+    std.sys.Stdio.write_out("rendering used ${audio.fmt_fixed((100.0 * took / (8.0 * 240.0 / BPM)).to_f32(), 2)}% of one core\n")?
+    save(straight, "$dir/1-straight.wav")?
+
+    let tihai = Out { l: [], r: [] }
+    render(mut tihai, mut marrow.Engine.new(48000.0), bank, bank, 9, marrow.Params { tihai: true, ..plain })
+    save(tihai, "$dir/2-tihai.wav")?
+
+    // Two bars plain, then two bars with each effect on every hit that isn't low.
+    let fx = Out { l: [], r: [] }
+    let e = marrow.Engine.new(48000.0)
+    let old = s.bank()
+    render(mut fx, mut e, old, old, 2, plain)
+    for f in [marrow.Fx.Reverse, marrow.Fx.Stutter, marrow.Fx.Freeze, marrow.Fx.Comb, marrow.Fx.Delay, marrow.Fx.Buzz, marrow.Fx.TapeStop] {
+        let b = s.bank()
+        for h in mut b.slots[0].hits { h.fx = if h.family is .Low { .None } else { f } }
+        e.adopt()
+        render(mut fx, mut e, b, old, 2, plain)
+        old = b
+    }
+    save(fx, "$dir/3-step-fx.wav")?
+
+    // Density climbs from nothing to everything, then the break empties it again.
+    let sweep = Out { l: [], r: [] }
+    let e = marrow.Engine.new(48000.0)
+    for i in 0..8u64 { render(mut sweep, mut e, bank, bank, 1, marrow.Params { density: i.to_f32() / 7.0, gap: 0.0, ..plain }) }
+    for i in 0..4u64 { render(mut sweep, mut e, bank, bank, 1, marrow.Params { density: 1.0, gap: (i + 1).to_f32() / 4.0, ..plain }) }
+    save(sweep, "$dir/4-density-then-break.wav")?
+
+    // Three presses of New Phrase on the same sounds, with the pitch knob well up.
+    let raag = Out { l: [], r: [] }
+    let e = marrow.Engine.new(48000.0)
+    let old = s.bank()
+    for i in 0..3u64 {
+        s.new_phrase(seed * 100 + i)
+        let b = s.bank()
+        e.adopt()
+        render(mut raag, mut e, b, old, 4, marrow.Params { tihai: true, spread: 0.8, size: 0.6, ..plain })
+        old = b
+    }
+    save(raag, "$dir/5-raag-phrases.wav")?
+}

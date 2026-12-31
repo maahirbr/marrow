@@ -112,15 +112,16 @@ fn Scale.near(s: Scale, target: f64) -> Option<u64> {
     best
 }
 
-/// The playback ratio that puts `hz` on a note of the scale. `gravity` 0 to 1 pulls towards Sa, and towards
-/// Pa, or Ma in a scale without Pa.
-pub fn Scale.snap(s: Scale, hz: f64, sa: f64, gravity: f64) -> f64 requires hz > 0.0 && sa > 0.0 {
+/// The note `hz` should land on, and how many cents away it is. `gravity` 0 to 1 pulls towards Sa, and
+/// towards Pa, or Ma in a scale without Pa.
+fn Scale.target(s: Scale, hz: f64, sa: f64, gravity: f64) -> (u64, f64) requires hz > 0.0 && sa > 0.0 {
     let at = fold(1200.0 * std.f64.log2(hz / sa), s.period)
     let pa = s.near(701.955)
     let pillar = if pa.is_some() { pa } else { s.near(498.045) }
     let strength = if pa.is_some() { 110.0 } else { 65.0 }
     let best: f64 = 1.0e18
     let shift: f64 = 0.0
+    let note: u64 = 0
     for i in 0..s.cents.len() {
         let d = s.cents[i] - at
         if d > s.period / 2.0 { d -= s.period }
@@ -130,7 +131,22 @@ pub fn Scale.snap(s: Scale, hz: f64, sa: f64, gravity: f64) -> f64 requires hz >
         if cost < best {
             best = cost
             shift = d
+            note = i
         }
     }
-    std.f64.exp2(shift / 1200.0)
+    (note, shift)
+}
+
+/// The playback ratio that puts `hz` on a note of the scale.
+pub fn Scale.snap(s: Scale, hz: f64, sa: f64, gravity: f64) -> f64 requires hz > 0.0 && sa > 0.0 {
+    std.f64.exp2(s.target(hz, sa, gravity).1 / 1200.0)
+}
+
+/// Snaps `hz`, then moves it `steps` notes up or down the scale. Returns cents, not a ratio.
+pub fn Scale.walk(s: Scale, hz: f64, sa: f64, gravity: f64, steps: i64) -> f64 requires hz > 0.0 && sa > 0.0 {
+    let (note, shift) = s.target(hz, sa, gravity)
+    let n = s.cents.len().to_i64()
+    let to = note.to_i64() + steps
+    let turns = if to >= 0 { to / n } else { -((n - 1 - to) / n) }
+    shift + s.cents[(to - turns * n).to_u64()] + turns.to_f64() * s.period - s.cents[note]
 }
