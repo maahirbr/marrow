@@ -603,3 +603,46 @@ test "a keep brings its own ghost on the bar line" {
     assert before >= 136 && before <= 139 && after >= 540 && after <= 549
     assert steepest(t.l) < 0.06
 }
+
+test "a keep's ghost changes on the bar line whatever the block size" {
+    let b = humming(600.0)
+    b.slots[1] = humming(2400.0).slots[0].clone()
+    b.filled[1] = true
+    // No hits, so nothing else cuts the block at the line. The knob moves just before the bar ends.
+    let p = Params { ghost_level: 1.0, bpm: 128.49, ..EXACT }
+    let want: Vec<f32> = []
+    for block in [1u64, 50, 512] {
+        let e = Engine.new(48000.0)
+        play(mut e, b, p, 89600, block)
+        let t = play(mut e, b, Params { slot: 1, ..p }, 2000, block)
+        if want.is_empty() { want = t.l.clone() }
+        for i in 0..2000u64 { assert (t.l[i] - want[i]).abs() < 0.0005 }
+    }
+}
+
+test "a new bank in the middle of a keep's change of ghost doesn't click" {
+    let b = humming(600.0)
+    b.slots[1] = humming(900.0).slots[0].clone()
+    b.filled[1] = true
+    let new = humming(700.0)
+    new.slots[1] = humming(500.0).slots[0].clone()
+    new.filled[1] = true
+    for wait in [100u64, 240, 400] {
+        let e = Engine.new(48000.0)
+        let p = Params { ghost_level: 1.0, ..EXACT }
+        play(mut e, b, p, 90000, 500)
+        let q = Params { slot: 1, ..p }
+        let a = play(mut e, b, q, 6000 + wait, 100)
+        e.adopt()
+        assert e.fading()
+        let l: Vec<f32> = Vec.filled(1000, 0.0)
+        let r: Vec<f32> = Vec.filled(1000, 0.0)
+        e.render(new, b, mut l.items.slice_mut(0, 1000), mut r.items.slice_mut(0, 1000), Transport {}, q)
+        assert !e.fading()
+        for x in l { a.l.push(x) }
+        assert steepest(a.l) < 0.02
+        // Then the new bank's keep is what plays.
+        let t = play(mut e, new, q, 48000, 512)
+        assert cycles(t.l) >= 90 && cycles(t.l) <= 93
+    }
+}

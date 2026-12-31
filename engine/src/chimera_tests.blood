@@ -224,3 +224,40 @@ test "a drum's attack stays sharp when it crosses with a pad" {
     assert largest(y) > 0.99
     assert peak(y, 17280, 19000) < 0.3 * peak(y, 19200, 23000)
 }
+
+test "a cross doesn't lift the hiss left after B has died" {
+    let st = Studio.new()
+    let b = chord([400.0], 150.0)
+    let s: u64 = 4
+    // 66 dB down, after B is over.
+    for _ in 0..33600u64 {
+        let y = 0.001 * (audio.rng_u01(mut s) - 0.5)
+        b.push(y)
+        b.push(y)
+    }
+    let y = st.blend(.Cross, chord([400.0, 1200.0, 2500.0], 850.0), b, 400.0, 3)
+    assert peak(y, 40000, 76000) < 0.001
+}
+
+test "the ghost itself is pulled to the raag and leaves out attacks" {
+    let st = Studio.new()
+    // Sa, and Re, which Malkauns doesn't have, equally loud.
+    let g = st.ghost([chord([50.0 * RATE / 8192.0, 57.0 * RATE / 8192.0], 1000.0)], Scale.builtin(14), sa_hz(2), 4)
+    let power: Vec<f64> = Vec.filled(WIDE_HALF + 1, 0.0)
+    st.steady(g, mut power)
+    assert power[50] > 5.0 * power[57]
+    // A noisy attack on a clean note adds next to nothing up high.
+    let clean = chord([300.0], 1000.0)
+    let struck = clean.clone()
+    let s: u64 = 8
+    for i in 0..2400u64 {
+        let y = 2.0 * audio.rng_u01(mut s) - 1.0
+        struck[i * 2] += y
+        struck[i * 2 + 1] += y
+    }
+    let p: Vec<f64> = Vec.filled(WIDE_HALF + 1, 0.0)
+    st.steady(struck, mut p)
+    let high: f64 = 0.0
+    for k in 1000..4000u64 { high += p[k] }
+    assert high < 0.0001
+}

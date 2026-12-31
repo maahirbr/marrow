@@ -11,7 +11,7 @@ pub const GHOST_FRAMES: u64 = 262144
 const HEARD: u64 = 65536
 
 /// `sources` are interleaved stereo, already in tune. Gives nothing when they are silent.
-pub fn Studio.ghost(st: Studio, sources: Vec<Vec<f32>>, scale: Scale, sa: f64, seed: u64) -> Vec<f32> {
+pub fn Studio.ghost(st: Studio, sources: Vec<Vec<f32>>, scale: Scale, sa: f64, seed: u64) -> Vec<f32> requires sa > 0.0 {
     let power: Vec<f64> = Vec.filled(WIDE_HALF + 1, 0.0)
     for x in sources { st.steady(x, mut power) }
     let total: f64 = 0.0
@@ -111,7 +111,7 @@ fn Studio.steady(st: Studio, x: Vec<f32>, mut power: Vec<f64>) {
 }
 
 /// How much of each bin to keep: all of it on Sa, less on the other notes, a quarter between them.
-fn raag_mask(scale: Scale, sa: f64) -> Vec<f64> {
+fn raag_mask(scale: Scale, sa: f64) -> Vec<f64> requires sa > 0.0 {
     let g: Vec<f64> = Vec.filled(WIDE_HALF + 1, 0.25)
     let bin = RATE / WIDE.to_f64()
     for i in 0..scale.cents.len() {

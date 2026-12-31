@@ -167,6 +167,10 @@ fn Studio.cross(st: Studio, x: Spectrum, move y: Spectrum, a: Vec<f32>, len: u64
     let order_a = if hz > 0.0 { std.num.clamp(0.5 * RATE / hz, 16.0, 48.0).to_u64() } else { 32 }
     let lift_a = lifter(order_a)
     let lift_b = lifter(24)
+    let top: f32 = 1.0e-12
+    for m in y.mag { top = std.num.max(top, m) }
+    // Below 1% of B's loudest moment there is nothing worth lifting, only its hiss.
+    let least = std.f32.ln(top) - 4.6
     let floor_a: Vec<f32> = Vec.filled(TINY, 0.0)
     let floor_b: Vec<f32> = Vec.filled(TINY, 0.0)
     let re: Vec<f32> = Vec.filled(TINY, 0.0)
@@ -193,10 +197,6 @@ fn Studio.cross(st: Studio, x: Spectrum, move y: Spectrum, a: Vec<f32>, len: u64
                 im[i] = std.num.max(im[i], floor_b[i])
             }
         }
-        let top: f32 = -100.0
-        for i in 0..TINY { top = std.num.max(top, im[i]) }
-        // Below 1% of B's loudest there is nothing worth lifting.
-        let least = top - 4.6
         for k in 0..BINS {
             let j = k / 4
             let t = (k % 4).to_f32() / 4.0
@@ -217,16 +217,16 @@ fn Studio.cross(st: Studio, x: Spectrum, move y: Spectrum, a: Vec<f32>, len: u64
     let down = (1.0 - std.f64.exp(-1.0 / (0.04 * RATE))).to_f32()
     let env: Vec<f32> = []
     let e: f32 = 0.0
-    let top: f32 = 0.000001
+    let most: f32 = 0.000001
     for t in 0..len {
         let v = std.num.max(a[t * 2].abs(), a[t * 2 + 1].abs())
         e += (v - e) * (if v > e { up } else { down })
         env.push(e)
-        top = std.num.max(top, e)
+        most = std.num.max(most, e)
     }
     let much: f32 = if hz > 0.0 { 0.25 } else { 0.75 }
     for t in 0..len {
-        let g = 1.0 - much + much * env[t] / top
+        let g = 1.0 - much + much * env[t] / most
         out[t * 2] = out[t * 2] * g
         out[t * 2 + 1] = out[t * 2 + 1] * g
     }

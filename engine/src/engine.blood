@@ -127,6 +127,8 @@ pub struct Engine {
     ghost_pos: f64
     ghost_gain: f32
     ghost_slot: u64
+    /// A new bank came in the middle of a change of slot. That finishes on the old bank first.
+    ghost_late: bool
     /// The one it is taking over from, and how much of that is left.
     ghost_was: u64
     ghost_was_old: bool
@@ -176,13 +178,14 @@ pub fn Engine.new(sr: f64) -> Engine {
         ghost_pos: 0.0
         ghost_gain: 0.0
         ghost_slot: 0
+        ghost_late: false
         ghost_was: 0
         ghost_was_old: false
         ghost_fade: 0.0
     }
 }
 
-/// Call when a new bank takes over. Voices from the last one fade over 10 ms, reading the bank passed to
+/// Call when a new bank takes over. Its sounds take over from the last one's within 20 ms, reading the bank passed to
 /// `render` as `old`. Keep that bank alive, and adopt no other, until `fading` is false.
 @budget(max_heap_allocs: 0)
 pub fn Engine.adopt(mut e: Engine) {
@@ -192,18 +195,26 @@ pub fn Engine.adopt(mut e: Engine) {
             stop(mut v, 0.01 * e.sr)
         }
     }
-    // Caught in the middle of a change of slot, the louder of the two is the one to fade.
-    if e.ghost_fade <= 0.5 {
-        e.ghost_was = e.ghost_slot
-        e.ghost_fade = if e.ghost_gain > 0.0 { 1.0 } else { 0.0 }
+    if e.ghost_gain == 0.0 {
+        e.ghost_fade = 0.0
+        return
     }
     e.ghost_was_old = true
+    if e.ghost_fade > 0.0 { e.ghost_late = true } else { e.leave_ghost() }
+}
+
+/// Starts the change from the old bank's ghost to the new one's.
+fn Engine.leave_ghost(mut e: Engine) {
+    e.ghost_late = false
+    e.ghost_was = e.ghost_slot
+    e.ghost_was_old = true
+    e.ghost_fade = 1.0
 }
 
 @budget(max_heap_allocs: 0)
 pub fn Engine.fading(e: Engine) -> bool {
     for v in e.voices { if v.on && v.old { return true } }
-    e.ghost_was_old && e.ghost_fade > 0.0
+    e.ghost_late || (e.ghost_was_old && e.ghost_fade > 0.0)
 }
 
 /// Where the play cursor is, in steps since the song's start.
@@ -307,7 +318,7 @@ fn Engine.haunt(mut e: Engine, bank: Bank, old: Bank, n: u64, play: bool, p: Par
         e.ghost_gain += glide * (target - e.ghost_gain)
         if target == 0.0 && e.ghost_gain < 0.00001 { e.ghost_gain = 0.0 }
         if e.ghost_gain > 0.0 {
-            let (l, r) = read_loop(bank.slots[slot_in(bank, e.ghost_slot)].ghost, e.ghost_pos)
+            let (l, r) = if e.ghost_late { read_loop(old.slots[e.ghost_slot].ghost, e.ghost_pos) } else { read_loop(bank.slots[slot_in(bank, e.ghost_slot)].ghost, e.ghost_pos) }
             if e.ghost_fade > 0.0 {
                 let (a, b) = if e.ghost_was_old { read_loop(old.slots[e.ghost_was].ghost, e.ghost_pos) } else { read_loop(bank.slots[e.ghost_was].ghost, e.ghost_pos) }
                 l += (a - l) * e.ghost_fade
@@ -318,7 +329,10 @@ fn Engine.haunt(mut e: Engine, bank: Bank, old: Bank, n: u64, play: bool, p: Par
             e.ghost_pos += step
             if e.ghost_pos >= GHOST_FRAMES.to_f64() { e.ghost_pos -= GHOST_FRAMES.to_f64() }
         }
-        if e.ghost_fade > 0.0 { e.ghost_fade = std.num.max(0.0, e.ghost_fade - fall) }
+        if e.ghost_fade > 0.0 {
+            e.ghost_fade = std.num.max(0.0, e.ghost_fade - fall)
+            if e.ghost_fade == 0.0 && e.ghost_late { e.leave_ghost() }
+        }
     }
 }
 
@@ -357,8 +371,6 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
     let due = here + 0.000001 * rate
     let want = slot_in(bank, p.slot)
     let now = floor_i64(e.done)
-    // The ghost changes over exactly on the bar line.
-    let line = e.slot_from.to_f64()
     if want != e.slot {
         // A second change before the bar line only changes where we are going.
         if now >= e.slot_from {
@@ -367,6 +379,8 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
         }
         e.slot = want
     }
+    // The ghost changes over exactly on the bar line.
+    let line = e.slot_from.to_f64()
     if line > due { free = std.num.min(free, std.f64.ceil((line - due) / rate).to_u64()) }
     // A hit can be up to one step late, so the step before may still have some to come.
     for s in (now - 1)..(floor_i64(due + n.to_f64() * rate) + 1) {

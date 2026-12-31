@@ -168,13 +168,10 @@ fn track(name: str, notes: Vec<Note>, channel: u8, end: u64) -> Vec<u8> {
     put_length(mut out, text.len())
     for b in text { out.push(b) }
     let now: u64 = 0
-    let bent: u32 = 8192
     for n in notes {
         put_length(mut out, n.on - now)
-        if n.bend != bent {
-            for b in [0xe0u8 | channel, (n.bend & 127).to_u8(), (n.bend >> 7).to_u8(), 0] { out.push(b) }
-            bent = n.bend
-        }
+        // Every time, because past fifteen layers another track can have left its own bend on this channel.
+        if n.tuned { for b in [0xe0u8 | channel, (n.bend & 127).to_u8(), (n.bend >> 7).to_u8(), 0] { out.push(b) } }
         for b in [0x90u8 | channel, n.key, n.velocity] { out.push(b) }
         put_length(mut out, n.off - n.on)
         for b in [0x80u8 | channel, n.key, 0] { out.push(b) }

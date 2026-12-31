@@ -258,9 +258,10 @@ Where this differs from sections 1 and 2, this wins.
 - **Intersect keeps each partial's own shape.** Using the widened copies as the result (section 1.5) flattens each peak, and the phase step then hears several pitches in one: a shared 500 Hz tone came out at a tenth of its level. The widened copies now only decide how much of the real shape stays.
 - **Intersect moves A onto B's note first** when both have a pitch, at most half an octave.
 - **Loudness.** Results are levelled to a peak of 1, by at most 24 dB. A pad crossed with a hi-hat has nothing in common and gives no sound, and that blend is left out.
+- **Cross measures B's floor against its loudest moment,** not against each frame. Section 1.3's version lifted the hiss left after B had died away.
 - **Ghost uses the middle loudness over time** of each bin in place of the flux gate and the two median filters of section 2.2. An attack lasts a frame or two, so it is never the middle value. One 8192 FFT size does both jobs.
 - **The ghost loop is a fixed 262144 frames** (5.5 s) and not a number of bars. It has no beat, so a tempo change never has to make it again. Exports fade its end into its start over 100 ms.
-- **Cost:** about 0.17 s for a new phrase from real samples with all three blends and the ghost, on the worker.
+- **Cost:** about 0.2 s for a new phrase from real samples with all three blends and the ghost, on the worker.
 
 ---
 

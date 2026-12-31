@@ -300,7 +300,7 @@ fn pick_fx(f: Family, mut s: u64) -> Fx {
 /// The Break setting that silences a step. The silence grows from `from` as the knob turns.
 fn gap_of(st: u64, from: u64) -> f32 {
     let into = (st + STEPS - from) % STEPS
-    if into < 8 && st != 0 { (into.to_f32() + 0.5) / 8.0 } else { 2.0 }
+    if into < 8 { (into.to_f32() + 0.5) / 8.0 } else { 2.0 }
 }
 
 /// Runs on the worker. Layers whose sample is missing are left out. `Studio.dress` adds the chimera and ghost.
@@ -444,6 +444,13 @@ fn as_heard(ph: Phrase, h: Hit, ratio: f64, most: u64) -> Vec<f32> {
     out
 }
 
+/// The ratio that takes one pitch to the nearest octave of another. 1 when either has none.
+fn to_same_note(from: f64, to: f64) -> f64 {
+    if from <= 0.0 || to <= 0.0 { return 1.0 }
+    let apart = std.f64.log2(to / from)
+    std.f64.exp2(apart - std.f64.round(apart))
+}
+
 /// Adds the two layers that are made and not played from a sample.
 pub fn Studio.dress(st: Studio, mut ph: Phrase, r: Recipe) {
     let scale = Scale.builtin(r.scale)
@@ -486,11 +493,7 @@ fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, s
     let hz_a = a.hz.to_f64() * a.ratios[0].to_f64()
     let hz_b = b.hz.to_f64() * b.ratios[0].to_f64()
     // Two notes share the most partials when they are the same note, so for the intersect A moves to B's.
-    let meet: f64 = 1.0
-    if hz_a > 0.0 && hz_b > 0.0 {
-        let apart = std.f64.log2(hz_b / hz_a)
-        meet = std.f64.exp2(apart - std.f64.round(apart))
-    }
+    let meet = to_same_note(hz_a, hz_b)
     let y = as_heard(ph, b, 1.0, BLEND_FRAMES)
     let made: Vec<Cutting> = []
     for how in [Blend.Cross, Blend.Morph, Blend.Intersect] {
@@ -506,16 +509,16 @@ fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, s
     let gap_at = 6 + 2 * below(mut q, 4)
     let steps = rhythm(.Tonal, CHIMERA.to_u64(), next_seed(mut s))
     for i in 0..steps.len() {
-        let st = steps[i]
+        let at = steps[i]
         let c = made[below(mut s, made.len())]
-        let g: f32 = 0.38 * (if st % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut s) })
+        let g: f32 = 0.38 * (if at % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut s) })
         let reach = 2.0 * unit(mut s).to_f64() - 1.0
         ph.chimera.push(Hit {
-            step: st, layer: CHIMERA, family: .Tonal, at: c.at, frames: c.frames
+            step: at, layer: CHIMERA, family: .Tonal, at: c.at, frames: c.frames
             ratios: ratios(scale, sa, .Tone, c.hz, reach * scale.cents.len().to_f64())
             left: g * pan_l, right: g * pan_r
             density: 0.05 + 0.85 * i.to_f32() / steps.len().to_f32()
-            gap: gap_of(st, gap_at)
+            gap: gap_of(at, gap_at)
             chance: 0.7 + 0.3 * unit(mut s)
             late: 0.3 * unit(mut s)
             short: 1.0, long: 10.0, fade: 0.02, fx: .None, hz: c.hz.to_f32(), comb_hz: 440.0

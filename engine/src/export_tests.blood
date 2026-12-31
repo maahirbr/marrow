@@ -23,7 +23,7 @@ test "a real phrase loops without a click, ghost and all" (seed: u64) {
     assert (x[0] - x[n - 2]).abs() <= rough && (x[1] - x[n - 1]).abs() <= rough
 }
 
-test "the stems add up to the whole" {
+test "the stems add up to the whole, below the level where the ceiling bends" {
     let s = session(12)
     let b = s.bank()
     let p = Params { gain: 0.3, density: 0.9, morph: 1.0 }
@@ -115,7 +115,22 @@ test "midi has each hit at its time, on its note, bent into tune" {
         // Everything ends inside the loop.
         assert x.tick <= 32 * 120
     }
-    assert bends == 1
+    assert bends == 2
+}
+
+test "midi notes are as loud and as long as their hits" {
+    let h = hit(0, 24000)
+    h.short = 3.0
+    h.long = 3.0
+    // One at full level, one soft, and one whose sample runs out after a step.
+    let soft = Hit { step: 4, left: 0.12, right: 0.12, ..h }
+    let brief = Hit { step: 8, frames: 6000, ..h }
+    let e = events(midi(one([h, soft, brief], flat()).slots[0], [], EXACT, 1, 120.0))?
+    let n = notes_on(e)
+    assert n[0].b == 127 && n[1].b == 49
+    let offs: Vec<u64> = []
+    for x in e { if x.kind != 0xff && x.kind & 0xf0 == 0x80 { offs.push(x.tick) } }
+    assert offs.eq([360u64, 840, 1080].to_vec())
 }
 
 test "midi lists the hits that are heard, no more and no fewer" (seed: u64) {

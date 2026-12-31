@@ -205,6 +205,25 @@ test "the quiet end of a loop stays quiet" {
     assert peak(pcm, quiet.at * 2, pcm.len()) < 0.005
 }
 
+test "a break takes every downbeat but the first layer's" {
+    assert gap_of(0, 12) < 1.0 && gap_of(3, 12) < 1.0 && gap_of(4, 12) == 2.0
+    for seed in 0..40u64 {
+        let s = session(seed)
+        let ph = build(s.now, s.pool)
+        // Only recipes whose break runs past the bar line.
+        let runs = false
+        for h in ph.hits { if h.step == 1 && h.gap < 1.0 { runs = true } }
+        if !runs { continue }
+        for i in ph.first[0]..ph.first[1] { assert (ph.hits[i].gap == 2.0) == (ph.hits[i].layer == 0) }
+    }
+}
+
+test "two notes meet on the nearest octave" {
+    assert (to_same_note(100.0, 420.0) - 1.05).abs() < 0.0001
+    assert (to_same_note(420.0, 100.0) - 0.95238).abs() < 0.0001
+    assert to_same_note(0.0, 100.0) == 1.0 && to_same_note(100.0, 0.0) == 1.0
+}
+
 test "the chimera and ghost are the same every time, in tune, and inside their sound" (seed: u64) {
     let s = session(seed + 500)
     s.set_scale(14, 2)
