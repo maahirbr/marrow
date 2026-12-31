@@ -62,7 +62,6 @@ struct Voice {
     part: u64 = 0
     grain: f64 = 0.0
     held: f64 = 0.0
-    filter: bool = false
     lp_l: audio.CytomicSvf = audio.CytomicSvf {}
     lp_r: audio.CytomicSvf = audio.CytomicSvf {}
 }
@@ -96,6 +95,9 @@ pub struct Engine {
     running: bool
     clock: f64
     done: f64
+    /// The Drift knob as each recent step found it. A hit's time must not move once it is near.
+    drifts: [f32; 8]
+    drift_to: i64
     slot: u64
     slot_before: u64
     slot_from: i64
@@ -136,6 +138,8 @@ pub fn Engine.new(sr: f64) -> Engine {
         running: false
         clock: 0.0
         done: -0.01
+        drifts: [0.0; 8]
+        drift_to: 0
         slot: 0
         slot_before: 0
         slot_from: 0
@@ -170,7 +174,7 @@ fn stop(mut v: Voice, frames: f64) { v.fall = std.num.max(v.fall, (1.0 / std.num
 @budget(max_heap_allocs: 0)
 pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: [f32], t: Transport, p: Params) requires l.len() == r.len() {
     let bpm = if t.synced { t.bpm } else { p.bpm }
-    bpm = if std.f64.is_finite(bpm) { std.num.clamp(bpm, 20.0, 999.0) } else { 120.0 }
+    bpm = if std.f64.is_finite(bpm) { std.num.clamp(bpm, 1.0, 2000.0) } else { 120.0 }
     let rate = bpm * 4.0 / 60.0 / e.sr
     let play = p.playing && (!t.synced || t.playing)
     let start = e.clock
@@ -184,6 +188,7 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
             e.slot = slot_in(bank, p.slot)
             e.slot_before = e.slot
             e.slot_from = floor_i64(start)
+            e.drift_to = floor_i64(start) - 3
         }
     } else if e.running {
         e.hush()
@@ -217,7 +222,10 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
             e.voices[k] = v
         }
         e.ring_combs(n)
-        if e.kick { e.duck.trigger_kick(1.0) }
+        if e.kick {
+            e.duck.trigger_kick(1.0)
+            e.duck.hold_rem = (0.016 * e.sr).to_u32()
+        }
         for i in 0..n {
             let (bl, br) = e.duck.step(e.soft[i * 2], e.soft[i * 2 + 1])
             let (el, er) = e.echo(e.send[i * 2], e.send[i * 2 + 1], echo)
@@ -273,19 +281,25 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
         let bar = (s - wrap(s, 16)) / 16
         let st = wrap(s, 16).to_u64()
         let lap = wrap(bar, CYCLE)
+        if s > e.drift_to {
+            e.drifts[wrap(s, 8).to_u64()] = audio.clamp_f32(p.drift, 0.0, 1.0)
+            e.drift_to = s
+        }
         let has_tihai = p.tihai && !bank.slots[slot].tihai.is_empty()
         let answering = has_tihai && lap == CYCLE - 1 && st >= bank.slots[slot].tihai_from
+        let landing = has_tihai && lap == 0 && st == 0
         if !answering {
             for i in bank.slots[slot].first[st]..bank.slots[slot].first[st + 1] {
                 let h = bank.slots[slot].hits[i]
                 if h.density > p.density || h.gap < p.gap { continue }
+                // The tihai's last stroke takes this layer's place.
+                if landing && lands(bank.slots[slot].tihai, h.layer) { continue }
                 let dice = audio.hash_event_seed(bank.slots[slot].seed, wrap(bar, 1000000).to_u32(), i.to_u32())
                 if audio.rng_u01(mut dice) >= h.chance { continue }
-                let time = s.to_f64() + (h.late * audio.clamp_f32(p.drift, 0.0, 1.0)).to_f64()
+                let time = s.to_f64() + (h.late * e.drifts[wrap(s, 8).to_u64()]).to_f64()
                 free = std.num.min(free, e.maybe_start(h, slot, time, due, rate, p))
             }
         }
-        let landing = has_tihai && lap == 0 && st == 0
         if answering || landing {
             let step = if landing { STEPS } else { st }
             for i in 0..bank.slots[slot].tihai.len() {
@@ -296,6 +310,11 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
     }
     e.done = std.num.max(e.done, due)
     free
+}
+
+fn lands(tihai: Vec<Hit>, layer: u32) -> bool {
+    for h in tihai { if h.step == STEPS && h.layer == layer { return true } }
+    false
 }
 
 /// Starts the hit if it is due. If it is still to come, returns the frames until then.
@@ -350,10 +369,12 @@ fn Engine.start(mut e: Engine, h: Hit, slot: u64, rate: f64, p: Params) {
         .Comb => {
             // The one closest to silence.
             for u in 0..UNITS { if e.comb_rest[u] < e.comb_rest[v.unit] { v.unit = u } }
-            e.combs[v.unit].tune(h.comb_hz.to_f64(), 1.2, 0.25, h.layer % 2 == 1, e.sr)
+            // Shorter at high tempo, so it has rung out before another hit needs the comb. It sleeps at -100 dB.
+            let ring = std.num.clamp(10.0 / rate / e.sr, 0.15, 1.2)
+            e.combs[v.unit].tune(h.comb_hz.to_f64(), ring, 0.25, h.layer % 2 == 1, e.sr)
             e.comb_left[v.unit] = h.left
             e.comb_right[v.unit] = h.right
-            e.comb_rest[v.unit] = v.len + (2.0 * e.sr).to_u64()
+            e.comb_rest[v.unit] = v.len + (ring * 5.0 / 3.0 * e.sr).to_u64()
         }
         .Buzz => {
             v.unit = e.next_buzz
@@ -365,13 +386,6 @@ fn Engine.start(mut e: Engine, h: Hit, slot: u64, rate: f64, p: Params) {
     }
     v.attack = (1.0 / std.num.max(1.0, (if h.family is .Texture { 0.03f64 } else { 0.0007f64 }) * e.sr)).to_f32()
     v.release = (1.0 / std.num.max(1.0, std.num.min(h.fade.to_f64() * e.sr, v.len.to_f64() / 2.0))).to_f32()
-    // Sped-up sound folds back above the top of hearing unless its own top goes first.
-    v.filter = step > 1.35 || h.fx is .TapeStop
-    if v.filter {
-        let top = std.num.min(0.42 * e.sr / step, 18000.0).to_f32()
-        v.lp_l.set_params_at_sr(top, 0.707, e.sr.to_f32())
-        v.lp_r.set_params_at_sr(top, 0.707, e.sr.to_f32())
-    }
     if h.family is .Low { e.kick = true }
     let best: u64 = 0
     let score: u64 = 0
@@ -401,6 +415,16 @@ fn read_at(pcm: [f32], at: u64, frames: u64, pos: f64) -> (f32, f32) {
     (audio.hermite4(pcm[a], pcm[b], pcm[c], pcm[d], f), audio.hermite4(pcm[a + 1], pcm[b + 1], pcm[c + 1], pcm[d + 1], f))
 }
 
+/// The same for a sound played at `step` speed. Fast sound folds its top octave back down as false notes, so
+/// that part is softened first, by a three-point average half an output frame apart.
+fn read_fast(pcm: [f32], at: u64, frames: u64, pos: f64, step: f64) -> (f32, f32) {
+    let (l, r) = read_at(pcm, at, frames, pos)
+    if step.abs() <= 1.35 { return (l, r) }
+    let (a, b) = read_at(pcm, at, frames, pos - 0.5 * step)
+    let (c, d) = read_at(pcm, at, frames, pos + 0.5 * step)
+    (0.5 * l + 0.25 * (a + c), 0.5 * r + 0.25 * (b + d))
+}
+
 fn Engine.play(mut e: Engine, mut v: Voice, ph: Phrase, n: u64) {
     if (v.at + v.frames) * 2 > ph.pcm.len() {
         v.on = false
@@ -425,7 +449,7 @@ fn Engine.play(mut e: Engine, mut v: Voice, ph: Phrase, n: u64) {
         match v.fx {
             .Stutter => {
                 let k = v.age % v.part
-                let (a, b) = read_at(ph.pcm, v.at, v.frames, k.to_f64() * v.step)
+                let (a, b) = read_fast(ph.pcm, v.at, v.frames, k.to_f64() * v.step, v.step)
                 // Each repeat has its own short edges and is a little louder than the last.
                 let edge = std.num.min(1.0, std.num.min((k + 1).to_f32(), (v.part - k).to_f32()) / 32.0)
                 let g = edge * (0.55 + 0.45 * age / v.len.to_f32())
@@ -434,7 +458,7 @@ fn Engine.play(mut e: Engine, mut v: Voice, ph: Phrase, n: u64) {
             }
             .Freeze => {
                 if v.pos < v.held + 480.0 {
-                    let (a, b) = read_at(ph.pcm, v.at, v.frames, v.pos)
+                    let (a, b) = read_fast(ph.pcm, v.at, v.frames, v.pos, v.step)
                     let g = audio.clamp_f32(((v.held + 480.0 - v.pos) / 480.0).to_f32(), 0.0, 1.0)
                     l = a * g
                     r = b * g
@@ -444,8 +468,8 @@ fn Engine.play(mut e: Engine, mut v: Voice, ph: Phrase, n: u64) {
                     let turn = (v.pos - v.held) / v.grain
                     let one = turn - std.f64.floor(turn)
                     let two = if one >= 0.5 { one - 0.5 } else { one + 0.5 }
-                    let (a, b) = read_at(ph.pcm, v.at, v.frames, v.held + one * v.grain)
-                    let (c, d) = read_at(ph.pcm, v.at, v.frames, v.held + two * v.grain)
+                    let (a, b) = read_fast(ph.pcm, v.at, v.frames, v.held + one * v.grain, v.step)
+                    let (c, d) = read_fast(ph.pcm, v.at, v.frames, v.held + two * v.grain, v.step)
                     // Two copies half a grain apart. These weights always add up to 1.
                     let w = 0.5 - 0.5 * audio.fast_sin01((one + 0.25).to_f32())
                     l += (a * w + c * (1.0 - w)) * g
@@ -461,28 +485,29 @@ fn Engine.play(mut e: Engine, mut v: Voice, ph: Phrase, n: u64) {
                     v.lp_l.set_params_at_sr(std.num.min(hz, 0.42 * e.sr.to_f32()), q, e.sr.to_f32())
                     v.lp_r.set_params_at_sr(std.num.min(hz, 0.42 * e.sr.to_f32()), q, e.sr.to_f32())
                 }
-                let (a, b) = read_at(ph.pcm, v.at, v.frames, v.pos)
+                let (a, b) = read_fast(ph.pcm, v.at, v.frames, v.pos, v.step)
                 l = a
                 r = b
                 v.pos += v.step * speed
             }
             _ => {
-                let (a, b) = read_at(ph.pcm, v.at, v.frames, v.pos)
+                let (a, b) = read_fast(ph.pcm, v.at, v.frames, v.pos, v.step)
                 l = a
                 r = b
                 v.pos += v.step
             }
         }
-        if v.filter {
+        if v.fx is .TapeStop {
             l = v.lp_l.step_lp_hp(l).0
             r = v.lp_r.step_lp_hp(r).0
         }
-        l = l * env
-        r = r * env
+        // Before the fades: the buzz has a slow tail of its own that they must close.
         if v.fx is .Buzz {
             l = e.buzz[v.unit * 2].step(l)
             r = e.buzz[v.unit * 2 + 1].step(r)
         }
+        l = l * env
+        r = r * env
         if v.fx is .Comb {
             e.ring[v.unit * n + i] += 0.12 * (l + r)
             l = l * 0.5
@@ -508,11 +533,8 @@ fn Engine.play(mut e: Engine, mut v: Voice, ph: Phrase, n: u64) {
 fn Engine.ring_combs(mut e: Engine, n: u64) {
     for u in 0..UNITS {
         if e.comb_rest[u] == 0 { continue }
-        // The last stretch fades, for a comb that is still ringing.
-        let fade = 0.25 * e.sr.to_f32()
         for i in 0..n {
-            let left = e.comb_rest[u].to_f32()
-            let y = e.combs[u].step(e.ring[u * n + i]) * std.num.min(1.0, left / fade)
+            let y = e.combs[u].step(e.ring[u * n + i])
             e.soft[i * 2] += y * e.comb_left[u]
             e.soft[i * 2 + 1] += y * e.comb_right[u]
             if e.comb_rest[u] > 0 { e.comb_rest[u] -= 1 }

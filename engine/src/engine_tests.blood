@@ -288,3 +288,235 @@ test "a zero-length block is fine, and so are wild knobs" {
         assert finite(play(mut e, b, p, 50000, 512))
     }
 }
+
+// ---- What each knob and effect does ----
+
+/// Half a second at a constant level, so the output shows the envelopes.
+fn flat() -> Vec<f32> { Vec.filled(48000, 1.0) }
+
+fn starts(x: [f32]) -> u64 {
+    let n: u64 = 0
+    let was: f32 = 0.0
+    for y in x {
+        if was == 0.0 && y != 0.0 { n += 1 }
+        was = y
+    }
+    n
+}
+
+/// Times the sound crosses zero going up, which counts its cycles.
+fn cycles(x: [f32]) -> u64 {
+    let n: u64 = 0
+    for i in 1..x.len() { if x[i - 1] < 0.0 && x[i] >= 0.0 { n += 1 } }
+    n
+}
+
+fn steepest(x: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for i in 1..x.len() { m = std.num.max(m, (x[i] - x[i - 1]).abs()) }
+    m
+}
+
+fn solo(h: Hit, move pcm: Vec<f32>, p: Params, frames: u64) -> Take { play(mut Engine.new(48000.0), one([h], move pcm), p, frames, 512) }
+
+test "the density and break knobs choose the hits" {
+    let h = hit(0, 4000)
+    h.density = 0.5
+    h.gap = 0.5
+    assert starts(solo(h, flat(), Params { density: 0.6, gap: 0.4, ..EXACT }, 9000).l) == 1
+    assert starts(solo(h, flat(), Params { density: 0.4, gap: 0.4, ..EXACT }, 9000).l) == 0
+    assert starts(solo(h, flat(), Params { density: 0.6, gap: 0.6, ..EXACT }, 9000).l) == 0
+}
+
+test "a hit with half a chance plays in about half the bars" {
+    let h = hit(0, 200)
+    h.chance = 0.5
+    let n = starts(solo(h, flat(), EXACT, 96000 * 64).l)
+    assert n > 20 && n < 44
+}
+
+test "drift makes a hit late, and turning the knob never doubles or loses it" {
+    let h = hit(4, 1000)
+    h.late = 0.4
+    let late = solo(h, flat(), Params { drift: 1.0, ..EXACT }, 40000)
+    assert late.l[26399] == 0.0 && late.l[26600] > 0.4
+    for (a, b) in [(0.0f32, 1.0f32), (1.0, 0.0)] {
+        for turn in [23900u64, 24300, 25500, 26500] {
+            let e = Engine.new(48000.0)
+            let bank = one([h], flat())
+            let x = play(mut e, bank, Params { drift: a, ..EXACT }, turn, 100)
+            let y = play(mut e, bank, Params { drift: b, ..EXACT }, 40000 - turn, 100)
+            for v in y.l { x.l.push(v) }
+            assert starts(x.l) == 1
+        }
+    }
+}
+
+test "the size, pitch and gain knobs" {
+    let h = hit(0, 24000)
+    h.short = 1.0
+    h.long = 3.0
+    let small = solo(h, flat(), Params { size: 0.0, ..EXACT }, 24000)
+    let big = solo(h, flat(), Params { size: 1.0, ..EXACT }, 24000)
+    assert small.l[5000] > 0.4 && small.l[6100] == 0.0
+    assert big.l[17000] > 0.4 && big.l[18100] == 0.0
+    h.ratios = [1.0, 1.0, 1.0, 1.0, 1.5]
+    h.short = 2.0
+    let low = cycles(solo(h, make(.Sine, 220.0, 500.0), Params { spread: 0.0, size: 0.0, ..EXACT }, 12000).l)
+    let high = cycles(solo(h, make(.Sine, 220.0, 500.0), Params { spread: 1.0, size: 0.0, ..EXACT }, 12000).l)
+    assert low >= 54 && low <= 56 && high >= 81 && high <= 83
+    let e = Engine.new(48000.0)
+    let quiet = play(mut e, one([h], flat()), Params { gain: 0.5, ..EXACT }, 96000 + 9000, 512)
+    assert (quiet.l[96000 + 5000] - 0.25).abs() < 0.001
+}
+
+test "nothing starts, ends, stops or cuts another off with a click" {
+    for f in [Family.Low, Family.Percussive, Family.Tonal, Family.Texture] {
+        for fx in [Fx.None, Fx.Reverse, Fx.Freeze, Fx.Buzz, Fx.TapeStop] {
+            let h = hit(0, 24000)
+            h.family = f
+            h.fx = fx
+            h.fade = 0.02
+            // A second hit cuts the first off, and stopping cuts off the third.
+            let g = Hit { step: 3, ..h }
+            let e = Engine.new(48000.0)
+            let b = one([h, g], make(.Sine, 55.0, 500.0))
+            let a = play(mut e, b, EXACT, 100000, 512)
+            let z = play(mut e, b, Params { playing: false, ..EXACT }, 4800, 512)
+            for v in z.l { a.l.push(v) }
+            assert steepest(a.l) < 0.03
+            assert a.l[a.l.len() - 1] == 0.0
+        }
+    }
+    // At a constant level the ramps are all there is to see.
+    let t = solo(hit(0, 9000), flat(), EXACT, 12000)
+    assert t.l[0] < 0.02 && steepest(t.l) < 0.02
+}
+
+test "one voice per layer, one low sound at a time, and the rest overlap" {
+    for (f, layer, both) in [(Family.Percussive, 0u32, false), (Family.Percussive, 1, true), (Family.Low, 1, false)] {
+        let a = hit(0, 24000)
+        a.family = f
+        let b = Hit { step: 1, layer, ..a }
+        let t = play(mut Engine.new(48000.0), one([a, b], flat()), Params { gain: 0.5, ..EXACT }, 12000, 512)
+        // Two at once are twice as loud.
+        assert (t.l[9000] > 0.4) == both
+        assert t.l[9000] > 0.2
+    }
+}
+
+test "a low hit ducks the notes, and they come back" {
+    let a = hit(0, 48000)
+    a.family = .Tonal
+    a.long = 16.0
+    a.short = 16.0
+    let k = hit(2, 64)
+    k.family = .Low
+    k.layer = 1
+    k.left = 0.0
+    k.right = 0.0
+    let t = play(mut Engine.new(48000.0), one([a, k], Vec.filled(96000, 1.0)), EXACT, 48000, 512)
+    assert t.l[11900] > 0.49
+    assert t.l[12000 + 700] < 0.3
+    assert t.l[12000 + 700] > 0.2
+    assert t.l[45000] > 0.45
+}
+
+test "stutter repeats, tape stop sinks, buzz brightens" {
+    let ramp: Vec<f32> = []
+    for i in 0..48000u64 { ramp.push((i / 2).to_f32() / 24000.0 + 0.2) }
+    let h = hit(0, 24000)
+    h.fx = .Stutter
+    let t = solo(h, ramp, EXACT, 24000)
+    // Four steps give eight repeats.
+    let dips: u64 = 0
+    for k in 1..8u64 { if t.l[k * 3000] < 0.02 && t.l[k * 3000 + 200] > 0.03 { dips += 1 } }
+    assert dips == 7
+    h.fx = .TapeStop
+    let s = solo(h, make(.Sine, 440.0, 500.0), EXACT, 24000)
+    let early = cycles(s.l[0..6000])
+    let later = cycles(s.l[12000..18000])
+    assert early > 40 && later > 3 && later < early / 2
+    h.fx = .Buzz
+    let b = solo(h, make(.Sine, 220.0, 500.0), EXACT, 24000)
+    h.fx = .None
+    let p = solo(h, make(.Sine, 220.0, 500.0), EXACT, 24000)
+    assert steepest(b.l[4000..12000]) / peak(b.l, 4000, 12000) > 1.15 * steepest(p.l[4000..12000]) / peak(p.l, 4000, 12000)
+}
+
+test "the delay answers three steps later, quieter and on the other side next" {
+    let h = hit(0, 1000)
+    h.fx = .Delay
+    h.right = 0.0
+    let t = solo(h, flat(), EXACT, 60000)
+    assert peak(t.l, 5000, 17900) == 0.0
+    let first = peak(t.l, 18000, 19500)
+    let second = peak(t.r, 36000, 38000)
+    assert first > 0.2 && first < 0.45
+    assert second > 0.05 && second < first
+    assert peak(t.r, 18000, 19500) == 0.0
+}
+
+/// How loud a tone comes out when it is played an octave up.
+fn octave_up(hz: f64) -> f32 {
+    let h = hit(0, 20000)
+    h.ratios = [2.0; 5]
+    h.short = 1.5
+    h.long = 1.5
+    peak(solo(h, make(.Sine, hz, 500.0), EXACT, 8000).l, 1000, 8000)
+}
+
+test "a sound played an octave up does not fold its top back down" {
+    assert octave_up(20000.0) < 0.1 * octave_up(1000.0)
+    assert octave_up(8000.0) > 0.6 * octave_up(1000.0)
+}
+
+test "Sam takes the place of the layer's own first beat" {
+    let h = hit(0, 3000)
+    let b = one([h], flat())
+    b.slots[0].tihai_from = 6
+    for st in [6u64, 11, 16] { b.slots[0].tihai.push(Hit { step: st, ..h }) }
+    let t = play(mut Engine.new(48000.0), b, Params { tihai: true, ..EXACT }, 5000, 512)
+    assert (peak(t.l, 0, 5000) - 0.5).abs() < 0.001
+}
+
+test "an empty keep plays the live phrase, and the last of two quick changes wins" {
+    let b = one([hit(0, 1000), hit(8, 1000)], flat())
+    let live = play(mut Engine.new(48000.0), b, EXACT, 200000, 512)
+    let e = Engine.new(48000.0)
+    let empty = play(mut e, b, Params { slot: 3, ..EXACT }, 200000, 512)
+    assert live.l.eq(empty.l)
+    for (k, st) in [(1u64, 2u64), (2, 5)] {
+        b.slots[k] = one([hit(st, 1000)], flat()).slots[0].clone()
+        b.filled[k] = true
+    }
+    let e = Engine.new(48000.0)
+    play(mut e, b, EXACT, 20000, 512)
+    play(mut e, b, Params { slot: 1, ..EXACT }, 10000, 512)
+    let t = play(mut e, b, Params { slot: 2, ..EXACT }, 150000, 512)
+    assert on(t, 30000, 8) && !on(t, 30000, 16) && !on(t, 30000, 18) && on(t, 30000, 21)
+}
+
+/// A take that follows a host's clock.
+fn hosted(b: Bank, bpm: f64, block: u64, frames: u64) -> Take {
+    let none = blank()
+    let e = Engine.new(48000.0)
+    let t = Take { l: Vec.filled(frames, 0.0), r: Vec.filled(frames, 0.0) }
+    let at: u64 = 0
+    while at < frames {
+        let host = Transport { synced: true, playing: true, bpm, beats: at.to_f64() * bpm / 2880000.0 }
+        e.render(b, none, mut t.l.items.slice_mut(at, at + block), mut t.r.items.slice_mut(at, at + block), host, Params {})
+        at += block
+    }
+    t
+}
+
+test "a host's block size and a crawling tempo change nothing" {
+    let b = session(5).bank()
+    for bpm in [10.0f64, 133.0] {
+        let x = hosted(b, bpm, 256, 409600)
+        let y = hosted(b, bpm, 4096, 409600)
+        for i in 0..409600u64 { assert (x.l[i] - y.l[i]).abs() < 0.0005 }
+        assert peak(x.l, 0, 409600) > 0.05
+    }
+}

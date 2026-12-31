@@ -225,7 +225,10 @@ fn cut_in(p: Pool, sample: u64, sl: Slice, mut pcm: Vec<f32>) -> Cutting {
     let at = pcm.len() / 2
     let peak: f32 = 0.0
     for i in (sl.start * 2)..((sl.start + frames) * 2) { peak = std.num.max(peak, src.pcm[i].abs()) }
-    let g: f32 = if peak > 0.0001 { 1.0 / peak } else { 0.0 }
+    // A rest or a tail stays quieter than the hits: at most 12 dB more than the sample's loudest point gets.
+    let top: f32 = 0.0001
+    for x in src.pcm { top = std.num.max(top, x.abs()) }
+    let g = 1.0 / std.num.max(peak, top / 4.0)
     for i in (sl.start * 2)..((sl.start + frames) * 2) { pcm.push(src.pcm[i] * g) }
     if !src.info.role.tunes() { return Cutting { at, frames, hz: 0.0 } }
     let d = if src.info.mode is .Whole {
@@ -239,27 +242,29 @@ fn cut_in(p: Pool, sample: u64, sl: Slice, mut pcm: Vec<f32>) -> Cutting {
 /// The lowest Sa above 16 Hz. Only its pitch class matters to the scale.
 pub fn sa_hz(root: u64) -> f64 { 16.351597831287414 * std.f64.exp2((root % 12).to_f64() / 12.0) }
 
-/// Pitch of a sound at the five settings of the Pitch knob: from snapped in place up to `reach` notes away,
-/// never past what the role allows.
-fn ratios(scale: Scale, sa: f64, role: Role, hz: f64, reach: f64) -> [f32; 5] {
-    let out: [f32; 5] = [1.0; 5]
-    if hz <= 0.0 || !role.tunes() { return out }
+/// Pitch of a sound moved `steps` notes from where it snaps to.
+fn ratio(scale: Scale, sa: f64, role: Role, hz: f64, steps: i64) -> f32 {
     let (most, lo, hi) = match role {
         .Bass => (500.0f64, 28.0f64, 130.0f64)
         .Drone => (500.0f64, 45.0f64, 4000.0f64)
         .PitchedHit => (700.0f64, 45.0f64, 4000.0f64)
         _ => (1200.0f64, 45.0f64, 4000.0f64)
     }
-    for k in 0..SPREADS {
-        let n = std.f64.round(reach * k.to_f64() / (SPREADS - 1).to_f64()).to_i64()
-        let cents = scale.walk(hz, sa, 0.5, n)
-        // Too far for this sound: come back a note at a time, always staying on the scale.
-        while n != 0 && (cents.abs() > most || hz * std.f64.exp2(cents / 1200.0) < lo || hz * std.f64.exp2(cents / 1200.0) > hi) {
-            if n > 0 { n -= 1 } else { n += 1 }
-            cents = scale.walk(hz, sa, 0.5, n)
-        }
-        out[k] = std.f64.exp2(cents / 1200.0).to_f32()
+    let n = steps
+    let cents = scale.walk(hz, sa, 0.5, n)
+    // Too far for this sound: come back a note at a time, always staying on the scale.
+    while n != 0 && (cents.abs() > most || hz * std.f64.exp2(cents / 1200.0) < lo || hz * std.f64.exp2(cents / 1200.0) > hi) {
+        if n > 0 { n -= 1 } else { n += 1 }
+        cents = scale.walk(hz, sa, 0.5, n)
     }
+    std.f64.exp2(cents / 1200.0).to_f32()
+}
+
+/// Its pitch at the five settings of the Pitch knob: from snapped in place up to `reach` notes away.
+fn ratios(scale: Scale, sa: f64, role: Role, hz: f64, reach: f64) -> [f32; 5] {
+    let out: [f32; 5] = [1.0; 5]
+    if hz <= 0.0 || !role.tunes() { return out }
+    for k in 0..SPREADS { out[k] = ratio(scale, sa, role, hz, std.f64.round(reach * k.to_f64() / (SPREADS - 1).to_f64()).to_i64()) }
     out
 }
 
@@ -392,16 +397,15 @@ fn add_tihai(mut out: Phrase, r: Recipe, p: Pool, scale: Scale, sa: f64, voices:
                 h.gap = 2.0
                 h.chance = 1.0
                 h.late = 0.0
-                let g: f32 = if last { 1.35 } else if k == 0 { 1.1 } else { 0.8 }
+                let g: f32 = if last { 1.15 } else if k == 0 { 1.1 } else { 0.8 }
                 h.left = h.left * g
                 h.right = h.right * g
                 if tune {
-                    // The figure climbs down to Sa and lands there.
+                    // The figure climbs down to Sa and lands there, or as near as the sound can go.
                     let up = if last { 0 } else { (count - 1 - k).to_i64() }
                     let (n, _) = scale.target(hz, sa, 0.5)
                     let home = if n * 2 > scale.cents.len() { scale.cents.len().to_i64() - n.to_i64() } else { -n.to_i64() }
-                    let ratio = std.f64.exp2(scale.walk(hz, sa, 0.5, home + up) / 1200.0).to_f32()
-                    for j in 0..SPREADS { h.ratios[j] = ratio }
+                    h.ratios = [ratio(scale, sa, role, hz, home + up); 5]
                 }
                 if !last { h.long = std.num.min(h.long, 1.5) }
                 out.tihai.push(h)

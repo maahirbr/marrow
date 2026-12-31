@@ -166,3 +166,41 @@ test "no samples, or samples of one kind only, still work" {
     one.new_sounds(1)
     assert build(one.now, one.pool).hits.len() > 40
 }
+
+test "a kept phrase goes to its own slot and stays as it was" {
+    let s = session(6)
+    let was = build(s.now, s.pool)
+    s.keep(2)
+    s.keep(9)
+    s.new_sounds(7)
+    let b = s.bank()
+    assert b.filled.eq([true, false, false, true, false])
+    assert b.slots[3].pcm.eq(was.pcm)
+    assert !b.slots[0].pcm.eq(was.pcm)
+}
+
+test "no sound is pushed further than its role allows, on any scale" {
+    for id in 0..19u64 {
+        let scale = Scale.builtin(id)
+        for (role, hz, most) in [(Role.Bass, 55.0f64, 500.0f64), (Role.Bass, 82.0, 500.0), (Role.PitchedHit, 311.0, 700.0), (Role.Tone, 440.0, 1200.0)] {
+            for n in 0..25u64 {
+                let r = ratio(scale, sa_hz(id % 12), role, hz, n.to_i64() - 12).to_f64()
+                assert (1200.0 * std.f64.log2(r)).abs() <= most + 0.1
+                assert on_scale(scale, hz * r, sa_hz(id % 12))
+            }
+        }
+    }
+}
+
+test "the quiet end of a loop stays quiet" {
+    let p = Pool.new(Cache.new())
+    let x = make(.Hat, 0.0, 100.0)
+    for y in make(.Hat, 0.0, 100.0) { x.push(y * 0.001) }
+    let half = x.len() / 4
+    p.add("loop", FileKey.of("a", 1, 1), x)
+    let pcm: Vec<f32> = []
+    let loud = cut_in(p, 0, Slice { start: 0, len: half }, mut pcm)
+    let quiet = cut_in(p, 0, Slice { start: half, len: half }, mut pcm)
+    assert (peak(pcm, 0, loud.frames * 2) - 1.0).abs() < 0.0001
+    assert peak(pcm, quiet.at * 2, pcm.len()) < 0.005
+}
