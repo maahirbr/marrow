@@ -1,0 +1,665 @@
+#import "marrow_core.h"
+#import "marrow_decoder.h"
+#include "marrow_engine.h"
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+
+const mw_param MW_TABLE[MW_PARAMS] = {
+    [MW_DENSITY] = {"density", "Density", 1, 0.6, false},
+    [MW_BREAK] = {"break", "Break", 1, 0.2, false},
+    [MW_SIZE] = {"size", "Size", 1, 0.45, false},
+    [MW_PITCH] = {"pitch", "Pitch", 1, 0.35, false},
+    [MW_MORPH] = {"morph", "Morph", 1, 0.4, false},
+    [MW_DRIFT] = {"drift", "Drift", 1, 0.2, false},
+    [MW_GHOST_LEVEL] = {"ghost_level", "Ghost Level", 1, 0.5, false},
+    [MW_LEVEL] = {"level", "Level", 1, 0.5, false},
+    [MW_GHOST] = {"ghost", "Ghost", 1, 1, true},
+    [MW_TIHAI] = {"tihai", "Tihai", 1, 1, true},
+    [MW_SLOT] = {"slot", "Phrase", 4, 0, true},
+    [MW_SCALE] = {"scale", "Raag", 19, 14, true},
+    [MW_SA] = {"sa", "Sa", 11, 2, true},
+};
+enum { OWN_SCALE = 19, SCALES = 19, FIRST_LOOK = 48 };
+NSString *const MWFolder = @"folder";
+
+/* Jobs above marrow_do's. */
+enum { JOB_OPEN = 100, JOB_SCAN, JOB_LOAD, JOB_EXPORT };
+@interface MRRW01Job : NSObject
+@property (nonatomic) int what;
+@property (nonatomic) uint64_t a, b;
+@property (nonatomic, strong) id thing;
+@end
+@implementation MRRW01Job
+@end
+
+struct mw_core {
+    void (*changed)(void *);
+    void *ctx;
+    _Atomic double param[MW_PARAMS];
+
+    /* The phrase swap: the protocol of spikes/dsp/native/swap_stress.c, with handles in place of pointers. */
+    _Atomic uint64_t active, pinned[2];
+    struct {
+        uint64_t engine, cur, old;
+        int ix;
+    } rt; /* the audio thread's, or the main thread's while audio is stopped */
+
+    /* Written by the audio thread for the window. */
+    _Atomic double position, bpm;
+    _Atomic int slot;
+    _Atomic bool failed;
+
+    pthread_t worker;
+    pthread_mutex_t lock; /* guards everything down to `extra` */
+    pthread_cond_t wake, idle;
+    CFMutableArrayRef jobs;
+    int unheard; /* jobs asked for whose result can't be heard yet */
+    bool quit, exporting;
+    CFStringRef view, message;
+    uint64_t version;
+    CFDataRef session;
+    CFArrayRef exported;
+    CFMutableDictionaryRef extra;
+    _Atomic int scanned, to_scan;
+
+    /* The worker's own. */
+    uint64_t s;
+    uint64_t retired[8];
+    int retirees;
+    uint64_t scan; /* counts folders, so a scan of an earlier one stops */
+    CFMutableArrayRef files;
+    bool fresh;    /* the open folder still owes its first new sounds */
+    bool stale;    /* the live phrase has to be built */
+    int analysed;  /* since the cache was saved */
+};
+
+/* ---------------------------------------------------------------- the worker's tools */
+
+static NSString *home(void)
+{
+    const char *at = getenv("MARROW_HOME"); /* tests never touch the real one */
+    if (at) return @(at);
+    NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    return [support stringByAppendingPathComponent:@"Marrow"];
+}
+static NSString *cache_path(void) { return [home() stringByAppendingPathComponent:@"analysis.cache"]; }
+
+#define BYTES(d) (const uint8_t *)(d).bytes, (size_t)(d).length
+static NSData *utf8(NSString *s) { return [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES]; }
+
+/* Calls one of the engine's "write as much as fits" functions with enough room. */
+static NSData *take(uint64_t s, uint64_t (*fn)(uint64_t, uint8_t *, size_t))
+{
+    NSMutableData *d = [NSMutableData dataWithLength:1 << 16];
+    uint64_t n = fn(s, d.mutableBytes, d.length);
+    if (n > d.length) {
+        d.length = n;
+        n = fn(s, d.mutableBytes, d.length);
+    }
+    d.length = MIN(n, d.length);
+    return d;
+}
+
+static void say(mw_core *c, NSString *what)
+{
+    pthread_mutex_lock(&c->lock);
+    if (c->message) CFRelease(c->message);
+    c->message = CFBridgingRetain([what copy]);
+    pthread_mutex_unlock(&c->lock);
+}
+
+static void push(mw_core *c, int what, uint64_t a, uint64_t b, id thing)
+{
+    MRRW01Job *j = [[MRRW01Job alloc] init];
+    j.what = what, j.a = a, j.b = b, j.thing = thing;
+    pthread_mutex_lock(&c->lock);
+    [(__bridge NSMutableArray *)c->jobs addObject:j];
+    if (what != JOB_SCAN && what != JOB_EXPORT) c->unheard++;
+    pthread_cond_signal(&c->wake);
+    pthread_mutex_unlock(&c->lock);
+}
+
+/* Frees every bank the audio thread has let go of. */
+static void sweep(mw_core *c)
+{
+    const uint64_t a = atomic_load(&c->active), p = atomic_load(&c->pinned[0]), q = atomic_load(&c->pinned[1]);
+    int kept = 0;
+    for (int i = 0; i < c->retirees; i++) {
+        const uint64_t b = c->retired[i];
+        if (b == a || b == p || b == q) c->retired[kept++] = b;
+        else marrow_bank_free(b);
+    }
+    c->retirees = kept;
+}
+
+static void publish(mw_core *c, uint64_t bank)
+{
+    const uint64_t was = atomic_exchange(&c->active, bank);
+    if (was) c->retired[c->retirees++] = was; /* at most 2 stay after a sweep, so there is always room */
+    sweep(c);
+}
+
+static void fill_missing(mw_core *c)
+{
+    uint8_t path[4096];
+    uint64_t len = 0;
+    int64_t i;
+    while ((i = marrow_missing(c->s, path, sizeof path, &len)) >= 0) {
+        @autoreleasepool {
+            NSString *at = len <= sizeof path ? [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding] : nil;
+            uint64_t mtime = 0, size = 0;
+            NSData *pcm = at.length && mw_stat(at, &mtime, &size) ? mw_decode(at) : nil;
+            if (!pcm) say(c, [NSString stringWithFormat:@"can't read %@", at.lastPathComponent ?: @"a sample"]);
+            marrow_fill(c->s, (uint64_t)i, mtime, size, pcm.bytes, pcm.length / sizeof(float));
+            if (marrow_rt_last_trap_code()) return; /* it would be asked for for ever */
+        }
+    }
+}
+
+/* Makes the window's and the project's copies of what is there now. */
+static void show(mw_core *c)
+{
+    NSData *view = take(c->s, marrow_view), *session = take(c->s, marrow_save);
+    NSString *text = [[NSString alloc] initWithData:view encoding:NSUTF8StringEncoding];
+    pthread_mutex_lock(&c->lock);
+    if (text.length) {
+        if (c->view) CFRelease(c->view);
+        c->view = CFBridgingRetain(text);
+        c->version++;
+    }
+    if (session.length) {
+        if (c->session) CFRelease(c->session);
+        c->session = CFBridgingRetain(session);
+    }
+    pthread_mutex_unlock(&c->lock);
+}
+
+static void rebuild(mw_core *c)
+{
+    c->stale = false;
+    fill_missing(c);
+    const uint64_t bank = marrow_bank(c->s);
+    if (bank) publish(c, bank);
+    else say(c, @"that phrase couldn't be made");
+    show(c);
+}
+
+/* After the engine moved its own scale, by undo or a saved project, the knobs follow. */
+static void follow_scale(mw_core *c)
+{
+    const uint32_t at = marrow_scale(c->s);
+    if ((int)mw_get(c, MW_SCALE) == (int)(at / 16) && (int)mw_get(c, MW_SA) == (int)(at % 16)) return;
+    mw_set(c, MW_SCALE, at / 16);
+    mw_set(c, MW_SA, at % 16);
+    if (c->changed) c->changed(c->ctx);
+}
+
+static uint64_t dice(void) { return ((uint64_t)arc4random() << 20) ^ arc4random(); }
+
+static void save_cache(mw_core *c)
+{
+    if (!c->analysed) return;
+    c->analysed = 0;
+    [[NSFileManager defaultManager] createDirectoryAtPath:home() withIntermediateDirectories:YES attributes:nil error:nil];
+    marrow_save_cache(c->s, BYTES(utf8(cache_path())));
+}
+
+/* ---------------------------------------------------------------- jobs */
+
+static void job_open(mw_core *c, NSArray<NSString *> *paths, bool restoring)
+{
+    if (paths.count == 1 && [paths[0].pathExtension.lowercaseString isEqualToString:@"scl"]) {
+        NSData *d = [NSData dataWithContentsOfFile:paths[0]];
+        if (d.length == 0 || d.length > 1 << 20 || !marrow_load_scl(c->s, BYTES(d))) {
+            say(c, [NSString stringWithFormat:@"%@ isn't a scale", paths[0].lastPathComponent]);
+            return;
+        }
+        marrow_do(c->s, MW_DO_SCALE, OWN_SCALE, (uint64_t)mw_get(c, MW_SA));
+        follow_scale(c);
+        c->stale = true;
+        return;
+    }
+    NSMutableArray *files = mw_sounds_in(paths);
+    if (files.count == 0) {
+        say(c, restoring ? @"the sample folder has moved" : @"no sound files there");
+        return;
+    }
+    /* In a random order, so the first few already are a fair taste of a big folder. */
+    for (NSUInteger i = files.count - 1; i > 0; i--) [files exchangeObjectAtIndex:i withObjectAtIndex:arc4random_uniform((uint32_t)i + 1)];
+    marrow_close_folder(c->s);
+    if (c->files) CFRelease(c->files);
+    c->files = (CFMutableArrayRef)CFBridgingRetain(files);
+    c->fresh = !restoring;
+    c->scan++;
+    atomic_store(&c->scanned, 0);
+    atomic_store(&c->to_scan, (int)files.count);
+    pthread_mutex_lock(&c->lock);
+    ((__bridge NSMutableDictionary *)c->extra)[MWFolder] = paths;
+    pthread_mutex_unlock(&c->lock);
+    push(c, JOB_SCAN, c->scan, 0, nil);
+}
+
+/* One file, then back of the queue, so a button never waits for more than that. */
+static void job_scan(mw_core *c, uint64_t scan)
+{
+    if (scan != c->scan) return;
+    NSMutableArray<NSString *> *files = (__bridge NSMutableArray *)c->files;
+    const uint64_t until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000;
+    do {
+        @autoreleasepool {
+            NSString *path = files.lastObject;
+            [files removeLastObject];
+            NSData *at = utf8(path), *name = utf8(path.lastPathComponent.stringByDeletingPathExtension);
+            uint64_t mtime, size;
+            if (mw_stat(path, &mtime, &size) && !marrow_know(c->s, BYTES(name), BYTES(at), mtime, size)) {
+                NSData *pcm = mw_decode(path);
+                if (pcm) c->analysed += marrow_add(c->s, BYTES(name), BYTES(at), mtime, size, pcm.bytes, pcm.length / sizeof(float));
+            }
+            atomic_fetch_add(&c->scanned, 1);
+        }
+    } while (files.count && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < until);
+    const bool done = files.count == 0;
+    if (c->fresh && (done || atomic_load(&c->scanned) >= FIRST_LOOK)) {
+        c->fresh = false;
+        if (marrow_do(c->s, MW_NEW_SOUNDS, dice(), 0)) {
+            marrow_do(c->s, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_SA));
+            mw_set(c, MW_SLOT, 0);
+            c->stale = true;
+        } else {
+            say(c, @"nothing usable in those files");
+        }
+        if (c->changed) c->changed(c->ctx);
+    }
+    if (done || c->analysed >= 500) save_cache(c);
+    if (done) {
+        atomic_store(&c->to_scan, 0);
+        atomic_store(&c->scanned, 0);
+        if (!c->stale) show(c); /* the count of samples */
+    } else {
+        push(c, JOB_SCAN, scan, 0, nil);
+    }
+}
+
+static void job_load(mw_core *c, NSData *session)
+{
+    if (!marrow_restore(c->s, BYTES(session))) {
+        say(c, @"the saved project is damaged");
+        return;
+    }
+    while (marrow_next_saved(c->s)) {
+        fill_missing(c);
+        marrow_settle(c->s);
+        if (marrow_rt_last_trap_code()) break;
+    }
+    c->stale = true;
+}
+
+static marrow_Knobs knobs(const mw_core *c)
+{
+#define K(id) (float)atomic_load_explicit(&c->param[id], memory_order_relaxed)
+    return (marrow_Knobs){
+        .density = K(MW_DENSITY), .gap = K(MW_BREAK), .size = K(MW_SIZE), .spread = K(MW_PITCH), .morph = K(MW_MORPH),
+        .drift = K(MW_DRIFT), .ghost_level = K(MW_GHOST_LEVEL), .gain = 2 * K(MW_LEVEL),
+        .ghost = K(MW_GHOST) >= 0.5f, .tihai = K(MW_TIHAI) >= 0.5f, .slot = (uint32_t)(K(MW_SLOT) + 0.5f),
+    };
+#undef K
+}
+
+static void job_export(mw_core *c, int kind, int bars)
+{
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"marrow-export/%@", NSUUID.UUID.UUIDString]];
+    NSMutableArray *paths = nil;
+    if ([[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        marrow_Knobs k = knobs(c);
+        k.bpm = atomic_load(&c->bpm);
+        char scale[128], sa[8];
+        mw_text(c, MW_SCALE, mw_get(c, MW_SCALE), scale, sizeof scale);
+        mw_text(c, MW_SA, mw_get(c, MW_SA), sa, sizeof sa);
+        /* A number of its own, so files from two drags never share a name. */
+        NSString *name = [NSString stringWithFormat:@"marrow %s %s %.0fbpm %04x", scale, sa, k.bpm, arc4random() & 0xffff];
+        uint8_t out[8192];
+        const uint64_t n = marrow_export(c->s, (uint32_t)kind, &k, (uint32_t)bars, BYTES(utf8(dir)), BYTES(utf8(name)), out, sizeof out);
+        if (n > 0 && n <= sizeof out) {
+            NSString *lines = [[NSString alloc] initWithBytes:out length:n encoding:NSUTF8StringEncoding];
+            paths = [[lines componentsSeparatedByString:@"\n"] mutableCopy];
+            [paths removeObject:@""];
+        }
+    }
+    if (!paths.count) say(c, @"the export failed");
+    pthread_mutex_lock(&c->lock);
+    if (c->exported) CFRelease(c->exported);
+    c->exported = paths.count ? CFBridgingRetain(paths) : NULL;
+    c->exporting = false;
+    pthread_mutex_unlock(&c->lock);
+}
+
+static void *work(void *arg)
+{
+    mw_core *c = arg;
+    pthread_setname_np("marrow worker");
+    marrow_rt_thread_enter();
+    @autoreleasepool {
+        c->s = marrow_new(BYTES(utf8(cache_path())));
+        show(c);
+    }
+    int done = 0; /* jobs taken whose result can't be heard yet */
+    for (;;) {
+        @autoreleasepool {
+            NSMutableArray<MRRW01Job *> *jobs = (__bridge NSMutableArray *)c->jobs;
+            pthread_mutex_lock(&c->lock);
+            if (!c->stale) {
+                c->unheard -= done;
+                done = 0;
+                if (c->unheard == 0) pthread_cond_broadcast(&c->idle);
+            }
+            bool late = false;
+            while (!c->quit && !jobs.count && !late) {
+                if (c->retirees == 0) {
+                    pthread_cond_wait(&c->wake, &c->lock);
+                    continue;
+                }
+                /* The audio thread still had a bank: look again in a second. */
+                const struct timespec second = {1, 0};
+                late = pthread_cond_timedwait_relative_np(&c->wake, &c->lock, &second) != 0;
+            }
+            const bool quit = c->quit;
+            MRRW01Job *j = quit ? nil : jobs.firstObject;
+            if (j) [jobs removeObjectAtIndex:0];
+            pthread_mutex_unlock(&c->lock);
+            if (quit) break;
+            if (!j) {
+                sweep(c);
+                continue;
+            }
+
+            const int what = j.what;
+            if (what == JOB_SCAN) {
+                job_scan(c, j.a);
+            } else if (what == JOB_EXPORT) {
+                if (c->stale) rebuild(c);
+                job_export(c, (int)j.a, (int)j.b);
+            } else {
+                done++;
+                if (what == JOB_OPEN) job_open(c, j.thing, j.a != 0);
+                else if (what == JOB_LOAD) job_load(c, j.thing);
+                else if (marrow_do(c->s, (uint32_t)what, j.a, j.b)) {
+                    if (what == MW_HOLD) show(c);
+                    else c->stale = true;
+                }
+                if (what == MW_UNDO || what == MW_REDO) follow_scale(c);
+            }
+            /* Ten presses in a row build one phrase, the last. */
+            bool more = false;
+            pthread_mutex_lock(&c->lock);
+            for (MRRW01Job *k in jobs) more |= k.what != JOB_SCAN;
+            pthread_mutex_unlock(&c->lock);
+            if (c->stale && !more) rebuild(c);
+        }
+    }
+    @autoreleasepool { save_cache(c); }
+    marrow_free(c->s);
+    marrow_rt_thread_leave();
+    return NULL;
+}
+
+/* ---------------------------------------------------------------- main */
+
+mw_core *mw_create(void (*changed)(void *), void *ctx)
+{
+    mw_core *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->changed = changed;
+    c->ctx = ctx;
+    for (int i = 0; i < MW_PARAMS; i++) atomic_store(&c->param[i], MW_TABLE[i].def);
+    atomic_store(&c->position, -1);
+    atomic_store(&c->bpm, 120);
+    c->jobs = (CFMutableArrayRef)CFBridgingRetain([NSMutableArray array]);
+    c->extra = (CFMutableDictionaryRef)CFBridgingRetain([NSMutableDictionary dictionary]);
+    pthread_mutex_init(&c->lock, NULL);
+    pthread_cond_init(&c->wake, NULL);
+    pthread_cond_init(&c->idle, NULL);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 << 20);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    const bool ok = pthread_create(&c->worker, &attr, work, c) == 0;
+    pthread_attr_destroy(&attr);
+    if (!ok) {
+        CFRelease(c->jobs), CFRelease(c->extra);
+        free(c);
+        return NULL;
+    }
+    return c;
+}
+
+void mw_destroy(mw_core *c)
+{
+    if (!c) return;
+    pthread_mutex_lock(&c->lock);
+    c->quit = true;
+    pthread_cond_signal(&c->wake);
+    pthread_mutex_unlock(&c->lock);
+    pthread_join(c->worker, NULL);
+    mw_deactivate(c);
+    const uint64_t last = atomic_exchange(&c->active, 0);
+    if (last) c->retired[c->retirees++] = last;
+    sweep(c);
+    CFTypeRef held[] = {c->jobs, c->view, c->message, c->session, c->exported, c->extra, c->files};
+    for (size_t i = 0; i < sizeof held / sizeof *held; i++) if (held[i]) CFRelease(held[i]);
+    pthread_mutex_destroy(&c->lock);
+    pthread_cond_destroy(&c->wake);
+    pthread_cond_destroy(&c->idle);
+    free(c);
+}
+
+bool mw_activate(mw_core *c, double rate)
+{
+    mw_deactivate(c);
+    c->rt.engine = marrow_engine_new(rate);
+    atomic_store(&c->failed, c->rt.engine == 0);
+    return c->rt.engine != 0;
+}
+
+void mw_deactivate(mw_core *c)
+{
+    if (c->rt.engine) marrow_engine_free(c->rt.engine);
+    c->rt.engine = c->rt.cur = c->rt.old = 0;
+    c->rt.ix = 0;
+    atomic_store(&c->pinned[0], 0);
+    atomic_store(&c->pinned[1], 0);
+    atomic_store(&c->position, -1);
+}
+
+double mw_get(const mw_core *c, int id) { return id >= 0 && id < MW_PARAMS ? atomic_load_explicit(&c->param[id], memory_order_relaxed) : 0; }
+
+void mw_set(mw_core *c, int id, double v)
+{
+    if (id < 0 || id >= MW_PARAMS || !isfinite(v)) return;
+    v = fmin(fmax(v, 0), MW_TABLE[id].max);
+    atomic_store_explicit(&c->param[id], MW_TABLE[id].stepped ? round(v) : v, memory_order_relaxed);
+}
+
+void mw_tune(mw_core *c) { push(c, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_SA), nil); }
+
+void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
+{
+    static const char *const NOTES[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    static NSArray<NSString *> *scales;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint8_t names[1024];
+        const uint64_t n = marrow_scales(names, sizeof names);
+        scales = [[[NSString alloc] initWithBytes:names length:MIN(n, sizeof names) encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"];
+    });
+    const int n = (int)lround(v);
+    if (id == MW_SCALE && n == OWN_SCALE) snprintf(out, cap, "Own scale");
+    else if (id == MW_SCALE) snprintf(out, cap, "%s", n >= 0 && n < SCALES && n < (int)scales.count ? scales[(NSUInteger)n].UTF8String : "");
+    else if (id == MW_SA) snprintf(out, cap, "%s", NOTES[((n % 12) + 12) % 12]);
+    else if (id == MW_SLOT) n ? snprintf(out, cap, "Keep %d", n) : snprintf(out, cap, "Live");
+    else if (id == MW_GHOST || id == MW_TIHAI) snprintf(out, cap, n ? "On" : "Off");
+    else if (id == MW_LEVEL) v > 0 ? snprintf(out, cap, "%+.1f dB", 20 * log10(2 * v)) : snprintf(out, cap, "-inf dB");
+    else snprintf(out, cap, "%.0f %%", v * 100);
+    (void)c;
+}
+
+void mw_do(mw_core *c, int what, uint64_t a, uint64_t b)
+{
+    if (what < MW_NEW_PHRASE || what > MW_FORGET) return;
+    push(c, what, what == MW_NEW_PHRASE || what == MW_NEW_SOUNDS ? dice() : a, b, nil);
+}
+
+void mw_open(mw_core *c, NSArray<NSString *> *paths) { if (paths.count) push(c, JOB_OPEN, 0, 0, [paths copy]); }
+
+void mw_export(mw_core *c, int kind, int bars)
+{
+    pthread_mutex_lock(&c->lock);
+    c->exporting = true;
+    pthread_mutex_unlock(&c->lock);
+    push(c, JOB_EXPORT, (uint64_t)kind, (uint64_t)bars, nil);
+}
+
+NSArray<NSString *> *mw_exported(mw_core *c, bool *busy)
+{
+    pthread_mutex_lock(&c->lock);
+    *busy = c->exporting;
+    NSArray *out = c->exporting ? nil : (__bridge NSArray *)c->exported;
+    pthread_mutex_unlock(&c->lock);
+    return out;
+}
+
+bool mw_wait(mw_core *c, double seconds)
+{
+    struct timespec left = {(time_t)seconds, (long)(fmod(seconds, 1) * 1e9)};
+    pthread_mutex_lock(&c->lock);
+    while (c->unheard > 0 && pthread_cond_timedwait_relative_np(&c->idle, &c->lock, &left) == 0) {}
+    const bool ok = c->unheard == 0;
+    pthread_mutex_unlock(&c->lock);
+    return ok;
+}
+
+NSData *mw_save(mw_core *c)
+{
+    mw_wait(c, 5);
+    NSMutableDictionary *knobs = [NSMutableDictionary dictionary];
+    for (int i = 0; i < MW_PARAMS; i++) knobs[@(MW_TABLE[i].key)] = @(mw_get(c, i));
+    pthread_mutex_lock(&c->lock);
+    NSMutableDictionary *d = [@{@"marrow" : @1, @"knobs" : knobs, @"extra" : [(__bridge NSDictionary *)c->extra copy]} mutableCopy];
+    if (c->session) d[@"session"] = [[NSString alloc] initWithData:(__bridge NSData *)c->session encoding:NSUTF8StringEncoding];
+    pthread_mutex_unlock(&c->lock);
+    return [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingSortedKeys error:nil];
+}
+
+bool mw_load(mw_core *c, NSData *data)
+{
+    NSDictionary *d = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![d isKindOfClass:NSDictionary.class] || ![d[@"marrow"] isKindOfClass:NSNumber.class]) return false;
+    NSDictionary *knobs = d[@"knobs"], *extra = d[@"extra"];
+    NSString *session = d[@"session"];
+    for (int i = 0; i < MW_PARAMS; i++) {
+        id v = [knobs isKindOfClass:NSDictionary.class] ? knobs[@(MW_TABLE[i].key)] : nil;
+        /* A knob the project doesn't know yet gets its default. */
+        mw_set(c, i, [v isKindOfClass:NSNumber.class] ? [v doubleValue] : MW_TABLE[i].def);
+    }
+    if (![extra isKindOfClass:NSDictionary.class]) extra = @{};
+    pthread_mutex_lock(&c->lock);
+    [(__bridge NSMutableDictionary *)c->extra setDictionary:extra];
+    pthread_mutex_unlock(&c->lock);
+    if ([session isKindOfClass:NSString.class]) push(c, JOB_LOAD, 0, 0, utf8(session));
+    NSArray *folder = extra[MWFolder];
+    bool paths = [folder isKindOfClass:NSArray.class] && folder.count;
+    if (paths) for (id p in folder) paths = paths && [p isKindOfClass:NSString.class];
+    if (paths) push(c, JOB_OPEN, 1, 0, folder);
+    return true;
+}
+
+id mw_extra(mw_core *c, NSString *key)
+{
+    pthread_mutex_lock(&c->lock);
+    id v = ((__bridge NSDictionary *)c->extra)[key];
+    pthread_mutex_unlock(&c->lock);
+    return v;
+}
+
+void mw_set_extra(mw_core *c, NSString *key, id value)
+{
+    pthread_mutex_lock(&c->lock);
+    ((__bridge NSMutableDictionary *)c->extra)[key] = value;
+    pthread_mutex_unlock(&c->lock);
+}
+
+NSString *mw_view(mw_core *c, uint64_t *version)
+{
+    pthread_mutex_lock(&c->lock);
+    NSString *out = c->version > *version ? (__bridge NSString *)c->view : nil;
+    *version = c->version;
+    pthread_mutex_unlock(&c->lock);
+    return out;
+}
+
+NSString *mw_message(mw_core *c)
+{
+    pthread_mutex_lock(&c->lock);
+    NSString *out = CFBridgingRelease(c->message);
+    c->message = NULL;
+    pthread_mutex_unlock(&c->lock);
+    return out;
+}
+
+mw_status mw_now(mw_core *c)
+{
+    pthread_mutex_lock(&c->lock);
+    const bool busy = c->unheard > 0;
+    pthread_mutex_unlock(&c->lock);
+    return (mw_status){
+        .position = atomic_load(&c->position), .slot = atomic_load(&c->slot), .bpm = atomic_load(&c->bpm),
+        .scanned = atomic_load(&c->scanned), .to_scan = atomic_load(&c->to_scan), .busy = busy, .failed = atomic_load(&c->failed),
+    };
+}
+
+/* ---------------------------------------------------------------- audio */
+
+void mw_process(mw_core *c, float *l, float *r, uint32_t frames, const mw_clock *clock)
+{
+    if (!frames) return;
+    bool adopt = false;
+    if (!c->rt.old && atomic_load_explicit(&c->active, memory_order_acquire) != c->rt.cur) {
+        const int slot = c->rt.ix ^ 1;
+        uint64_t got = 0;
+        for (int t = 0; t < 2 && !got; t++) {
+            const uint64_t b = atomic_load(&c->active);
+            atomic_store(&c->pinned[slot], b);
+            if (atomic_load(&c->active) == b) got = b;
+        }
+        if (got && got != c->rt.cur) {
+            c->rt.old = c->rt.cur;
+            c->rt.cur = got;
+            c->rt.ix = slot;
+            adopt = c->rt.old != 0;
+        } else {
+            atomic_store(&c->pinned[slot], 0); /* never read, so try again next block */
+        }
+    }
+    atomic_store_explicit(&c->bpm, clock->bpm, memory_order_relaxed);
+    if (c->rt.cur && c->rt.engine) {
+        marrow_Knobs k = knobs(c);
+        k.playing = clock->playing;
+        k.synced = clock->synced;
+        k.bpm = clock->bpm;
+        k.beats = clock->beats;
+        marrow_Heard heard = {0};
+        if (marrow_render(c->rt.engine, c->rt.cur, c->rt.old, adopt, &k, l, frames, r, frames, &heard)) {
+            if (c->rt.old && !heard.fading) {
+                c->rt.old = 0;
+                atomic_store(&c->pinned[c->rt.ix ^ 1], 0);
+            }
+            atomic_store_explicit(&c->slot, (int)heard.slot, memory_order_relaxed);
+            atomic_store_explicit(&c->position, clock->playing ? heard.position : -1, memory_order_relaxed);
+            return;
+        }
+        atomic_store_explicit(&c->failed, true, memory_order_relaxed);
+    }
+    memset(l, 0, frames * sizeof *l);
+    memset(r, 0, frames * sizeof *r);
+    atomic_store_explicit(&c->position, -1, memory_order_relaxed);
+}

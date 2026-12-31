@@ -66,3 +66,17 @@ test "saving swaps the file in, and a missing file is empty" {
         assert !std.sys.Fs.exists("/c.bin.tmp")?
     }
 }
+
+test "merging caches keeps both, and only the newest version of a file" {
+    let a = Analysis { desc: Descriptor {}, role: .Hit, mode: .Whole, onsets: [0] }
+    let old = Cache.new()
+    old.put(FileKey.of("x", 1, 10), a.clone())
+    old.put(FileKey.of("y", 1, 10), a.clone())
+    let new = Cache.new()
+    new.put(FileKey.of("x", 2, 11), a.clone())
+    new.put(FileKey.of("z", 1, 10), a.clone())
+    new.merge(old)
+    assert new.known.len() == 3
+    assert new.get(FileKey.of("x", 2, 11), 5).is_some() && new.get(FileKey.of("x", 1, 10), 5).is_none()
+    assert new.get(FileKey.of("y", 1, 10), 5).is_some() && new.get(FileKey.of("z", 1, 10), 5).is_some()
+}

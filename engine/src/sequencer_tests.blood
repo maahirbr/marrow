@@ -30,6 +30,13 @@ fn session(seed: u64) -> Session {
     s
 }
 
+/// The live phrase, built afresh.
+fn Session.finish(s: Session) -> Phrase {
+    let ph = build(s.now, s.pool)
+    s.studio.dress(mut ph, s.now)
+    ph
+}
+
 fn same_picks(a: Recipe, b: Recipe) -> bool { a.picks.eq(b.picks) && a.tihai == b.tihai && a.scale == b.scale && a.root == b.root }
 
 test "the test band covers every family" {
@@ -241,4 +248,143 @@ test "the chimera and ghost are the same every time, in tune, and inside their s
     // Everything cast from samples is as it was.
     let plain = build(s.now, s.pool)
     assert plain.hits.len() == a.hits.len() && plain.pcm.eq(a.pcm.slice(0, plain.pcm.len()))
+}
+
+test "a phrase that didn't change isn't built again, and any change that matters builds one" {
+    let s = session(3)
+    s.refresh()
+    let was = s.live.stamp
+    s.hold(4, true)
+    s.keep(0)
+    s.refresh()
+    assert was != 0 && s.live.stamp == was && s.bank().slots[1].stamp == was
+    // The same scale again is not a step in the history.
+    let steps = s.past.len()
+    s.set_scale(0, 0)
+    assert s.past.len() == steps
+    let seen: Vec<u64> = [was]
+    s.set_scale(14, 0)
+    s.refresh()
+    seen.push(s.live.stamp)
+    s.set_scale(14, 2)
+    s.refresh()
+    seen.push(s.live.stamp)
+    s.new_phrase(8)
+    s.refresh()
+    seen.push(s.live.stamp)
+    s.pool.samples[s.now.picks[0].sample].pcm = []
+    s.refresh()
+    seen.push(s.live.stamp)
+    for i in 0..seen.len() { for j in 0..i { assert seen[i] != seen[j] } }
+    // Four steps back is the first one, sound and all.
+    for _ in 0..3u64 { s.undo() }
+    assert s.now.stamp(band()) == was
+}
+
+/// A pool like `band`, whose samples come from files.
+fn shelf() -> Pool {
+    let p = band()
+    for i in 0..p.samples.len() {
+        let path = "/s/${p.samples[i].name}.wav"
+        p.samples[i].key = FileKey.of(path, 5, 6)
+        p.samples[i].path = path
+    }
+    p
+}
+
+/// Gives a session the sounds it asks for, as the shell does.
+fn feed(mut s: Session, from: Pool) -> u64 {
+    let n: u64 = 0
+    while s.missing() is .Some(i) {
+        for x in from.samples { if x.path == s.pool.samples[i].path {
+            s.pool.fill(i, x.key, x.pcm.clone())
+            break
+        } }
+        n += 1
+        assert n < 100
+    }
+    n
+}
+
+test "sounds are let go when unused and asked for again when needed" {
+    let all = shelf()
+    let s = Session.new(shelf())
+    s.new_sounds(1)
+    let first = s.finish()
+    for i in 0..s.pool.samples.len() { s.pool.samples[i].pcm = [] }
+    assert s.finish().hits.is_empty()
+    assert feed(mut s, all) > 3 && s.missing().is_none()
+    assert s.finish().pcm.eq(first.pcm) && s.finish().stamp == first.stamp
+    s.now.picks = [s.now.picks[0]]
+    s.trim()
+    let left: u64 = 0
+    for x in s.pool.samples { if !x.pcm.is_empty() { left += 1 } }
+    assert left == 1
+    // A file that has gone is asked for once, and its layer stays out.
+    s.undo()
+    s.new_sounds(2)
+    while s.missing() is .Some(i) { s.pool.fill(i, s.pool.samples[i].key, []) }
+    assert s.finish().hits.len() < first.hits.len()
+}
+
+test "a saved project comes back the same, in a new session with none, some or all of its files" {
+    let all = shelf()
+    let s = Session.new(shelf())
+    s.own = .Some(Scale { name: "mine \"x\"", cents: [0.0, 111.1, 700.5], period: 1200.0 })
+    s.new_sounds(11)
+    s.set_scale(OWN, 3)
+    s.keep(1)
+    s.hold(2, true)
+    s.new_phrase(12)
+    s.set_scale(4, 5)
+    let text = s.save()
+    let a = s.bank()
+    for know in 0..3u64 {
+        let t = Session.new(Pool.new(Cache.new()))
+        if know == 1 { t.pool = shelf() }
+        if know == 2 { for x in all.samples { t.pool.cache.put(x.key, x.info.clone()) } }
+        assert t.restore(text)
+        while t.next_saved() {
+            feed(mut t, all)
+            t.settle()
+        }
+        let b = t.bank()
+        assert b.filled.eq([true, false, true, false, false])
+        assert b.slots[0].pcm.eq(a.slots[0].pcm) && b.slots[2].pcm.eq(a.slots[2].pcm) && b.slots[2].ghost.eq(a.slots[2].ghost)
+        assert t.now.picks[2].held && t.now.scale == 4 && t.now.root == 5 && t.keeps[1] is .Some(k) && k.recipe.tuning().cents.len() == 3
+        assert t.past.is_empty()
+        // Nothing of the saved project is in an open folder, so there are no new sounds to give, and nothing breaks.
+        if know == 0 {
+            t.new_sounds(5)
+            assert t.now.picks.eq(b_picks(t)) && t.bank().slots[0].stamp == b.slots[0].stamp
+        }
+    }
+}
+
+fn b_picks(t: Session) -> Vec<Pick> { t.past[t.past.len() - 1].picks.clone() }
+
+test "a damaged project is refused and changes nothing" {
+    let s = Session.new(shelf())
+    s.new_sounds(1)
+    let good = s.save()
+    let half = good[0..good.len() / 2].clone()
+    let was = s.now.clone()
+    for bad in ["", "{}", "null", half, good.replace("\"scale\":0", "\"scale\":77"), good.replace("\"root\":0", "\"root\":12"), good.replace("\"sample\":0", "\"sample\":900")] {
+        assert !s.restore(bad)
+        assert s.now.picks.eq(was.picks)
+    }
+    assert s.restore(good)
+    for cents in ["[]", "[0,5,5]", "[1,2]", "[0,1300]"] { assert !s.restore(good.replace("\"own\":null", "\"own\":{\"name\":\"x\",\"cents\":$cents,\"period\":1200}")) }
+}
+
+test "new sounds come only from the open folder" {
+    let s = Session.new(shelf())
+    s.new_sounds(1)
+    s.hold(0, true)
+    let held = s.now.picks[0].sample
+    s.pool.close()
+    let n = s.pool.add("late", FileKey.of("late", 1, 1), make(.Pluck, 440.0, 300.0)) ?? 999
+    s.new_sounds(2)
+    assert s.now.picks[0].sample == held
+    for i in 1..LAYERS { assert s.now.picks[i].sample == n }
 }

@@ -263,7 +263,7 @@ test "swapping the phrase mid-note fades instead of clicking" {
     let new = blank()
     let e = Engine.new(48000.0)
     let a = play(mut e, old, EXACT, 5000, 500)
-    e.adopt()
+    e.adopt(new, old)
     let l: Vec<f32> = Vec.filled(600, 0.0)
     let r: Vec<f32> = Vec.filled(600, 0.0)
     assert e.fading()
@@ -512,7 +512,8 @@ fn hosted(b: Bank, bpm: f64, block: u64, frames: u64) -> Take {
 }
 
 test "a host's block size and a crawling tempo change nothing" {
-    let b = session(5).bank()
+    let s = session(5)
+    let b = s.bank()
     for bpm in [10.0f64, 133.0] {
         let x = hosted(b, bpm, 256, 409600)
         let y = hosted(b, bpm, 4096, 409600)
@@ -572,7 +573,7 @@ test "a new phrase's ghost fades in over the old one, which is held until then" 
     let e = Engine.new(48000.0)
     let p = Params { ghost_level: 1.0, ..EXACT }
     let a = play(mut e, first, p, 48000, 512)
-    e.adopt()
+    e.adopt(second, first)
     assert e.fading()
     let l: Vec<f32> = Vec.filled(480, 0.0)
     let r: Vec<f32> = Vec.filled(480, 0.0)
@@ -633,7 +634,7 @@ test "a new bank in the middle of a keep's change of ghost doesn't click" {
         play(mut e, b, p, 90000, 500)
         let q = Params { slot: 1, ..p }
         let a = play(mut e, b, q, 6000 + wait, 100)
-        e.adopt()
+        e.adopt(new, b)
         assert e.fading()
         let l: Vec<f32> = Vec.filled(1000, 0.0)
         let r: Vec<f32> = Vec.filled(1000, 0.0)
@@ -645,4 +646,23 @@ test "a new bank in the middle of a keep's change of ghost doesn't click" {
         let t = play(mut e, new, q, 48000, 512)
         assert cycles(t.l) >= 90 && cycles(t.l) <= 93
     }
+}
+
+test "storing a keep doesn't touch what is sounding" {
+    let s = session(4)
+    let p = Params { bpm: 120.0 }
+    let one = s.bank()
+    s.keep(0)
+    let two = s.bank()
+    let a = Engine.new(48000.0)
+    let b = Engine.new(48000.0)
+    play(mut a, one, p, 30000, 500)
+    play(mut b, one, p, 30000, 500)
+    b.adopt(two, one)
+    assert !b.fading()
+    assert play(mut a, one, p, 60000, 500).l.eq(play(mut b, two, p, 60000, 500).l)
+    // A different phrase does fade.
+    s.new_phrase(9)
+    b.adopt(s.bank(), two)
+    assert b.fading()
 }

@@ -95,7 +95,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
     for f in [marrow.Fx.Reverse, marrow.Fx.Stutter, marrow.Fx.Freeze, marrow.Fx.Comb, marrow.Fx.Delay, marrow.Fx.Buzz, marrow.Fx.TapeStop] {
         let b = s.bank()
         for h in mut b.slots[0].hits { h.fx = if h.family is .Low { .None } else { f } }
-        e.adopt()
+        b.slots[0].stamp = 0
+        e.adopt(b, old)
         render(mut fx, mut e, b, old, 2, plain)
         old = b
     }
@@ -152,7 +153,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
     for i in 0..3u64 {
         s.new_phrase(seed * 100 + i)
         let b = s.bank()
-        e.adopt()
+        e.adopt(b, old)
         render(mut raag, mut e, b, old, 4, marrow.Params { tihai: true, spread: 0.8, size: 0.6, ..plain })
         old = b
     }

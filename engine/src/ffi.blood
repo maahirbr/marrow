@@ -1,0 +1,332 @@
+/// The C interface. Everything is reached through a numbered handle, which only one thread can use at a time.
+///
+/// A session belongs to the shell's worker thread. An engine and the banks it plays belong to the audio thread, which
+/// calls `marrow_render` and nothing else here. No call traps the program: on a fault it returns 0.
+namespace marrow
+
+/// The knobs and the host's clock, for one block.
+@repr(C) @derive(Copy)
+pub struct Knobs {
+    density: f32
+    gap: f32
+    size: f32
+    spread: f32
+    morph: f32
+    drift: f32
+    ghost_level: f32
+    gain: f32
+    ghost: u32
+    tihai: u32
+    slot: u32
+    playing: u32
+    /// Follow the host's clock. Otherwise the engine keeps its own time at `bpm`.
+    synced: u32
+    pad: u32
+    bpm: f64
+    beats: f64
+}
+
+/// What the window shows of the block just played.
+@repr(C) @derive(Copy)
+pub struct Heard {
+    /// Steps since the song's start.
+    position: f64
+    slot: u32
+    /// The bank passed as `old` is still being read.
+    fading: u32
+}
+
+fn Knobs.params(k: Knobs) -> Params {
+    Params {
+        density: k.density, gap: k.gap, size: k.size, spread: k.spread, morph: k.morph, drift: k.drift
+        ghost_level: k.ghost_level, gain: k.gain, ghost: k.ghost != 0, tihai: k.tihai != 0, slot: k.slot.to_u64()
+        playing: k.playing != 0, bpm: k.bpm
+    }
+}
+
+// ---- The audio thread ----
+
+@export("marrow_engine_new") pub fn engine_new(sr: f64) -> u64 { std.hot.box_new_shared(Engine.new(sr)) }
+
+@export("marrow_engine_free") pub fn engine_free(e: u64) { std.hot.box_drop<Engine>(e) }
+
+@export("marrow_bank_free") pub fn bank_free(b: u64) { std.hot.box_drop<Bank>(b) }
+
+/// Fills `l` and `r`. `old` is the bank that `bank` took over from, or 0. Set `adopt` on the first call with a new
+/// bank, and only while `fading` is 0. Returns 1, or 0 when nothing was written.
+@export("marrow_render") pub fn render(engine: u64, bank: u64, old: u64, adopt: u32, k: Knobs, mut l: [f32], mut r: [f32], mut heard: Heard) -> u32 {
+    if l.len() != r.len() { return 0 }
+    // Taken and put back by hand: a value reached through `try_box_lease`'s pattern is copied, sounds and all.
+    let e = std.hot.box_take<Engine>(engine)
+    let b = std.hot.box_take<Bank>(bank)
+    if old == 0 {
+        block(mut e, b, b, false, k, mut l, mut r)
+    } else {
+        let o = std.hot.box_take<Bank>(old)
+        block(mut e, b, o, adopt != 0, k, mut l, mut r)
+        std.hot.box_put(old, move o)
+    }
+    std.hot.box_put(bank, move b)
+    heard = Heard { position: e.position(), slot: e.playing().to_u32(), fading: if e.fading() { 1 } else { 0 } }
+    std.hot.box_put(engine, move e)
+    1
+}
+
+@budget(max_heap_allocs: 0)
+fn block(mut e: Engine, bank: Bank, old: Bank, adopt: bool, k: Knobs, mut l: [f32], mut r: [f32]) {
+    if adopt { e.adopt(bank, old) }
+    let t = Transport { synced: k.synced != 0, playing: k.playing != 0, bpm: k.bpm, beats: k.beats }
+    e.render(bank, old, mut l, mut r, t, k.params())
+}
+
+// ---- The worker ----
+
+fn text(b: [u8]) -> str { std.text.from_utf8(b.to_vec()) ?? "" }
+
+/// Copies as much of `s` as fits and returns its whole length, so the caller can come back with more room.
+fn give(s: str, mut out: [u8]) -> u64 {
+    let b = std.bytes.of_str(s)
+    if b.len() <= out.len() { for i in 0..b.len() { out[i] = b[i] } }
+    b.len()
+}
+
+/// `cache` is the analysis cache's file. It needn't exist.
+@export("marrow_new") pub fn session_new(cache: [u8]) -> u64 {
+    provide { std.sys.SystemFs } { std.hot.box_new_shared(Session.new(Pool.new(Cache.load(text(cache))))) }
+}
+
+@export("marrow_free") pub fn session_free(s: u64) { std.hot.box_drop<Session>(s) }
+
+/// Saves the analysis cache, with what other copies of Marrow have added to it since.
+@export("marrow_save_cache") pub fn save_cache(s: u64, cache: [u8]) -> u32 {
+    let path = text(cache)
+    provide { std.sys.SystemFs } {
+        let x = std.hot.box_take<Session>(s)
+        x.pool.cache.merge(Cache.load(path))
+        let ok = (try x.pool.cache.save(path)).is_ok()
+        std.hot.box_put(s, x)
+        if ok { 1 } else { 0 }
+    }
+}
+
+/// Starts a new folder. What is playing stays until new sounds are asked for.
+@export("marrow_close_folder") pub fn close_folder(s: u64) { std.hot.with_box_mut<Session, ()>(s) { x => x.pool.close() } }
+
+/// 1 when the file is already known, so it needn't be decoded.
+@export("marrow_know") pub fn know(s: u64, name: [u8], path: [u8], mtime_ns: u64, size: u64) -> u32 {
+    let n = text(name)
+    let at = text(path)
+    std.hot.with_box_mut<Session, u32>(s) { x => if x.pool.know(n, at, FileKey.of(at, mtime_ns, size)).is_some() { 1 } else { 0 } }
+}
+
+/// Adds a decoded file: interleaved stereo at 48 kHz. 0 when it holds no usable sound.
+@export("marrow_add") pub fn add(s: u64, name: [u8], path: [u8], mtime_ns: u64, size: u64, pcm: [f32]) -> u32 {
+    let n = text(name)
+    let at = text(path)
+    let sound = pcm.to_vec()
+    std.hot.with_box_mut<Session, u32>(s) { x =>
+        match x.pool.add(n, FileKey.of(at, mtime_ns, size), sound.clone()) {
+            .Some(i) => {
+                x.pool.samples[i].path = at.clone()
+                // It is decoded again if a phrase wants it. A big folder doesn't fit in memory.
+                x.trim()
+                1
+            }
+            .None => 0
+        }
+    }
+}
+
+/// The number of a sample whose sound has to be decoded, or -1. Writes its path.
+@export("marrow_missing") pub fn missing(s: u64, mut path: [u8], mut len: u64) -> i64 {
+    let (i, at) = std.hot.with_box<Session, (i64, str)>(s) { x => match x.missing() { .Some(i) => (i.to_i64(), x.pool.samples[i].path.clone()), .None => (-1i64, "") } }
+    len = give(at, mut path)
+    i
+}
+
+/// No sound at all means the file couldn't be read.
+@export("marrow_fill") pub fn fill(s: u64, sample: u64, mtime_ns: u64, size: u64, pcm: [f32]) {
+    let sound = pcm.to_vec()
+    std.hot.with_box_mut<Session, ()>(s) { x => x.pool.fill(sample, FileKey.of(x.pool.samples[sample].path, mtime_ns, size), sound.clone()) }
+}
+
+/// 0 new phrase (a seed). 1 new sounds (a seed). 2 undo. 3 redo. 4 scale (its number, Sa). 5 hold (layer, on or off).
+/// 6 keep (slot 0 to 3). 7 forget a keep. Returns 0 when there was nothing to do. Fill what is `missing` afterwards.
+@export("marrow_do") pub fn act(s: u64, what: u32, a: u64, b: u64) -> u32 {
+    std.hot.with_box_mut<Session, u32>(s) { x =>
+        let did = match what {
+            0 => {
+                if !x.now.picks.is_empty() { x.new_phrase(a) }
+                !x.now.picks.is_empty()
+            }
+            1 => {
+                x.new_sounds(a)
+                !x.now.picks.is_empty()
+            }
+            2 => x.undo()
+            3 => x.redo()
+            4 => {
+                if a <= OWN && b < 12 { x.set_scale(a, b) }
+                true
+            }
+            5 => {
+                x.hold(a, b != 0)
+                true
+            }
+            6 => {
+                if !x.now.picks.is_empty() { x.keep(a) }
+                true
+            }
+            7 => {
+                x.forget(a)
+                true
+            }
+            _ => false
+        }
+        if did { 1 } else { 0 }
+    }
+}
+
+/// Reads a .scl file. `marrow_do(s, 4, 19, sa)` then plays in it. 0 when it isn't one.
+@export("marrow_load_scl") pub fn load_scl(s: u64, file: [u8]) -> u32 {
+    let .Some(scale) = (try parse_scl(file)).ok() else { return 0 }
+    std.hot.with_box_mut<Session, ()>(s) { x => x.own = .Some(scale.clone()) }
+    1
+}
+
+/// Builds what the live recipe asks for and returns a bank for the audio thread.
+@export("marrow_bank") pub fn bank(s: u64) -> u64 {
+    let b = std.hot.with_box_mut<Session, Bank>(s) { x =>
+        let b = x.bank()
+        x.trim()
+        b
+    }
+    std.hot.box_new_shared(b)
+}
+
+@export("marrow_save") pub fn save(s: u64, mut out: [u8]) -> u64 { give(std.hot.with_box<Session, str>(s) { x => x.save() }, mut out) }
+
+/// Reads what `marrow_save` wrote. Then, until `marrow_next_saved` returns 0: fill what is `missing`, and
+/// `marrow_settle`.
+@export("marrow_restore") pub fn restore(s: u64, saved: [u8]) -> u32 {
+    let t = text(saved)
+    if (std.hot.with_box_mut<Session, bool>(s) { x => x.restore(t) }) { 1 } else { 0 }
+}
+
+@export("marrow_next_saved") pub fn next_saved(s: u64) -> u32 { if (std.hot.with_box_mut<Session, bool>(s) { x => x.next_saved() }) { 1 } else { 0 } }
+
+@export("marrow_settle") pub fn settle(s: u64) {
+    std.hot.with_box_mut<Session, ()>(s) { x =>
+        x.settle()
+        x.trim()
+    }
+}
+
+/// The live recipe's scale number and Sa, as `scale * 16 + sa`.
+@export("marrow_scale") pub fn scale_now(s: u64) -> u32 { std.hot.with_box<Session, u32>(s) { x => (x.now.scale * 16 + x.now.root).to_u32() } }
+
+/// Writes an export into `dir`: 0 one WAV, 1 three stems, 2 MIDI. `out` gets the paths, a line each. Returns their
+/// length, 0 on failure.
+@export("marrow_export") pub fn export(s: u64, what: u32, k: Knobs, bars: u32, dir: [u8], name: [u8], mut out: [u8]) -> u64 {
+    let kind = match what { 0 => Export.Wav, 1 => Export.Stems, _ => Export.Midi }
+    let into = text(dir)
+    let called = text(name)
+    provide { std.sys.SystemFs } {
+        let x = std.hot.box_take<Session>(s)
+        let b = x.bank()
+        let paths = (try x.export(b, kind, k.params(), bars.to_u64(), k.bpm, into, called)).ok() ?? []
+        std.hot.box_put(s, x)
+        let lines = ""
+        for p in paths { lines = "$lines$p\n" }
+        give(lines, mut out)
+    }
+}
+
+// ---- What the window draws ----
+
+/// One hit: step, density, gap, effect, short, long, chance, then the note it plays at each of the five pitch settings
+/// in hertz, 0 for a sound with no pitch.
+fn Hit.numbers(h: Hit) -> Vec<f32> {
+    let out: Vec<f32> = [h.step.to_f32(), h.density, h.gap, fx_number(h.fx), h.short, h.long, h.chance]
+    for r in h.ratios { out.push(h.hz * r) }
+    out
+}
+
+/// Its place in the window's list of letters.
+fn fx_number(f: Fx) -> f32 { match f { .None => 0.0, .Reverse => 1.0, .Stutter => 2.0, .Freeze => 3.0, .Comb => 4.0, .Delay => 5.0, .Buzz => 6.0, .TapeStop => 7.0 } }
+
+@derive(std.Json)
+struct LayerView {
+    name: str
+    /// "low", "perc", "tone" or "tex".
+    family: str
+    held: bool
+    lost: bool
+    hits: Vec<Vec<f32>>
+}
+
+@derive(std.Json)
+struct TihaiView {
+    layer: u32
+    hit: Vec<f32>
+}
+
+@derive(std.Json)
+struct SlotView {
+    scale: str
+    cents: Vec<f64>
+    period: f64
+    root: u64
+    layers: Vec<LayerView>
+    chimera: Vec<Vec<f32>>
+    parents: Vec<u64>
+    tihai: Vec<TihaiView>
+    tihai_from: u64
+}
+
+@derive(std.Json)
+struct View {
+    /// Samples in the open folder.
+    samples: u64
+    undo: bool
+    redo: bool
+    /// The .scl file's name, "" when none is loaded.
+    own: str
+    /// The live phrase, then the four keeps. A keep that is empty is null.
+    slots: Vec<Option<SlotView>>
+}
+
+fn view_of_slot(p: Pool, r: Recipe, ph: Phrase) -> SlotView {
+    let t = r.tuning()
+    let out = SlotView {
+        scale: t.name.clone(), cents: t.cents.clone(), period: t.period, root: r.root, layers: [], chimera: []
+        parents: [ph.parents[0], ph.parents[1]], tihai: [], tihai_from: ph.tihai_from
+    }
+    for k in r.picks {
+        let x = p.samples[k.sample]
+        let family = match x.info.role.family() { .Low => "low", .Percussive => "perc", .Tonal => "tone", .Texture => "tex" }
+        out.layers.push(LayerView { name: x.name.clone(), family, held: k.held, lost: x.lost, hits: [] })
+    }
+    for h in ph.hits { if h.layer.to_u64() < out.layers.len() { out.layers[h.layer.to_u64()].hits.push(h.numbers()) } }
+    for h in ph.chimera { out.chimera.push(h.numbers()) }
+    for h in ph.tihai { out.tihai.push(TihaiView { layer: h.layer, hit: h.numbers() }) }
+    out
+}
+
+pub fn Session.view_json(s: Session) -> str {
+    let v = View { samples: 0, undo: !s.past.is_empty(), redo: !s.future.is_empty(), own: if s.own is .Some(t) { t.name.clone() } else { "" }, slots: [] }
+    for x in s.pool.samples { if x.open { v.samples += 1 } }
+    v.slots.push(.Some(view_of_slot(s.pool, s.now, s.live)))
+    for i in 0..4u64 { if s.keeps[i] is .Some(k) { v.slots.push(.Some(view_of_slot(s.pool, k.recipe, k.phrase))) } else { v.slots.push(.None) } }
+    std.json.encode(v)
+}
+
+/// Everything the window draws, as JSON. Returns its length. When that is more than `out` holds, nothing was written.
+@export("marrow_view") pub fn view(s: u64, mut out: [u8]) -> u64 { give(std.hot.with_box<Session, str>(s) { x => x.view_json() }, mut out) }
+
+/// The built-in scales' names, a line each, in the order of their numbers.
+@export("marrow_scales") pub fn scale_names(mut out: [u8]) -> u64 {
+    let lines = ""
+    for i in 0..SCALE_COUNT { lines = "$lines${Scale.builtin(i).name}\n" }
+    give(lines, mut out)
+}

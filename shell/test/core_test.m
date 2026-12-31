@@ -1,0 +1,236 @@
+/* Drives the shared core the way the app and the plugin do, with an audio thread running throughout. Prints FAIL per
+ * failed check and exits 1 on any. */
+#import "marrow_core.h"
+#import "marrow_decoder.h"
+#import "sounds.h"
+#include <pthread.h>
+#include <stdatomic.h>
+
+static int fails, passes;
+#define CHECK(cond, ...) do { if (cond) passes++; else { fails++; printf("FAIL "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+extern void (*malloc_logger)(uint32_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uint32_t);
+/* The audio thread, while it is in a callback. */
+static _Atomic(pthread_t) g_armed;
+static _Atomic int g_allocs;
+static void on_malloc(uint32_t t, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uint32_t n)
+{
+    (void)t, (void)a, (void)b, (void)c, (void)d, (void)n;
+    if (atomic_load(&g_armed) == pthread_self()) atomic_fetch_add(&g_allocs, 1);
+}
+
+typedef struct {
+    mw_core *c;
+    _Atomic bool stop;
+    uint64_t blocks, bad, worst_ns;
+    double energy;
+} player;
+static void *play(void *arg)
+{
+    player *p = arg;
+    float l[256], r[256];
+    const mw_clock clock = {.playing = true, .bpm = 124};
+    mw_process(p->c, l, r, 256, &clock); /* a thread's first call may allocate */
+    while (!atomic_load(&p->stop)) {
+        atomic_store(&g_armed, pthread_self());
+        const uint64_t t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        mw_process(p->c, l, r, 256, &clock);
+        const uint64_t took = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t;
+        atomic_store(&g_armed, NULL);
+        if (took > p->worst_ns) p->worst_ns = took;
+        for (int i = 0; i < 256; i++) {
+            if (!isfinite(l[i]) || fabsf(l[i]) > 1) p->bad++;
+            p->energy += l[i] * l[i];
+        }
+        p->blocks++;
+        if (p->blocks % 8 == 0) usleep(100);
+    }
+    return NULL;
+}
+
+static bool until(double seconds, bool (^done)(void))
+{
+    const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)(seconds * 1e9);
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < end) {
+        if (done()) return true;
+        usleep(2000);
+    }
+    return done();
+}
+static NSDictionary *view(mw_core *c)
+{
+    uint64_t v = 0;
+    NSString *s = mw_view(c, &v);
+    return s ? [NSJSONSerialization JSONObjectWithData:[s dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+}
+static NSArray *layers(mw_core *c, NSUInteger slot)
+{
+    id s = view(c)[@"slots"][slot];
+    return s == NSNull.null ? nil : s[@"layers"];
+}
+/* `seconds` from the start of the song, with a new engine. */
+static NSData *render(mw_core *c, double rate, double seconds, uint32_t block)
+{
+    mw_activate(c, rate);
+    NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)(rate * seconds) / block * block * 4];
+    float *l = out.mutableBytes, *r = malloc(block * 4);
+    for (NSUInteger at = 0; at < out.length / 4; at += block) {
+        const mw_clock k = {.playing = true, .synced = true, .bpm = 124, .beats = at / rate * 124 / 60};
+        mw_process(c, l + at, r, block, &k);
+    }
+    free(r);
+    mw_deactivate(c);
+    return out;
+}
+static double level(NSData *d)
+{
+    const float *x = d.bytes;
+    double e = 0;
+    for (NSUInteger i = 0; i < d.length / 4; i++) e += x[i] * x[i];
+    return sqrt(e / MAX(1, d.length / 4));
+}
+static bool scanned(mw_core *c) { return mw_now(c).to_scan == 0 && mw_wait(c, 10) && layers(c, 0).count == 24; }
+static _Atomic int g_changed;
+static void on_changed(void *ctx) { (void)ctx; atomic_fetch_add(&g_changed, 1); }
+
+int main(void)
+{
+    @autoreleasepool {
+        malloc_logger = on_malloc;
+        NSString *tmp = scratch(), *folder = make_folder(tmp, 70), *other = make_folder(tmp, 9);
+        NSFileManager *fm = NSFileManager.defaultManager;
+
+        /* The decoder. */
+        put_sound(tmp, @"mono.wav", 4, 100, 0.5, 44100, 1);
+        NSData *pcm = mw_decode([tmp stringByAppendingPathComponent:@"mono.wav"]);
+        const float *x = pcm.bytes;
+        CHECK(labs((long)pcm.length / 8 - 24000) < 4, "half a second is %lu frames", pcm.length / 8);
+        bool twins = pcm.length > 0;
+        for (NSUInteger i = 0; i < pcm.length / 8; i++) twins = twins && x[i * 2] == x[i * 2 + 1];
+        CHECK(twins && level(pcm) > 0.1, "mono plays on both sides");
+        put_sound(tmp, @"long.wav", 1, 0, 40, 8000, 1);
+        CHECK(mw_decode([tmp stringByAppendingPathComponent:@"long.wav"]).length == 30 * 48000 * 8, "a long file is cut at 30 s");
+        [[@"not a sound" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[tmp stringByAppendingPathComponent:@"bad.wav"] atomically:YES];
+        CHECK(!mw_decode([tmp stringByAppendingPathComponent:@"bad.wav"]) && !mw_decode(@"/nowhere.wav"), "bad files are refused");
+
+        /* Nothing loaded: silence, and every button is harmless. */
+        mw_core *c = mw_create(on_changed, NULL);
+        for (int w = MW_NEW_PHRASE; w <= MW_FORGET; w++) mw_do(c, w, 0, 0);
+        CHECK(mw_wait(c, 5), "buttons on an empty instance");
+        CHECK(level(render(c, 48000, 0.5, 256)) == 0, "an empty instance is silent");
+        mw_open(c, @[ [tmp stringByAppendingPathComponent:@"nowhere"] ]);
+        mw_wait(c, 5);
+        CHECK([mw_message(c) isEqualToString:@"no sound files there"] && !mw_message(c), "a missing folder says so, once");
+        mw_open(c, @[ [tmp stringByAppendingPathComponent:@"bad.wav"] ]);
+        CHECK(until(5, ^bool { return [mw_message(c) isEqualToString:@"nothing usable in those files"]; }), "a folder of junk says so");
+
+        /* A folder, then playing it while everything is pressed. */
+        mw_open(c, @[ folder ]);
+        CHECK(until(20, ^bool { return scanned(c); }), "the folder is read and a phrase made");
+        CHECK([view(c)[@"samples"] intValue] > 60, "samples heard: %d of 70", [view(c)[@"samples"] intValue]);
+        CHECK([layers(c, 0)[0][@"name"] containsString:@"\"q\" é"], "names survive");
+        CHECK([fm fileExistsAtPath:[tmp stringByAppendingPathComponent:@"home/analysis.cache"]], "the analysis is cached");
+        mw_activate(c, 48000);
+        player p = {.c = c};
+        pthread_t t;
+        pthread_create(&t, NULL, play, &p);
+        for (int i = 0; i < 120; i++) {
+            const int what = (int[]){MW_NEW_PHRASE, MW_NEW_SOUNDS, MW_UNDO, MW_KEEP, MW_HOLD, MW_REDO, MW_NEW_PHRASE, MW_FORGET}[i % 8];
+            mw_do(c, what, (uint64_t)(i / 8 % 4), i % 16 < 8);
+            mw_set(c, i % MW_SLOT, (i * 37 % 100) / 100.0);
+            mw_set(c, MW_SLOT, i % 5);
+            if (i % 30 == 7) mw_set(c, MW_SCALE, i % 19), mw_tune(c);
+            usleep(i % 4 ? 3000 : 120000);
+        }
+        CHECK(mw_wait(c, 20), "120 presses finish");
+        usleep(100000);
+        atomic_store(&p.stop, true);
+        pthread_join(t, NULL);
+        CHECK(p.bad == 0 && !mw_now(c).failed, "%llu bad samples", p.bad);
+        CHECK(p.energy > 1, "it made sound (%.3f)", p.energy);
+        CHECK(atomic_load(&g_allocs) == 0, "%d allocations on the audio thread", atomic_load(&g_allocs));
+        printf("%llu blocks of 256, slowest %.3f ms of a possible 5.333\n", p.blocks, p.worst_ns / 1e6);
+        mw_deactivate(c);
+
+        /* The same project in a second instance is the same sound, at any rate, even with a cold cache. */
+        for (int i = 0; i < MW_PARAMS; i++) mw_set(c, i, MW_TABLE[i].def);
+        mw_set(c, MW_SCALE, 14), mw_tune(c);
+        mw_do(c, MW_KEEP, 2, 0);
+        mw_do(c, MW_NEW_PHRASE, 0, 0);
+        mw_set_extra(c, @"palette", @2);
+        NSData *saved = mw_save(c);
+        CHECK(layers(c, 3).count == 24 && !layers(c, 1), "keep 3 is there, keep 1 isn't");
+        for (int cold = 0; cold < 2; cold++) {
+            if (cold) [fm removeItemAtPath:[tmp stringByAppendingPathComponent:@"home/analysis.cache"] error:nil];
+            mw_core *d = mw_create(NULL, NULL);
+            CHECK(mw_load(d, saved) && mw_wait(d, 10), "a saved project loads");
+            CHECK([mw_extra(d, @"palette") isEqual:@2], "the palette is saved");
+            for (int slot = 0; slot < 4; slot += 3) {
+                mw_set(c, MW_SLOT, slot), mw_set(d, MW_SLOT, slot);
+                NSData *a = render(c, 48000, 4, 512), *b = render(d, 48000, 4, 512);
+                CHECK([a isEqual:b] && level(a) > 0.01, "slot %d sounds the same after loading (%.3f, %.3f)", slot, level(a), level(b));
+            }
+            CHECK(until(20, ^bool { return scanned(d); }), "its folder is read again");
+            CHECK(fabs(level(render(d, 96000, 2, 64)) / level(render(d, 44100, 2, 2048)) - 1) < 0.05, "other rates and block sizes are as loud");
+            mw_destroy(d);
+        }
+        mw_core *e = mw_create(NULL, NULL);
+        CHECK(!mw_load(e, [@"{}" dataUsingEncoding:NSUTF8StringEncoding]) && !mw_load(e, [NSData data]) && !mw_load(e, [saved subdataWithRange:NSMakeRange(0, 500)]), "damaged projects are refused");
+        NSMutableDictionary *odd = [NSJSONSerialization JSONObjectWithData:saved options:NSJSONReadingMutableContainers error:nil];
+        odd[@"session"] = @"{\"files\":[]}", odd[@"knobs"] = @{@"density" : @"x", @"size" : @9e9}, odd[@"extra"] = @{@"folder" : @[ @3 ]};
+        CHECK(mw_load(e, [NSJSONSerialization dataWithJSONObject:odd options:0 error:nil]) && mw_wait(e, 5), "odd values don't break it");
+        CHECK(mw_get(e, MW_SIZE) == 1 && mw_get(e, MW_DENSITY) == 0.6, "they are put in range");
+        mw_destroy(e);
+
+        /* Exports. */
+        mw_set(c, MW_SLOT, 0);
+        for (int kind = MW_WAV; kind <= MW_MIDI; kind++) {
+            mw_export(c, kind, 2);
+            __block bool busy = true;
+            __block NSArray<NSString *> *paths = nil;
+            until(10, ^bool { paths = mw_exported(c, &busy); return !busy; });
+            CHECK(paths.count == (kind == MW_STEMS ? 3u : 1u), "export %d gave %lu files", kind, paths.count);
+            for (NSString *at in paths) {
+                NSData *d = kind == MW_MIDI ? [NSData dataWithContentsOfFile:at] : mw_decode(at);
+                CHECK(kind == MW_MIDI ? d.length > 100 && !memcmp(d.bytes, "MThd", 4) : labs((long)d.length / 8 - 185806) < 2, "%s holds %lu bytes", at.lastPathComponent.UTF8String, d.length);
+            }
+            [fm removeItemAtPath:paths.firstObject.stringByDeletingLastPathComponent error:nil];
+        }
+
+        /* A scale file, a smaller folder with a held layer, undo across it, and files that vanish. */
+        NSString *scl = [tmp stringByAppendingPathComponent:@"mine.scl"];
+        [@"! x\nmine\n 3\n!\n 200.0\n 3/2\n 2/1\n" writeToFile:scl atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        mw_open(c, @[ scl ]);
+        mw_wait(c, 5);
+        CHECK(mw_get(c, MW_SCALE) == 19 && [view(c)[@"slots"][0][@"cents"] count] == 3 && [view(c)[@"own"] isEqual:@"mine"], "a .scl file is used at once");
+        mw_do(c, MW_UNDO, 0, 0);
+        mw_wait(c, 5);
+        CHECK(mw_get(c, MW_SCALE) == 14 && atomic_load(&g_changed) > 0, "undo takes the raag knob back too");
+        [@"nonsense" writeToFile:scl atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        mw_open(c, @[ scl ]);
+        mw_wait(c, 5);
+        CHECK([mw_message(c) isEqualToString:@"mine.scl isn't a scale"], "a bad .scl says so");
+        NSString *was = layers(c, 0)[5][@"name"];
+        mw_do(c, MW_HOLD, 5, 1);
+        mw_open(c, @[ other ]);
+        CHECK(until(20, ^bool { return scanned(c) && [view(c)[@"samples"] intValue] < 10; }), "a second folder replaces the first");
+        CHECK([layers(c, 0)[5][@"name"] isEqual:was], "the held layer stayed");
+        [fm removeItemAtPath:folder error:nil];
+        mw_do(c, MW_UNDO, 0, 0);
+        CHECK(mw_wait(c, 10) && [mw_message(c) hasPrefix:@"can't read"], "a vanished file says so");
+        CHECK(level(render(c, 48000, 2, 512)) >= 0 && !mw_now(c).failed, "and the rest plays on");
+        mw_set(c, MW_SLOT, 3);
+        CHECK(level(render(c, 48000, 2, 512)) > 0.01, "a keep has its own copy of its sounds");
+        mw_destroy(c);
+
+        /* Closing in the middle of a scan. */
+        mw_core *g = mw_create(NULL, NULL);
+        mw_open(g, @[ make_folder(tmp, 60) ]);
+        usleep(30000);
+        mw_destroy(g);
+
+        [fm removeItemAtPath:tmp error:nil];
+        printf("%d passed, %d failed\n", passes, fails);
+        return fails > 0;
+    }
+}

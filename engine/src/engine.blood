@@ -185,12 +185,12 @@ pub fn Engine.new(sr: f64) -> Engine {
     }
 }
 
-/// Call when a new bank takes over. Its sounds take over from the last one's within 20 ms, reading the bank passed to
-/// `render` as `old`. Keep that bank alive, and adopt no other, until `fading` is false.
+/// Call when `bank` takes over from `old`. Its sounds take over within 20 ms, reading the bank passed to `render` as
+/// `old`. Keep that bank alive, and adopt no other, until `fading` is false. A phrase that is in both plays on.
 @budget(max_heap_allocs: 0)
-pub fn Engine.adopt(mut e: Engine) {
+pub fn Engine.adopt(mut e: Engine, bank: Bank, old: Bank) {
     for v in mut e.voices {
-        if v.on {
+        if v.on && !stays(bank, old, v.slot) {
             v.old = true
             stop(mut v, 0.01 * e.sr)
         }
@@ -199,9 +199,13 @@ pub fn Engine.adopt(mut e: Engine) {
         e.ghost_fade = 0.0
         return
     }
+    if stays(bank, old, e.ghost_slot) && (e.ghost_fade == 0.0 || stays(bank, old, e.ghost_was)) { return }
     e.ghost_was_old = true
     if e.ghost_fade > 0.0 { e.ghost_late = true } else { e.leave_ghost() }
 }
+
+/// Whether a slot has the same phrase in both banks.
+fn stays(a: Bank, b: Bank, slot: u64) -> bool { a.slots[slot].stamp != 0 && a.slots[slot].stamp == b.slots[slot].stamp }
 
 /// Starts the change from the old bank's ghost to the new one's.
 fn Engine.leave_ghost(mut e: Engine) {
@@ -219,6 +223,9 @@ pub fn Engine.fading(e: Engine) -> bool {
 
 /// Where the play cursor is, in steps since the song's start.
 pub fn Engine.position(e: Engine) -> f64 { e.clock }
+
+/// The slot being heard, which changes on the bar line.
+pub fn Engine.playing(e: Engine) -> u64 { if floor_i64(e.done) >= e.slot_from { e.slot } else { e.slot_before } }
 
 /// Fades a voice out over `frames`, unless it is already going faster.
 fn stop(mut v: Voice, frames: f64) { v.fall = std.num.max(v.fall, (1.0 / std.num.max(1.0, frames)).to_f32()) }
@@ -302,7 +309,7 @@ fn ceiling(x: f32) -> f32 {
 
 /// Adds the ghost to the ducked bus.
 fn Engine.haunt(mut e: Engine, bank: Bank, old: Bank, n: u64, play: bool, p: Params) {
-    let slot = slot_in(bank, if floor_i64(e.done) >= e.slot_from { e.slot } else { e.slot_before })
+    let slot = slot_in(bank, e.playing())
     if slot != e.ghost_slot && e.ghost_fade <= 0.0 {
         e.ghost_was = e.ghost_slot
         e.ghost_was_old = false

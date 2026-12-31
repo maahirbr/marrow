@@ -5,4 +5,5 @@ Package {
     deps: [
         Dep { name: "audio", source: .Blood, caps: [.Fs] }
     ]
+    ffi: Ffi { symbols: ["marrow_*"] }
 }

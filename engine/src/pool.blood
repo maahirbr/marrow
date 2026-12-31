@@ -63,10 +63,18 @@ pub fn FileKey.of(path: str, mtime_ns: u64, size: u64) -> FileKey {
 
 pub struct Sample {
     name: str
+    /// Where its file is, "" when it has none.
+    path: str
     key: FileKey
-    /// Interleaved stereo at 48 kHz.
+    /// Interleaved stereo at 48 kHz. Empty until a phrase needs it.
     pcm: Vec<f32>
     info: Analysis
+    /// `info` comes from the sound itself. False for a saved sample whose analysis is no longer in the cache.
+    heard: bool
+    /// In the folder that is open now, so new sounds may come from it.
+    open: bool
+    /// Its file couldn't be read when it was needed.
+    lost: bool
 }
 
 pub struct Pool {
@@ -87,14 +95,51 @@ pub fn Pool.add(mut p: Pool, name: str, key: FileKey, move pcm: Vec<f32>) -> Opt
             fresh
         }
     }
-    p.samples.push(Sample { name: name.clone(), key, pcm, info })
+    p.samples.push(Sample { name: name.clone(), path: "", key, pcm, info, heard: true, open: true, lost: false })
     .Some(p.samples.len() - 1)
 }
 
-/// Numbers of the samples in one family.
+/// The number of a file that is already here or in the cache, so it needn't be decoded.
+pub fn Pool.know(mut p: Pool, name: str, path: str, key: FileKey) -> Option<u64> {
+    for i in 0..p.samples.len() {
+        if p.samples[i].key == key {
+            p.samples[i].open = true
+            p.samples[i].lost = false
+            return .Some(i)
+        }
+    }
+    let .Some(info) = p.cache.get(key, std.u64.MAX) else { return .None }
+    p.samples.push(Sample { name: name.clone(), path: path.clone(), key, pcm: [], info, heard: true, open: true, lost: false })
+    .Some(p.samples.len() - 1)
+}
+
+/// Gives sample `i` its sound. An empty `pcm` means the file is gone.
+pub fn Pool.fill(mut p: Pool, i: u64, key: FileKey, move pcm: Vec<f32>) {
+    let frames = pcm.len() / 2
+    let stale = !p.samples[i].heard || p.samples[i].key != key
+    for o in p.samples[i].info.onsets { if o.to_u64() >= frames { stale = true } }
+    if stale && frames > 0 {
+        match p.analyzer.analyze(pcm) {
+            .Some(fresh) => {
+                p.cache.put(key, fresh.clone())
+                p.samples[i].info = fresh
+                p.samples[i].key = key
+                p.samples[i].heard = true
+            }
+            .None => pcm = []
+        }
+    }
+    p.samples[i].lost = pcm.is_empty()
+    p.samples[i].pcm = pcm
+}
+
+/// New sounds stop coming from the samples here now. Phrases that use them still can.
+pub fn Pool.close(mut p: Pool) { for s in mut p.samples { s.open = false } }
+
+/// Numbers of the open samples in one family.
 pub fn Pool.cast(p: Pool, f: Family) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..p.samples.len() { if p.samples[i].info.role.family() == f { out.push(i) } }
+    for i in 0..p.samples.len() { if p.samples[i].open && p.samples[i].info.role.family() == f { out.push(i) } }
     out
 }
 
@@ -120,6 +165,16 @@ pub fn Cache.get(c: Cache, k: FileKey, frames: u64) -> Option<Analysis> {
 }
 
 pub fn Cache.put(mut c: Cache, k: FileKey, move a: Analysis) { c.known.insert(k, a) }
+
+/// Adds what `from` knows and this doesn't, then drops every version of a file but its newest.
+pub fn Cache.merge(mut c: Cache, move from: Cache) {
+    for (k, a) in from.known.into_entries() { if !c.known.contains(k) { c.known.insert(k, a.clone()) } }
+    let newest: Map<u64, u64> = Map.new()
+    for k in c.known.keys_view() { newest.insert(k.path, std.num.max(k.mtime_ns, newest.lookup(k.path) ?? 0)) }
+    let stale: Vec<FileKey> = []
+    for k in c.known.keys_view() { if k.mtime_ns < (newest.lookup(k.path) ?? 0) { stale.push(k) } }
+    for k in stale { c.known.remove(k) }
+}
 
 pub fn Cache.encode(c: Cache) -> Vec<u8> {
     let recs: Vec<u8> = []

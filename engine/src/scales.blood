@@ -4,6 +4,7 @@ namespace marrow
 pub struct BadScale { why: str }
 
 /// Notes as cents above Sa: sorted, inside one period, the first always 0.
+@derive(std.Json)
 pub struct Scale {
     name: str
     cents: Vec<f64>
@@ -34,6 +35,8 @@ const RAAGS: [(str, str); 17] = [
 ]
 
 pub const SCALE_COUNT: u64 = 19
+/// The scale number of a .scl file the user loaded.
+pub const OWN: u64 = 19
 
 /// 0 major, 1 minor, 2 to 18 the raags. Anything else is major.
 pub fn Scale.builtin(id: u64) -> Scale {
@@ -45,6 +48,13 @@ pub fn Scale.builtin(id: u64) -> Scale {
         return Scale { name: name.clone(), cents, period: 1200.0 }
     }
     Scale { name: "Major", cents: [0.0, 200.0, 400.0, 500.0, 700.0, 900.0, 1100.0], period: 1200.0 }
+}
+
+/// Whether a scale from outside keeps the promises above.
+fn Scale.sound(s: Scale) -> bool {
+    if s.cents.is_empty() || s.cents.len() > 1024 || s.cents[0] != 0.0 || !(s.period >= 1.0 && s.period <= 1200000.0) { return false }
+    for i in 1..s.cents.len() { if !(s.cents[i] > s.cents[i - 1] && s.cents[i] < s.period) { return false } }
+    true
 }
 
 /// One Scala pitch: cents when it has a dot, else a ratio such as `3/2` or `2`.

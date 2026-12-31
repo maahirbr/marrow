@@ -20,7 +20,7 @@ const MAX_CUT: u64 = 288000
 @derive(Copy, Eq)
 pub enum Fx { None, Reverse, Stutter, Freeze, Comb, Delay, Buzz, TapeStop }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 pub struct Pick {
     /// Its number in the pool.
     sample: u64
@@ -31,13 +31,16 @@ pub struct Pick {
     held: bool
 }
 
+@derive(std.Json)
 pub struct Recipe {
     picks: Vec<Pick>
     tihai: u64
-    /// A `Scale.builtin` number.
+    /// A `Scale.builtin` number, or `OWN` for the one below.
     scale: u64
     /// Sa, 0 for C to 11 for B.
     root: u64
+    /// From a .scl file. The recipe has its own copy, so loading another file doesn't change it.
+    own: Option<Scale>
 }
 
 /// One hit.
@@ -71,6 +74,8 @@ pub struct Hit {
 }
 
 pub struct Phrase {
+    /// Phrases with the same stamp sound the same. 0 is unknown.
+    stamp: u64
     hits: Vec<Hit>
     /// Hits of step s are `hits[first[s]..first[s + 1]]`.
     first: Vec<u64>
@@ -90,7 +95,7 @@ pub struct Phrase {
 }
 
 pub fn Phrase.empty() -> Phrase {
-    Phrase { hits: [], first: Vec.filled(STEPS + 1, 0), tihai: [], tihai_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], ghost: [] }
+    Phrase { stamp: 0, hits: [], first: Vec.filled(STEPS + 1, 0), tihai: [], tihai_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], ghost: [] }
 }
 
 fn below(mut s: u64, n: u64) -> u64 { std.num.min((audio.rng_u01(mut s).to_f64() * n.to_f64()).to_u64(), n - 1) }
@@ -108,7 +113,27 @@ const CASTING: [Family; 24] = [
     .Percussive, .Tonal, .Texture, .Percussive, .Tonal, .Low, .Percussive, .Texture,
 ]
 
-pub fn Recipe.empty() -> Recipe { Recipe { picks: [], tihai: 0, scale: 0, root: 0 } }
+pub fn Recipe.empty() -> Recipe { Recipe { picks: [], tihai: 0, scale: 0, root: 0, own: .None } }
+
+pub fn Recipe.tuning(r: Recipe) -> Scale {
+    if r.scale == OWN && r.own is .Some(s) { return s.clone() }
+    Scale.builtin(r.scale)
+}
+
+fn Recipe.stamp(r: Recipe, p: Pool) -> u64 {
+    let h: u64 = 1
+    for k in r.picks {
+        h = std.hash.wymix(h ^ k.sample, 0x9e3779b97f4a7c15)
+        h = std.hash.wymix(h ^ k.rhythm, 0x9e3779b97f4a7c15)
+        h = std.hash.wymix(h ^ k.colour, 0x9e3779b97f4a7c15)
+        // A lost sample leaves its layer out.
+        h = std.hash.wymix(h ^ (if k.sample < p.samples.len() { p.samples[k.sample].pcm.len() } else { 0 }), 0x9e3779b97f4a7c15)
+    }
+    for x in [r.tihai, r.scale, r.root] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
+    let t = r.tuning()
+    for c in t.cents { h = std.hash.wymix(h ^ std.f64.to_bits(c), 0x9e3779b97f4a7c15) }
+    std.num.max(1, std.hash.wymix(h ^ std.f64.to_bits(t.period), 0x9e3779b97f4a7c15))
+}
 
 /// A sample for one layer: one from its family that no other layer has, if there is one.
 fn cast_one(p: Pool, layer: u64, taken: Vec<u64>, mut s: u64) -> u64 {
@@ -117,14 +142,18 @@ fn cast_one(p: Pool, layer: u64, taken: Vec<u64>, mut s: u64) -> u64 {
     for i in family { if !taken.contains(i) { fresh.push(i) } }
     if !fresh.is_empty() { return fresh[below(mut s, fresh.len())] }
     if !family.is_empty() { return family[below(mut s, family.len())] }
-    below(mut s, p.samples.len())
+    let any: Vec<u64> = []
+    for i in 0..p.samples.len() { if p.samples[i].open { any.push(i) } }
+    any[below(mut s, any.len())]
 }
 
 /// New samples in every layer that isn't held. Rhythms stay. Fills an empty recipe.
 pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
     let s = seed
-    let out = Recipe { picks: [], tihai: r.tihai, scale: r.scale, root: r.root }
-    if p.samples.is_empty() { return out }
+    let some = false
+    for x in p.samples { if x.open { some = true } }
+    if !some { return r.clone() }
+    let out = Recipe { picks: [], tihai: r.tihai, scale: r.scale, root: r.root, own: r.own.clone() }
     if r.picks.is_empty() { out.tihai = next_seed(mut s) }
     let taken: Vec<u64> = []
     for k in r.picks { if k.held { taken.push(k.sample) } }
@@ -144,7 +173,7 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
 /// New rhythms, slices and notes in every layer that isn't held. Samples stay.
 pub fn Recipe.new_phrase(r: Recipe, seed: u64) -> Recipe {
     let s = seed
-    let out = Recipe { picks: [], tihai: next_seed(mut s), scale: r.scale, root: r.root }
+    let out = Recipe { picks: [], tihai: next_seed(mut s), scale: r.scale, root: r.root, own: r.own.clone() }
     for k in r.picks {
         out.picks.push(if k.held { k } else { Pick { sample: k.sample, rhythm: next_seed(mut s), colour: next_seed(mut s), held: false } })
     }
@@ -306,7 +335,8 @@ fn gap_of(st: u64, from: u64) -> f32 {
 /// Runs on the worker. Layers whose sample is missing are left out. `Studio.dress` adds the chimera and ghost.
 pub fn build(r: Recipe, p: Pool) -> Phrase {
     let out = Phrase.empty()
-    let scale = Scale.builtin(r.scale)
+    out.stamp = r.stamp(p)
+    let scale = r.tuning()
     let sa = sa_hz(r.root)
     let all: Vec<Hit> = []
     // Every layer breaks at the same place, or the phrase would never fall silent.
@@ -316,7 +346,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
     let voices: Vec<Hit> = []
     for l in 0..r.picks.len() {
         let k = r.picks[l]
-        if k.sample >= p.samples.len() { continue }
+        if k.sample >= p.samples.len() || p.samples[k.sample].pcm.is_empty() { continue }
         let info = p.samples[k.sample].info
         let family = info.role.family()
         let s = k.colour
@@ -453,7 +483,7 @@ fn to_same_note(from: f64, to: f64) -> f64 {
 
 /// Adds the two layers that are made and not played from a sample.
 pub fn Studio.dress(st: Studio, mut ph: Phrase, r: Recipe) {
-    let scale = Scale.builtin(r.scale)
+    let scale = r.tuning()
     let sa = sa_hz(r.root)
     // One hit from each layer that sounds.
     let layers: Vec<Hit> = []
@@ -528,13 +558,19 @@ fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, s
 
 // ---- Session ----
 
-/// Everything the main thread edits: the recipe being heard, its history, and the four keep slots.
+/// Everything the worker edits: the recipe being heard, its history, and the four keep slots.
 pub struct Session {
     pool: Pool
     now: Recipe
+    /// `now`, finished. `refresh` brings it up to date.
+    live: Phrase
     past: Vec<Recipe>
     future: Vec<Recipe>
     keeps: Vec<Option<Keep>>
+    /// The last .scl file loaded.
+    own: Option<Scale>
+    /// Recipes from a saved project that still have to be built, last one first. Slot 4 is the live one.
+    saved: Vec<(u64, Recipe)>
     studio: Studio
 }
 
@@ -547,9 +583,13 @@ pub struct Keep {
 const HISTORY: u64 = 64
 
 pub fn Session.new(move pool: Pool) -> Session {
-    let keeps: Vec<Option<Keep>> = []
-    for _ in 0..4u64 { keeps.push(.None) }
-    Session { pool, now: Recipe.empty(), past: [], future: [], keeps, studio: Studio.new() }
+    Session { pool, now: Recipe.empty(), live: Phrase.empty(), past: [], future: [], keeps: no_keeps(), own: .None, saved: [], studio: Studio.new() }
+}
+
+fn no_keeps() -> Vec<Option<Keep>> {
+    let out: Vec<Option<Keep>> = []
+    for _ in 0..4u64 { out.push(.None) }
+    out
 }
 
 fn Session.change(mut s: Session, move r: Recipe) {
@@ -567,7 +607,8 @@ pub fn Session.set_scale(mut s: Session, scale: u64, root: u64) {
     let r = s.now.clone()
     r.scale = scale
     r.root = root
-    s.change(r)
+    if scale == OWN && s.own.is_some() { r.own = s.own.clone() }
+    if r.stamp(s.pool) != s.now.stamp(s.pool) { s.change(r) }
 }
 
 /// Holding is not a step in the history: undo brings back sounds and leaves the checkmarks alone.
@@ -593,17 +634,26 @@ pub fn Session.redo(mut s: Session) -> bool {
 }
 
 /// Slots are 0 to 3 here.
-pub fn Session.keep(mut s: Session, slot: u64) { if slot < 4 { s.keeps[slot] = .Some(Keep { recipe: s.now.clone(), phrase: s.finish() }) } }
+pub fn Session.keep(mut s: Session, slot: u64) {
+    if slot >= 4 { return }
+    s.refresh()
+    s.keeps[slot] = .Some(Keep { recipe: s.now.clone(), phrase: s.live.clone() })
+}
 
-fn Session.finish(s: Session) -> Phrase {
+pub fn Session.forget(mut s: Session, slot: u64) { if slot < 4 { s.keeps[slot] = .None } }
+
+/// Builds the live phrase, unless it is already the one asked for.
+pub fn Session.refresh(mut s: Session) {
+    if s.live.stamp == s.now.stamp(s.pool) { return }
     let ph = build(s.now, s.pool)
     s.studio.dress(mut ph, s.now)
-    ph
+    s.live = ph
 }
 
 /// The live phrase and the four keeps, ready to play. An empty slot plays the live phrase.
-pub fn Session.bank(s: Session) -> Bank {
-    let slots: Vec<Phrase> = [s.finish()]
+pub fn Session.bank(mut s: Session) -> Bank {
+    s.refresh()
+    let slots: Vec<Phrase> = [s.live.clone()]
     let filled: [bool; 5] = [true, false, false, false, false]
     for i in 0..4u64 {
         match s.keeps[i] {
@@ -620,4 +670,131 @@ pub fn Session.bank(s: Session) -> Bank {
 pub struct Bank {
     slots: Vec<Phrase>
     filled: [bool; 5]
+}
+
+// ---- Sounds on demand ----
+
+/// A sample the live recipe plays whose sound isn't here. Decode its file and pass it to `Pool.fill`.
+pub fn Session.missing(s: Session) -> Option<u64> {
+    for k in s.now.picks {
+        if k.sample < s.pool.samples.len() && s.pool.samples[k.sample].pcm.is_empty() && !s.pool.samples[k.sample].lost { return .Some(k.sample) }
+    }
+    .None
+}
+
+/// Lets go of every sound the live recipe doesn't play. Finished phrases have their own copies.
+pub fn Session.trim(mut s: Session) {
+    for i in 0..s.pool.samples.len() {
+        if s.pool.samples[i].path == "" || s.pool.samples[i].pcm.is_empty() { continue }
+        let used = false
+        for k in s.now.picks { if k.sample == i { used = true } }
+        if !used { s.pool.samples[i].pcm = [] }
+    }
+}
+
+// ---- Saving ----
+
+@derive(std.Json)
+struct SavedFile {
+    name: str
+    path: str
+    mtime_ns: u64
+    size: u64
+}
+
+/// What a project file holds. Samples are numbered by their place in `files`.
+@derive(std.Json)
+struct Saved {
+    files: Vec<SavedFile>
+    now: Recipe
+    keeps: Vec<Option<Recipe>>
+    own: Option<Scale>
+}
+
+pub fn Session.save(s: Session) -> str {
+    let numbers: Vec<u64> = []
+    let keeps: Vec<Option<Recipe>> = []
+    let now = renumber(s.now, mut numbers)
+    for i in 0..4u64 { if s.keeps[i] is .Some(k) { keeps.push(.Some(renumber(k.recipe, mut numbers))) } else { keeps.push(.None) } }
+    let files: Vec<SavedFile> = []
+    for i in numbers {
+        let x = s.pool.samples[i]
+        files.push(SavedFile { name: x.name.clone(), path: x.path.clone(), mtime_ns: x.key.mtime_ns, size: x.key.size })
+    }
+    std.json.encode(Saved { files, now, keeps, own: s.own.clone() })
+}
+
+fn renumber(r: Recipe, mut numbers: Vec<u64>) -> Recipe {
+    let out = r.clone()
+    for k in mut out.picks {
+        if !numbers.contains(k.sample) { numbers.push(k.sample) }
+        k.sample = numbers.find_index({ x => x == k.sample }) ?? 0
+    }
+    out
+}
+
+/// Reads what `save` wrote. The samples come without sound: call `next_saved`, fill what is `missing`, then `settle`,
+/// until `next_saved` is false. Anything damaged is refused and changes nothing.
+pub fn Session.restore(mut s: Session, text: str) -> bool {
+    let .Some(d) = (try std.json.decode<Saved>(text)).ok() else { return false }
+    if d.keeps.len() > 4 || !usable(d.now, d.files.len()) { return false }
+    for k in d.keeps { if k is .Some(r) && !usable(r, d.files.len()) { return false } }
+    if d.own is .Some(t) && !t.sound() { return false }
+    let at: Vec<u64> = []
+    for f in d.files {
+        let key = FileKey.of(f.path, f.mtime_ns, f.size)
+        // A saved sample isn't in the open folder until a scan finds it there.
+        let known: Option<u64> = .None
+        for i in 0..s.pool.samples.len() { if s.pool.samples[i].key == key { known = .Some(i) } }
+        match known {
+            .Some(i) => at.push(i)
+            .None => {
+                match s.pool.know(f.name, f.path, key) {
+                    .Some(i) => {
+                        s.pool.samples[i].open = false
+                        at.push(i)
+                    }
+                    .None => {
+                        at.push(s.pool.samples.len())
+                        s.pool.samples.push(Sample {
+                            name: f.name.clone(), path: f.path.clone(), key, pcm: []
+                            info: Analysis { desc: Descriptor {}, role: .Noise, mode: .Whole, onsets: [] }
+                            heard: false, open: false, lost: false
+                        })
+                    }
+                }
+            }
+        }
+    }
+    s.past = []
+    s.future = []
+    s.keeps = no_keeps()
+    s.own = d.own.clone()
+    s.saved = [(4u64, placed(d.now, at))]
+    for i in 0..d.keeps.len() { if d.keeps[i] is .Some(r) { s.saved.push((i, placed(r, at))) } }
+    true
+}
+
+fn usable(r: Recipe, files: u64) -> bool {
+    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 { return false }
+    for k in r.picks { if k.sample >= files { return false } }
+    if r.own is .Some(t) { t.sound() } else { true }
+}
+
+fn placed(r: Recipe, at: Vec<u64>) -> Recipe {
+    let out = r.clone()
+    for k in mut out.picks { k.sample = at[k.sample] }
+    out
+}
+
+/// Makes the next saved recipe the live one, so `missing` asks for its sounds.
+pub fn Session.next_saved(mut s: Session) -> bool {
+    if s.saved.is_empty() { return false }
+    s.now = s.saved[s.saved.len() - 1].1.clone()
+    true
+}
+
+pub fn Session.settle(mut s: Session) {
+    let .Some(x) = (try s.saved.pop()).ok() else { return }
+    s.keep(x.0)
 }
