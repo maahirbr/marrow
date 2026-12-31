@@ -25,3 +25,5 @@ One Blood 0.0.25 engine (`libmarrow_engine.a`) wrapped as CLAP, VST3, and Standa
 ## VERIFY
 - `blood test` passes with 0 failures (once `engine/` is created).
 - CLAP/VST3/Standalone build scripts and offline render checks to be added as v1 lands.
+
+@MISTAKES.md
