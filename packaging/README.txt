@@ -63,5 +63,5 @@ Move Marrow.vst3, Marrow.clap and Marrow.app to the Trash. Delete the two folder
 don't need the patterns and dragged-out files in them any more.
 
 
-Licences of the software Marrow is built with are in Licences.txt.
+Marrow is under the MIT licence. It and the licences of what Marrow is built with are in Licences.txt.
 VST is a registered trademark of Steinberg Media Technologies GmbH.

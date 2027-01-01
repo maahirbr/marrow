@@ -20,7 +20,8 @@ cp packaging/README.txt "$TOP/$OUT/"
 BLOOD="$HOME/.blood/toolchains/v$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' engine/package.blood)" SRC="$HOME/.cache/clap-vst3"
 part() { printf '\n\n======== %s ========\n\n' "$1"; cat "$2"; }
 {
-    echo "Marrow is built with the software below. Each part keeps its own licence."
+    cat LICENSE
+    printf '\n\nMarrow is built with the software below. Each part keeps its own licence.\n'
     part "Blood, its standard library and its audio package" "$BLOOD/LICENSE"
     part "Third parties named by Blood" "$BLOOD/THIRD-PARTY-NOTICES.md"
     part "Unicode data in Blood" "$BLOOD/UNICODE-LICENSE.txt"

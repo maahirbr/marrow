@@ -30,4 +30,4 @@ MARROW_SIGN=- ./build.sh clap    # or app, vst3, all
 
 The engine is written in Blood (`engine/`), the Mac side in Objective-C (`shell/`) and the window is one canvas (`ui/index.html`). [CLAUDE.md](CLAUDE.md) has the map, the decisions and the checks.
 
-Marrow uses [CLAP](https://github.com/free-audio/clap), clap-wrapper and the VST3 SDK, all MIT. VST is a registered trademark of Steinberg Media Technologies GmbH.
+Marrow is under the [MIT licence](LICENSE). It uses [CLAP](https://github.com/free-audio/clap), clap-wrapper and the VST3 SDK, all MIT. VST is a registered trademark of Steinberg Media Technologies GmbH.
