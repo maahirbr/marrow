@@ -115,7 +115,7 @@ int main(void)
 
         /* Nothing loaded: silence, and every button is harmless. */
         mw_core *c = mw_create(on_changed, NULL);
-        for (int w = MW_NEW_PHRASE; w <= MW_CLEAR; w++) mw_do(c, w, 0, 0);
+        for (int w = MW_NEW_PHRASE; w < MW_DOS; w++) mw_do(c, w, 0, 0);
         CHECK(mw_wait(c, 5), "buttons on an empty instance");
         CHECK(level(render(c, 48000, 0.5, 256)) == 0, "an empty instance is silent");
         mw_open(c, @[ [tmp stringByAppendingPathComponent:@"nowhere"] ]);
@@ -136,10 +136,12 @@ int main(void)
         pthread_create(&t, NULL, play, &p);
         for (int i = 0; i < 120; i++) {
             const int what = (int[]){MW_NEW_PHRASE, MW_NEW_SOUNDS, MW_UNDO, MW_KEEP, MW_HOLD, MW_REDO, MW_NEW_PHRASE, MW_FORGET}[i % 8];
+            if (i % 8 == 4) mw_edit_live(c), mw_do(c, MW_TRIM, (uint64_t)(i % 24), (uint64_t)(4 * (512 - i % 30))), mw_do(c, MW_REROLL, (uint64_t)(i % 24), 0);
+            mw_set(c, MW_SWING, (i % 11) / 10.0);
             mw_do(c, what, (uint64_t)(i / 8 % 4), i % 16 < 8);
             mw_set(c, i % MW_SLOT, (i * 37 % 100) / 100.0);
-            mw_set(c, MW_SLOT, i % 5);
-            if (i % 30 == 7) mw_set(c, MW_SCALE, i % 19), mw_tune(c);
+            mw_go(c, i % 5);
+            if (i % 30 == 7) mw_set(c, MW_SCALE, i % 19), mw_set(c, MW_GROOVE, i % 7), mw_tune(c);
             usleep(i % 4 ? 3000 : 120000);
         }
         CHECK(mw_wait(c, 20), "120 presses finish");
@@ -153,9 +155,13 @@ int main(void)
         mw_deactivate(c);
 
         /* The same project in a second instance is the same sound, at any rate, even with a cold cache. */
+        mw_go(c, 0);
         for (int i = 0; i < MW_PARAMS; i++) mw_set(c, i, MW_TABLE[i].def);
-        mw_set(c, MW_SCALE, 14), mw_tune(c);
+        mw_set(c, MW_SCALE, 14), mw_set(c, MW_GROOVE, 3), mw_tune(c);
+        mw_set(c, MW_SIZE, 0.9), mw_set(c, MW_SWING, 0.6);
+        mw_do(c, MW_FORGET, 0, 0);
         mw_do(c, MW_KEEP, 2, 0);
+        mw_set(c, MW_SIZE, MW_TABLE[MW_SIZE].def);
         mw_do(c, MW_NEW_PHRASE, 0, 0);
         mw_set_extra(c, @"palette", @2);
         NSData *saved = mw_save(c);
@@ -166,7 +172,8 @@ int main(void)
             CHECK(mw_load(d, saved) && mw_wait(d, 10), "a saved project loads");
             CHECK([mw_extra(d, @"palette") isEqual:@2], "the palette is saved");
             for (int slot = 0; slot < 4; slot += 3) {
-                mw_set(c, MW_SLOT, slot), mw_set(d, MW_SLOT, slot);
+                mw_go(c, slot), mw_go(d, slot);
+                CHECK(mw_get(d, MW_SIZE) == (slot ? 0.9 : 0.45) && mw_get(d, MW_SWING) == 0.6 && mw_get(d, MW_GROOVE) == 3, "slot %d has its own knobs", slot);
                 NSData *a = render(c, 48000, 4, 512), *b = render(d, 48000, 4, 512);
                 CHECK([a isEqual:b] && level(a) > 0.01, "slot %d sounds the same after loading (%.3f, %.3f)", slot, level(a), level(b));
             }
@@ -174,16 +181,49 @@ int main(void)
             CHECK(fabs(level(render(d, 96000, 2, 64)) / level(render(d, 44100, 2, 2048)) - 1) < 0.05, "other rates and block sizes are as loud");
             mw_destroy(d);
         }
+        mw_go(c, 3);
+        mw_core *k3 = mw_create(NULL, NULL);
+        mw_load(k3, mw_save(c)), mw_wait(k3, 10);
+        CHECK(mw_get(k3, MW_SLOT) == 3 && mw_get(k3, MW_SIZE) == 0.9, "saved while a keep plays");
+        mw_go(k3, 0);
+        CHECK(mw_get(k3, MW_SIZE) == 0.45, "the live knobs are still known");
+        mw_destroy(k3);
         mw_core *e = mw_create(NULL, NULL);
         CHECK(!mw_load(e, [@"{}" dataUsingEncoding:NSUTF8StringEncoding]) && !mw_load(e, [NSData data]) && !mw_load(e, [saved subdataWithRange:NSMakeRange(0, 500)]), "damaged projects are refused");
         NSMutableDictionary *odd = [NSJSONSerialization JSONObjectWithData:saved options:NSJSONReadingMutableContainers error:nil];
         odd[@"session"] = @"{\"files\":[]}", odd[@"knobs"] = @{@"density" : @"x", @"size" : @9e9}, odd[@"extra"] = @{@"folder" : @[ @3 ]};
         CHECK(mw_load(e, [NSJSONSerialization dataWithJSONObject:odd options:0 error:nil]) && mw_wait(e, 5), "odd values don't break it");
+        CHECK(mw_get(e, MW_SWING) == 0 && mw_get(e, MW_GROOVE) == 0, "a knob it doesn't know yet has its default");
         CHECK(mw_get(e, MW_SIZE) == 1 && mw_get(e, MW_DENSITY) == 0.6, "they are put in range");
         mw_destroy(e);
 
+        /* Two keeps opened one after the other: undo brings back the knobs of each, and redo too. */
+        mw_core *two = mw_create(NULL, NULL);
+        mw_load(two, saved), mw_wait(two, 10);
+        for (int k = 0; k < 2; k++) mw_go(two, 0), mw_set(two, MW_DENSITY, k ? 0.6 : 0.9), mw_do(two, MW_KEEP, (uint64_t)k, 0);
+        mw_set(two, MW_DENSITY, 0.3);
+        mw_go(two, 1), mw_edit_live(two), mw_do(two, MW_NEW_PHRASE, 0, 0);
+        mw_go(two, 2), mw_edit_live(two), mw_do(two, MW_NEW_PHRASE, 0, 0), mw_wait(two, 10);
+        const double back[] = {0.6, 0.9, 0.9, 0.3}, on[] = {0.9, 0.9, 0.6, 0.6};
+        for (int k = 0; k < 4; k++) { mw_do(two, MW_UNDO, 0, 0); mw_wait(two, 10); CHECK(mw_get(two, MW_DENSITY) == back[k], "undo %d: %.2f", k, mw_get(two, MW_DENSITY)); }
+        for (int k = 0; k < 4; k++) { mw_do(two, MW_REDO, 0, 0); mw_wait(two, 10); CHECK(mw_get(two, MW_DENSITY) == on[k], "redo %d: %.2f", k, mw_get(two, MW_DENSITY)); }
+
+        /* A keep that is opened while it plays is heard as live within a block of being copied, not at the next bar. */
+        mw_activate(two, 48000);
+        mw_go(two, 1);
+        float ul[256], ur[256];
+        const mw_clock slow = {.playing = true, .bpm = 60};
+        for (int i = 0; i < 4 * 48000 * 5 / 4 / 256; i++) mw_process(two, ul, ur, 256, &slow);
+        CHECK(mw_now(two).slot == 1, "the keep plays");
+        mw_edit_live(two);
+        mw_process(two, ul, ur, 256, &slow);
+        mw_wait(two, 10);
+        for (int i = 0; i < 12; i++) mw_process(two, ul, ur, 256, &slow);
+        CHECK(mw_now(two).slot == 0 && mw_get(two, MW_SLOT) == 0, "and its copy takes over at once");
+        mw_destroy(two);
+
         /* Exports. */
-        mw_set(c, MW_SLOT, 0);
+        mw_go(c, 0);
         NSString *gone_dir = nil;
         for (int kind = MW_WAV; kind <= MW_MIDI; kind++) {
             mw_export(c, kind, 2, 124);

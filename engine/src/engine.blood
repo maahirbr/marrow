@@ -15,6 +15,7 @@ pub struct Params {
     size: f32 = 0.45
     spread: f32 = 0.35
     drift: f32 = 0.2
+    swing: f32 = 0.0
     gain: f32 = 1.0
     fill: bool = true
     /// How much of the chimera is heard.
@@ -23,6 +24,8 @@ pub struct Params {
     ghost_level: f32 = 0.5
     /// 0 for the live phrase, 1 to 4 for a keep. Changes on the next bar line.
     slot: u64 = 0
+    /// Or right now: the keep that plays was just made the live phrase.
+    at_once: bool = false
     playing: bool = true
     /// Used when the host gives no tempo.
     bpm: f64 = 124.0
@@ -119,10 +122,14 @@ pub struct Engine {
     done: f64
     /// The Drift knob as each recent step found it. A hit's time must not move once it is near.
     drifts: [f32; 8]
+    swings: [f32; 8]
     drift_to: i64
     slot: u64
     slot_before: u64
     slot_from: i64
+    /// The knobs of the block before, and those the slot being left plays out with: a keep's own knobs come in with it.
+    last: Params
+    leaving: Params
     /// The ghost: where it is in its loop, how loud, and whose it is.
     ghost_pos: f64
     ghost_gain: f32
@@ -171,10 +178,13 @@ pub fn Engine.new(sr: f64) -> Engine {
         clock: 0.0
         done: -0.01
         drifts: [0.0; 8]
+        swings: [0.0; 8]
         drift_to: 0
         slot: 0
         slot_before: 0
         slot_from: 0
+        last: Params {}
+        leaving: Params {}
         ghost_pos: 0.0
         ghost_gain: 0.0
         ghost_slot: 0
@@ -248,6 +258,8 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
             e.slot = slot_in(bank, p.slot)
             e.slot_before = e.slot
             e.slot_from = floor_i64(start)
+            e.last = p
+            e.leaving = p
             e.drift_to = floor_i64(start) - 3
             if e.ghost_gain == 0.0 { e.ghost_pos = 0.0 }
         }
@@ -297,6 +309,7 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
         }
         from += n
     }
+    e.last = p
 }
 
 /// Straight up to 0.7, then bends so it never reaches 1.
@@ -308,7 +321,8 @@ fn ceiling(x: f32) -> f32 {
 }
 
 /// Adds the ghost to the ducked bus.
-fn Engine.haunt(mut e: Engine, bank: Bank, old: Bank, n: u64, play: bool, p: Params) {
+fn Engine.haunt(mut e: Engine, bank: Bank, old: Bank, n: u64, play: bool, now: Params) {
+    let p = e.knobs_at(floor_i64(e.done), now)
     let slot = slot_in(bank, e.playing())
     if slot != e.ghost_slot && e.ghost_fade <= 0.0 {
         e.ghost_was = e.ghost_slot
@@ -372,16 +386,22 @@ fn wrap(a: i64, n: i64) -> i64 {
 
 /// Starts every hit that is due by `here` and has not been started. Returns how many of the next `n` frames
 /// can be played before another is due.
-fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: Params) -> u64 {
+fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_p: Params) -> u64 {
+    let p = now_p
     let free = n
     // The margin keeps a hit that falls exactly on a frame from slipping to the next one.
     let due = here + 0.000001 * rate
     let want = slot_in(bank, p.slot)
     let now = floor_i64(e.done)
-    if want != e.slot {
+    if want != e.slot && p.at_once {
+        e.slot = want
+        e.slot_before = want
+        e.slot_from = std.num.min(e.slot_from, now - 1)
+    } else if want != e.slot {
         // A second change before the bar line only changes where we are going.
         if now >= e.slot_from {
             e.slot_before = e.slot
+            e.leaving = e.last
             e.slot_from = floor_i64(std.f64.ceil(e.done / 16.0)) * 16
         }
         e.slot = want
@@ -392,12 +412,16 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
     // A hit can be up to one step late, so the step before may still have some to come.
     for s in (now - 1)..(floor_i64(due + n.to_f64() * rate) + 1) {
         let slot = slot_in(bank, if s >= e.slot_from { e.slot } else { e.slot_before })
+        p = e.knobs_at(s, now_p)
         let bar = (s - wrap(s, 16)) / 16
         let st = wrap(s, 16).to_u64()
         if s > e.drift_to {
             e.drifts[wrap(s, 8).to_u64()] = audio.clamp_f32(p.drift, 0.0, 1.0)
+            e.swings[wrap(s, 8).to_u64()] = p.swing
             e.drift_to = s
         }
+        let drift = e.drifts[wrap(s, 8).to_u64()]
+        let swing = e.swings[wrap(s, 8).to_u64()]
         let (answering, landing) = turnaround(bank.slots[slot], bar, st, p)
         // Nothing steps back for a chimera that isn't there.
         let q = if bank.slots[slot].chimera.is_empty() { Params { morph: 0.0, ..p } } else { p }
@@ -405,26 +429,32 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
             for i in bank.slots[slot].first[st]..bank.slots[slot].first[st + 1] {
                 let h = bank.slots[slot].hits[i]
                 if !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
-                let time = s.to_f64() + (h.late * e.drifts[wrap(s, 8).to_u64()]).to_f64()
-                free = std.num.min(free, e.maybe_start(h, slot, time, due, rate, q))
+                let time = s.to_f64() + bank.slots[slot].delay(st, h.late, drift, swing).to_f64()
+                free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, time, due, rate, q))
             }
             for i in 0..bank.slots[slot].chimera.len() {
                 let h = bank.slots[slot].chimera[i]
                 if h.step != st || !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
-                let time = s.to_f64() + (h.late * e.drifts[wrap(s, 8).to_u64()]).to_f64()
-                free = std.num.min(free, e.maybe_start(h, slot, time, due, rate, p))
+                let time = s.to_f64() + bank.slots[slot].delay(st, h.late, drift, swing).to_f64()
+                free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, time, due, rate, p))
             }
         }
         if answering || landing {
             let step = if landing { STEPS } else { st }
             for i in 0..bank.slots[slot].fill.len() {
                 let h = bank.slots[slot].fill[i]
-                if h.step == step { free = std.num.min(free, e.maybe_start(h, slot, s.to_f64(), due, rate, q)) }
+                if h.step == step { free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, s.to_f64() + bank.slots[slot].lag(st, swing).to_f64(), due, rate, q)) }
             }
         }
     }
     e.done = std.num.max(e.done, due)
     free
+}
+
+/// The knobs step `s` is played with.
+fn Engine.knobs_at(e: Engine, s: i64, p: Params) -> Params {
+    if s >= e.slot_from { return p }
+    Params { gain: p.gain, playing: p.playing, bpm: p.bpm, slot: p.slot, stem: p.stem, loop_bars: p.loop_bars, ..e.leaving }
 }
 
 /// Whether a step belongs to the fill, and whether it is the beat the fill lands on.
@@ -461,9 +491,9 @@ fn lands(fill: Vec<Hit>, layer: u32) -> bool {
 }
 
 /// Starts the hit if it is due. If it is still to come, returns the frames until then.
-fn Engine.maybe_start(mut e: Engine, h: Hit, slot: u64, time: f64, due: f64, rate: f64, p: Params) -> u64 {
+fn Engine.maybe_start(mut e: Engine, ph: Phrase, h: Hit, slot: u64, time: f64, due: f64, rate: f64, p: Params) -> u64 {
     if time > due { return std.f64.ceil((time - due) / rate).to_u64() }
-    if time > e.done { e.start(h, slot, rate, p) }
+    if time > e.done { e.start(ph.as_set(h), slot, rate, p) }
     std.u64.MAX
 }
 

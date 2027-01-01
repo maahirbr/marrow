@@ -3,10 +3,11 @@
  *   b, v, e {id, v}       a param's gesture
  *   do {what, a, b}       mw_do
  *   play {v}, bpm {v}     our own transport
- *   menu {id, x, y}       the scale or the root menu, under the word that was pressed
+ *   menu {id, x, y}       the scale, root or groove menu, under the word that was pressed
  *   folder                choose samples
  *   x {id, v}             an export was pressed: id is MW_WAV.., v the bars
  *   pal {v}               the palette
+ *   seen                  the first steps have been read, and never come back
  *   F {v}                 the page wants the keyboard, or is done with it
  *   Z {w, h}              the grip was dragged
  * Class names carry a prefix of their own because every plugin in a host shares one Objective-C namespace. */
@@ -30,6 +31,7 @@
 @property (nonatomic) mw_core *core;
 @property (nonatomic) mw_window_cb cb;
 @property (nonatomic) BOOL ready, waiting; /* for an export */
+@property (nonatomic) BOOL seen;
 @property (nonatomic) uint64_t version;
 @property (nonatomic, copy) NSString *said, *message, *ownScale;
 @property (nonatomic, copy) NSArray<NSURL *> *dragged;
@@ -86,6 +88,8 @@ static NSString *exports(void)
     return [NSSearchPathForDirectoriesInDomains(NSMusicDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"Marrow"];
 }
 
+static NSString *seen_path(void) { return [mw_home() stringByAppendingPathComponent:@"hints-seen"]; }
+
 @implementation MRRW01Window
 
 - (instancetype)initWithCore:(mw_core *)core cb:(const mw_window_cb *)cb size:(NSSize)size
@@ -93,6 +97,7 @@ static NSString *exports(void)
     if (!(self = [super init])) return nil;
     _core = core;
     _cb = *cb;
+    _seen = [NSFileManager.defaultManager fileExistsAtPath:seen_path()];
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     cfg.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     _handler = [[MRRW01Handler alloc] init]; /* the web view keeps it, so it holds us weakly */
@@ -123,10 +128,10 @@ static NSString *exports(void)
 - (void)param:(char)kind id:(int)id value:(double)v
 {
     if (id < 0 || id >= MW_PARAMS) return;
-    if (kind == 'v') {
-        mw_set(_core, id, v);
-        if (id == MW_SCALE || id == MW_ROOT) mw_tune(_core);
-    }
+    if (kind == 'b' && id != MW_SLOT && id != MW_LEVEL) [self editLive];
+    if (kind == 'v' && id == MW_SLOT) mw_go(_core, (int)lround(v));
+    else if (kind == 'v' && mw_tunes(id)) mw_tune_one(_core, id, v);
+    else if (kind == 'v') mw_set(_core, id, v);
     _cb.param(_cb.ctx, kind, id, mw_get(_core, id));
 }
 - (void)set:(int)id to:(double)v
@@ -137,10 +142,23 @@ static NSString *exports(void)
     [self param:'e' id:id value:v];
 }
 
-/* Everything that changes the live phrase also goes back to hearing it. */
+/* A keep never changes. Changing something while one plays makes a copy of it the live phrase first. */
+- (void)editLive
+{
+    const int slot = (int)mw_get(_core, MW_SLOT);
+    if (!slot) return;
+    _cb.param(_cb.ctx, 'b', MW_SLOT, slot);
+    mw_edit_live(_core);
+    _cb.param(_cb.ctx, 'v', MW_SLOT, 0);
+    _cb.param(_cb.ctx, 'e', MW_SLOT, 0);
+    _message = [NSString stringWithFormat:@"Opened in Live. Keep %d stays as it was", slot];
+    _cb.edited(_cb.ctx);
+}
+
 - (void)act:(int)what a:(uint64_t)a b:(uint64_t)b
 {
-    if (what <= MW_REDO || what >= MW_EDIT) [self set:MW_SLOT to:0];
+    if (what == MW_UNDO || what == MW_REDO || what == MW_CLEAR || (what == MW_FORGET && (int)mw_get(_core, MW_SLOT) == (int)a + 1)) [self set:MW_SLOT to:0];
+    else if (what != MW_KEEP && what != MW_FORGET) [self editLive];
     mw_do(_core, what, a, b);
     _cb.edited(_cb.ctx);
 }
@@ -166,7 +184,7 @@ static NSString *exports(void)
         [self param:(char)[t characterAtIndex:0] id:id value:v];
     } else if ([t isEqualToString:@"do"]) {
         const double what = number(m[@"what"]), a = number(m[@"a"]), b = number(m[@"b"]);
-        if (what >= 0 && what <= MW_CLEAR && what != MW_DO_SCALE && a >= 0 && a < 64 && b >= 0 && b < (what == MW_EDIT ? 1 << 17 : 64)) [self act:(int)what a:(uint64_t)a b:(uint64_t)b];
+        if (what >= 0 && what < MW_DOS && what != MW_DO_SCALE && what != MW_DO_GROOVE && what != MW_OPEN_KEEP && a >= 0 && a < 64 && b >= 0 && b < (what == MW_EDIT ? 1 << 18 : 4096)) [self act:(int)what a:(uint64_t)a b:(uint64_t)b];
     } else if ([t isEqualToString:@"play"]) {
         _cb.play(_cb.ctx, v > 0.5);
     } else if ([t isEqualToString:@"bpm"]) {
@@ -182,6 +200,10 @@ static NSString *exports(void)
     } else if ([t isEqualToString:@"pal"]) {
         mw_set_extra(_core, @"palette", @((int)v));
         _cb.edited(_cb.ctx);
+    } else if ([t isEqualToString:@"seen"]) {
+        _seen = YES;
+        [NSFileManager.defaultManager createDirectoryAtPath:mw_home() withIntermediateDirectories:YES attributes:nil error:nil];
+        [NSData.data writeToFile:seen_path() atomically:YES];
     } else if ([t isEqualToString:@"F"]) {
         _web.wantKeys = v > 0.5;
     } else if ([t isEqualToString:@"Z"]) {
@@ -194,7 +216,7 @@ static NSString *exports(void)
 
 - (NSMenu *)menuFor:(int)id
 {
-    if (id != MW_SCALE && id != MW_ROOT) return nil;
+    if (!mw_tunes(id)) return nil;
     NSMenu *menu = [[NSMenu alloc] init];
     menu.autoenablesItems = NO;
     const int now = (int)mw_get(_core, id);
@@ -230,8 +252,8 @@ static NSString *exports(void)
 - (void)picked:(NSMenuItem *)it
 {
     if (!_core) return;
-    [self set:MW_SLOT to:0];
-    [self set:(int)it.tag / 100 to:it.tag % 100];
+    const int id = (int)it.tag / 100;
+    for (const char *k = "bve"; *k; k++) [self param:*k id:id value:it.tag % 100];
 }
 - (void)loadScale:(id)sender { (void)sender; [self choose:YES]; }
 
@@ -346,11 +368,18 @@ static NSString *exports(void)
         mw_text(_core, i, mw_get(_core, i), text, sizeof text);
         [texts addObject:@(text)];
     }
+    NSMutableArray *kept = [NSMutableArray array];
+    for (int i = 0; i < 5; i++) {
+        double v[16];
+        NSMutableArray *k = [NSMutableArray array];
+        for (int n = mw_slot_knobs(_core, i, v), j = 0; j < n; j++) [k addObject:@(v[j])];
+        [kept addObject:k];
+    }
     NSString *note = mw_message(_core) ?: _message ?: @"";
     _message = nil;
     id pal = mw_extra(_core, @"palette");
     NSDictionary *d = @{
-        @"p" : p, @"defs" : defs, @"texts" : texts, @"pos" : @(isfinite(s.position) ? s.position : -1), @"slot" : @(s.slot),
+        @"p" : p, @"k" : kept, @"seen" : @(_seen), @"defs" : defs, @"texts" : texts, @"pos" : @(isfinite(s.position) ? s.position : -1), @"slot" : @(s.slot),
         @"bpm" : @(isfinite(t.bpm) ? t.bpm : 120), @"app" : @(t.app), @"host" : @(t.host), @"play" : @(t.play), @"scan" : @(s.scanned), @"of" : @(s.to_scan),
         @"fail" : @(s.failed), @"exp" : @(_waiting), @"pal" : [pal isKindOfClass:NSNumber.class] ? pal : @0, @"msg" : note,
     };

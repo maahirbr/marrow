@@ -115,7 +115,6 @@ pub fn midi(ph: Phrase, names: Vec<str>, p: Params, bars: u64, bpm: f64) -> Vec<
 fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
     let out: Vec<Note> = []
     let end = p.loop_bars.to_u64() * STEPS * TICKS
-    let drift = audio.clamp_f32(p.drift, 0.0, 1.0)
     for bar in 0..p.loop_bars {
         for st in 0..STEPS {
             let (answering, landing) = turnaround(ph, bar, st, p)
@@ -123,16 +122,16 @@ fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
             if !answering {
                 for i in ph.first[st]..ph.first[st + 1] {
                     let h = ph.hits[i]
-                    if h.layer == layer && plays(ph, h, i, bar, landing, p) { out.push(note_of(h, at, drift, p)) }
+                    if h.layer == layer && plays(ph, h, i, bar, landing, p) { out.push(note_of(ph, h, at, st, p)) }
                 }
                 for i in 0..ph.chimera.len() {
                     let h = ph.chimera[i]
-                    if h.layer == layer && h.step == st && plays(ph, h, i, bar, landing, p) { out.push(note_of(h, at, drift, p)) }
+                    if h.layer == layer && h.step == st && plays(ph, h, i, bar, landing, p) { out.push(note_of(ph, h, at, st, p)) }
                 }
             }
             if answering || landing {
                 let step = if landing { STEPS } else { st }
-                for h in ph.fill { if h.layer == layer && h.step == step { out.push(note_of(h, at, 0.0, p)) } }
+                for h in ph.fill { if h.layer == layer && h.step == step { out.push(note_of(ph, Hit { late: 0.0, ..h }, at, st, p)) } }
             }
         }
     }
@@ -143,8 +142,9 @@ fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
     out
 }
 
-fn note_of(h: Hit, at: u64, drift: f32, p: Params) -> Note {
-    let on = at + (h.late * drift * TICKS.to_f32()).to_u64()
+fn note_of(ph: Phrase, hit: Hit, at: u64, st: u64, p: Params) -> Note {
+    let h = ph.as_set(hit)
+    let on = at + (ph.delay(st, h.late, audio.clamp_f32(p.drift, 0.0, 1.0), p.swing) * TICKS.to_f32() + 0.001).to_u64()
     let ratio = h.ratios[pitch_at(p)]
     // A short sample ends before its hit does.
     let lasts = (h.frames.to_f64() / ratio.to_f64() / RATE * p.bpm / 60.0 * PPQ.to_f64()).to_u64()

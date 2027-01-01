@@ -19,7 +19,13 @@ const mw_param MW_TABLE[MW_PARAMS] = {
     [MW_SLOT] = {"slot", "Phrase", 4, 0, true},
     [MW_SCALE] = {"scale", "Scale", 19, 1, true},
     [MW_ROOT] = {"root", "Key", 11, 2, true},
+    [MW_SWING] = {"swing", "Swing", 1, 0, false},
+    [MW_GROOVE] = {"groove", "Groove", 6, 0, true},
 };
+/* The knobs a keep remembers. */
+static const int KEPT[] = {MW_DENSITY, MW_BREAK, MW_SIZE, MW_PITCH, MW_MORPH, MW_DRIFT, MW_GHOST_LEVEL, MW_GHOST, MW_FILL, MW_SWING};
+enum { KNOBS = sizeof KEPT / sizeof *KEPT };
+typedef struct { _Atomic double v[KNOBS]; _Atomic bool set; } knob_set;
 enum { OWN_SCALE = 19, SCALES = 19, FIRST_LOOK = 48, LONG_LOOK = 2000 };
 NSString *const MWFolder = @"folder";
 /* What the first version's projects call a knob that has another name now. */
@@ -39,12 +45,16 @@ struct mw_core {
     void (*changed)(void *);
     void *ctx;
     _Atomic double param[MW_PARAMS];
+    knob_set kept[5];         /* of the live phrase while a keep's are in use, and of the four keeps */
+    _Atomic int using;        /* whose knobs `param` has: 0 for the live phrase */
+    _Atomic bool going, again; /* someone is changing `using`; the slot changed since */
+    _Atomic uint64_t opening;  /* slot + 8 * a number: this keep plays on until the live phrase is its copy */
 
     /* The phrase swap: the protocol of spikes/dsp/native/swap_stress.c, with handles in place of pointers. */
     _Atomic uint64_t active, pinned[2];
     struct {
         uint64_t engine, cur, old;
-        int ix;
+        int ix, hold; /* the keep that plays on, see `opening` */
     } rt; /* the audio thread's, or the main thread's while audio is stopped */
 
     /* Written by the audio thread for the window. */
@@ -77,19 +87,21 @@ struct mw_core {
     bool gone;     /* a phrase misses a file */
     CFStringRef export_dir; /* the last export's */
     bool stale;    /* the live phrase has to be built */
+    uint64_t opened; /* the last `opening` that was done */
+    CFMutableDictionaryRef sets; /* the live knobs as they were left at each `marrow_opened` */
     int analysed;  /* since the cache was saved */
 };
 
 /* ---------------------------------------------------------------- the worker's tools */
 
-static NSString *home(void)
+NSString *mw_home(void)
 {
     const char *at = getenv("MARROW_HOME"); /* tests never touch the real one */
     if (at) return @(at);
     NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
     return [support stringByAppendingPathComponent:@"Marrow"];
 }
-static NSString *cache_path(void) { return [home() stringByAppendingPathComponent:@"analysis.cache"]; }
+static NSString *cache_path(void) { return [mw_home() stringByAppendingPathComponent:@"analysis.cache"]; }
 
 #define BYTES(d) (const uint8_t *)(d).bytes, (size_t)(d).length
 static NSData *utf8(NSString *s) { return [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES]; }
@@ -198,10 +210,65 @@ static void rebuild(mw_core *c)
 static void follow_scale(mw_core *c)
 {
     const uint32_t at = marrow_scale(c->s);
-    if ((int)mw_get(c, MW_SCALE) == (int)(at / 16) && (int)mw_get(c, MW_ROOT) == (int)(at % 16)) return;
-    mw_set(c, MW_SCALE, at / 16);
-    mw_set(c, MW_ROOT, at % 16);
+    const int ids[] = {MW_SCALE, MW_ROOT, MW_GROOVE}, now[] = {(int)(at / 16 % 64), (int)(at % 16), (int)(at / 1024)};
+    bool moved = false;
+    for (int i = 0; i < 3; i++) moved |= (int)mw_get(c, ids[i]) != now[i];
+    if (!moved) return;
+    for (int i = 0; i < 3; i++) mw_set(c, ids[i], now[i]);
     if (c->changed) c->changed(c->ctx);
+}
+
+static void store(mw_core *c, knob_set *to)
+{
+    for (int i = 0; i < KNOBS; i++) atomic_store(&to->v[i], mw_get(c, KEPT[i]));
+    atomic_store(&to->set, true);
+}
+static void use(mw_core *c, const knob_set *from) { for (int i = 0; i < KNOBS; i++) mw_set(c, KEPT[i], atomic_load(&from->v[i])); }
+
+/* Brings the knobs of the slot that was last gone to. Whoever finds someone else at it, maybe on the audio thread, leaves
+ * the work to them, so nobody waits. */
+static void settle_knobs(mw_core *c)
+{
+    while (atomic_load(&c->again) && !atomic_exchange(&c->going, true)) {
+        atomic_store(&c->again, false);
+        const int slot = (int)mw_get(c, MW_SLOT), to = slot && atomic_load(&c->kept[slot].set) ? slot : 0, from = atomic_exchange(&c->using, to);
+        if (to != from) {
+            if (from == 0) store(c, &c->kept[0]);
+            use(c, &c->kept[to]);
+        }
+        atomic_store(&c->going, false);
+        if (to != from && c->changed) c->changed(c->ctx);
+    }
+}
+/* Not on the audio thread, which holds it for a microsecond at most. */
+static void knobs_mine(mw_core *c) { while (atomic_exchange(&c->going, true)) sched_yield(); }
+static void knobs_free(mw_core *c)
+{
+    atomic_store(&c->going, false);
+    settle_knobs(c);
+}
+static NSArray *live_knobs(mw_core *c)
+{
+    const bool away = atomic_load(&c->using) != 0;
+    NSMutableArray *out = [NSMutableArray array];
+    for (int i = 0; i < KNOBS; i++) [out addObject:@(away ? atomic_load(&c->kept[0].v[i]) : mw_get(c, KEPT[i]))];
+    return out;
+}
+
+/* An undo or a redo went past the opening of a keep: the live knobs are put away, and the ones from then come back. */
+static void trade_knobs(mw_core *c, uint64_t was, uint64_t now)
+{
+    NSMutableDictionary *sets = (__bridge NSMutableDictionary *)c->sets;
+    knobs_mine(c);
+    sets[@(was)] = live_knobs(c);
+    NSArray *then = sets[@(now)];
+    const bool away = atomic_load(&c->using) != 0;
+    for (int i = 0; then && i < KNOBS; i++) {
+        if (away) atomic_store(&c->kept[0].v[i], [then[(NSUInteger)i] doubleValue]);
+        else mw_set(c, KEPT[i], [then[(NSUInteger)i] doubleValue]);
+    }
+    knobs_free(c);
+    if (then && !away && c->changed) c->changed(c->ctx);
 }
 
 /* Builds what a saved project, or files that came back, left to be built. */
@@ -221,7 +288,7 @@ static void save_cache(mw_core *c)
 {
     if (!c->analysed) return;
     c->analysed = 0;
-    [[NSFileManager defaultManager] createDirectoryAtPath:home() withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSFileManager defaultManager] createDirectoryAtPath:mw_home() withIntermediateDirectories:YES attributes:nil error:nil];
     marrow_save_cache(c->s, BYTES(utf8(cache_path())));
 }
 
@@ -294,7 +361,7 @@ static void job_scan(mw_core *c, uint64_t scan)
     if (c->fresh && (done || atomic_load(&c->scanned) >= (c->gone ? LONG_LOOK : FIRST_LOOK))) {
         c->fresh = c->gone = false;
         if (marrow_do(c->s, MW_NEW_SOUNDS, dice(), 0)) {
-            mw_set(c, MW_SLOT, 0);
+            mw_go(c, 0);
             c->stale = true;
         } else {
             say(c, @"nothing usable in those files");
@@ -354,7 +421,7 @@ static marrow_Knobs knobs(const mw_core *c)
 #define K(id) (float)atomic_load_explicit(&c->param[id], memory_order_relaxed)
     return (marrow_Knobs){
         .density = K(MW_DENSITY), .gap = K(MW_BREAK), .size = K(MW_SIZE), .spread = K(MW_PITCH), .morph = K(MW_MORPH),
-        .drift = K(MW_DRIFT), .ghost_level = K(MW_GHOST_LEVEL), .gain = 2 * K(MW_LEVEL),
+        .drift = K(MW_DRIFT), .ghost_level = K(MW_GHOST_LEVEL), .swing = K(MW_SWING), .gain = 2 * K(MW_LEVEL),
         .ghost = K(MW_GHOST) >= 0.5f, .fill = K(MW_FILL) >= 0.5f, .slot = (uint32_t)(K(MW_SLOT) + 0.5f),
     };
 #undef K
@@ -405,7 +472,8 @@ static void *work(void *arg)
     marrow_rt_thread_enter();
     @autoreleasepool {
         c->s = marrow_new(BYTES(utf8(cache_path())));
-        marrow_do(c->s, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_ROOT)); /* the two always agree */
+        marrow_do(c->s, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_ROOT)); /* they always agree */
+        marrow_do(c->s, MW_DO_GROOVE, (uint64_t)mw_get(c, MW_GROOVE), 0);
         show(c);
     }
     int done = 0; /* jobs taken whose result can't be heard yet */
@@ -451,11 +519,18 @@ static void *work(void *arg)
                 if (what == MW_CLEAR) c->cut = atomic_load(&c->to_scan) > 0, stop_scan(c);
                 if (what == JOB_OPEN) job_open(c, j.thing, j.a != 0);
                 else if (what == JOB_LOAD) job_load(c, j.thing);
-                else if (marrow_do(c->s, (uint32_t)what, j.a, j.b)) {
-                    if (what == MW_HOLD) show(c);
-                    else c->stale = true;
+                else {
+                    const uint64_t was = marrow_opened(c->s);
+                    const uint32_t did = marrow_do(c->s, (uint32_t)what, j.a, j.b);
+                    const uint64_t now = marrow_opened(c->s);
+                    if (what == MW_OPEN_KEEP) c->opened = j.b;
+                    if (now != was && what == MW_OPEN_KEEP) ((__bridge NSMutableDictionary *)c->sets)[@(was)] = j.thing;
+                    else if (now != was) trade_knobs(c, was, now);
+                    if (did && what == MW_HOLD) show(c);
+                    else if (did) c->stale = true;
                 }
-                if (what == MW_UNDO || what == MW_REDO) follow_scale(c);
+                /* After all but a plain mw_tune, whose next one may already be on its way with newer knobs. */
+                if (what == MW_UNDO || what == MW_REDO || what == MW_OPEN_KEEP || [j.thing isEqual:@YES]) follow_scale(c);
                 if (what == MW_UNDO || what == MW_REDO || what == MW_CLEAR) follow_clear(c, had || what == MW_CLEAR);
             }
             /* Ten presses in a row build one phrase, the last. */
@@ -464,6 +539,10 @@ static void *work(void *arg)
             for (MRRW01Job *k in jobs) more |= k.what != JOB_SCAN;
             pthread_mutex_unlock(&c->lock);
             if (c->stale && !more) rebuild(c);
+            if (!c->stale && c->opened) {
+                atomic_compare_exchange_strong(&c->opening, &c->opened, 0);
+                c->opened = 0;
+            }
         }
     }
     @autoreleasepool {
@@ -488,6 +567,7 @@ mw_core *mw_create(void (*changed)(void *), void *ctx)
     atomic_store(&c->bpm, 120);
     c->jobs = (CFMutableArrayRef)CFBridgingRetain([NSMutableArray array]);
     c->extra = (CFMutableDictionaryRef)CFBridgingRetain([NSMutableDictionary dictionary]);
+    c->sets = (CFMutableDictionaryRef)CFBridgingRetain([NSMutableDictionary dictionary]);
     pthread_mutex_init(&c->lock, NULL);
     pthread_cond_init(&c->wake, NULL);
     pthread_cond_init(&c->idle, NULL);
@@ -498,7 +578,7 @@ mw_core *mw_create(void (*changed)(void *), void *ctx)
     const bool ok = pthread_create(&c->worker, &attr, work, c) == 0;
     pthread_attr_destroy(&attr);
     if (!ok) {
-        CFRelease(c->jobs), CFRelease(c->extra);
+        CFRelease(c->jobs), CFRelease(c->extra), CFRelease(c->sets);
         free(c);
         return NULL;
     }
@@ -517,7 +597,7 @@ void mw_destroy(mw_core *c)
     const uint64_t last = atomic_exchange(&c->active, 0);
     if (last) c->retired[c->retirees++] = last;
     sweep(c);
-    CFTypeRef held[] = {c->jobs, c->view, c->message, c->session, c->exported, c->extra, c->files, c->cleared};
+    CFTypeRef held[] = {c->jobs, c->view, c->message, c->session, c->exported, c->extra, c->files, c->cleared, c->sets};
     for (size_t i = 0; i < sizeof held / sizeof *held; i++) if (held[i]) CFRelease(held[i]);
     pthread_mutex_destroy(&c->lock);
     pthread_cond_destroy(&c->wake);
@@ -537,7 +617,7 @@ void mw_deactivate(mw_core *c)
 {
     if (c->rt.engine) marrow_engine_free(c->rt.engine);
     c->rt.engine = c->rt.cur = c->rt.old = 0;
-    c->rt.ix = 0;
+    c->rt.ix = c->rt.hold = 0;
     atomic_store(&c->pinned[0], 0);
     atomic_store(&c->pinned[1], 0);
     atomic_store(&c->position, -1);
@@ -552,21 +632,72 @@ void mw_set(mw_core *c, int id, double v)
     atomic_store_explicit(&c->param[id], MW_TABLE[id].stepped ? round(v) : v, memory_order_relaxed);
 }
 
-void mw_tune(mw_core *c) { push(c, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_ROOT), nil); }
+bool mw_tunes(int id) { return id == MW_SCALE || id == MW_ROOT || id == MW_GROOVE; }
+void mw_tune(mw_core *c)
+{
+    push(c, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_ROOT), nil);
+    push(c, MW_DO_GROOVE, (uint64_t)mw_get(c, MW_GROOVE), 0, nil);
+}
+void mw_tune_one(mw_core *c, int id, double v)
+{
+    mw_set(c, id, v);
+    const uint64_t to = (uint64_t)mw_get(c, id);
+    if (id == MW_GROOVE) push(c, MW_DO_GROOVE, to, 0, @YES);
+    else push(c, MW_DO_SCALE, id == MW_SCALE ? to : 31, id == MW_ROOT ? to : 15, @YES);
+}
+
+void mw_go(mw_core *c, int slot)
+{
+    if (slot < 0 || slot > 4) return;
+    /* The slot first. The engine holds on to the knobs of the block before until the bar line. */
+    mw_set(c, MW_SLOT, slot);
+    atomic_store(&c->again, true);
+    settle_knobs(c);
+}
+
+bool mw_edit_live(mw_core *c)
+{
+    static _Atomic uint64_t count;
+    knobs_mine(c);
+    const int slot = (int)mw_get(c, MW_SLOT);
+    if (slot) {
+        const uint64_t mark = (atomic_fetch_add(&count, 1) + 1) * 8 + (uint64_t)slot;
+        NSArray *before = live_knobs(c);
+        atomic_store(&c->using, 0);
+        atomic_store(&c->opening, mark);
+        atomic_store(&c->param[MW_SLOT], 0);
+        push(c, MW_OPEN_KEEP, (uint64_t)slot - 1, mark, before);
+    }
+    knobs_free(c);
+    return slot != 0;
+}
+
+int mw_slot_knobs(mw_core *c, int slot, double out[16])
+{
+    _Static_assert(KNOBS <= 16, "room");
+    if (slot < 0 || slot > 4) return 0;
+    const bool now = atomic_load(&c->using) == slot;
+    if (!now && !atomic_load(&c->kept[slot].set)) return 0;
+    for (int i = 0; i < KNOBS; i++) out[i] = now && slot == 0 ? mw_get(c, KEPT[i]) : atomic_load(&c->kept[slot].v[i]);
+    return KNOBS;
+}
 
 void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
 {
     static const char *const NOTES[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-    static NSArray<NSString *> *scales;
+    static NSArray<NSString *> *scales, *grooves;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         uint8_t names[1024];
         const uint64_t n = marrow_scales(names, sizeof names);
         scales = [[[NSString alloc] initWithBytes:names length:MIN(n, sizeof names) encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"];
+        const uint64_t g = marrow_grooves(names, sizeof names);
+        grooves = [[[NSString alloc] initWithBytes:names length:MIN(g, sizeof names) encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"];
     });
     const int n = (int)lround(v);
     if (id == MW_SCALE && n == OWN_SCALE) snprintf(out, cap, "Own scale");
     else if (id == MW_SCALE) snprintf(out, cap, "%s", n >= 0 && n < SCALES && n < (int)scales.count ? scales[(NSUInteger)n].UTF8String : "");
+    else if (id == MW_GROOVE) snprintf(out, cap, "%s", n >= 0 && n < (int)grooves.count ? grooves[(NSUInteger)n].UTF8String : "");
     else if (id == MW_ROOT) snprintf(out, cap, "%s", NOTES[((n % 12) + 12) % 12]);
     else if (id == MW_SLOT) n ? snprintf(out, cap, "Keep %d", n) : snprintf(out, cap, "Live");
     else if (id == MW_GHOST || id == MW_FILL) snprintf(out, cap, n ? "On" : "Off");
@@ -577,8 +708,10 @@ void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
 
 void mw_do(mw_core *c, int what, uint64_t a, uint64_t b)
 {
-    if (what < MW_NEW_PHRASE || what > MW_CLEAR) return;
-    push(c, what, what == MW_NEW_PHRASE || what == MW_NEW_SOUNDS ? dice() : a, b, nil);
+    if (what < MW_NEW_PHRASE || what >= MW_DOS) return;
+    if (what == MW_KEEP && a < 4) store(c, &c->kept[a + 1]);
+    if (what == MW_FORGET && a < 4) atomic_store(&c->kept[a + 1].set, false);
+    push(c, what, what == MW_NEW_PHRASE || what == MW_NEW_SOUNDS ? dice() : a, what == MW_REROLL ? dice() : b, nil);
 }
 
 void mw_open(mw_core *c, NSArray<NSString *> *paths) { if (paths.count) push(c, JOB_OPEN, 0, 0, [paths copy]); }
@@ -615,8 +748,15 @@ NSData *mw_save(mw_core *c)
     mw_wait(c, 5);
     NSMutableDictionary *knobs = [NSMutableDictionary dictionary];
     for (int i = 0; i < MW_PARAMS; i++) knobs[@(MW_TABLE[i].key)] = @(mw_get(c, i));
+    NSMutableArray *kept = [NSMutableArray array];
+    for (int s = 0; s < 5; s++) {
+        double v[16];
+        NSMutableArray *k = [NSMutableArray array];
+        for (int i = 0, n = mw_slot_knobs(c, s, v); i < n; i++) [k addObject:@(v[i])];
+        [kept addObject:k];
+    }
     pthread_mutex_lock(&c->lock);
-    NSMutableDictionary *d = [@{@"marrow" : @1, @"knobs" : knobs, @"extra" : [(__bridge NSDictionary *)c->extra copy]} mutableCopy];
+    NSMutableDictionary *d = [@{@"kept" : kept, @"marrow" : @1, @"knobs" : knobs, @"extra" : [(__bridge NSDictionary *)c->extra copy]} mutableCopy];
     if (c->session) d[@"session"] = [[NSString alloc] initWithData:(__bridge NSData *)c->session encoding:NSUTF8StringEncoding];
     pthread_mutex_unlock(&c->lock);
     return [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingSortedKeys error:nil];
@@ -628,11 +768,23 @@ bool mw_load(mw_core *c, NSData *data)
     if (![d isKindOfClass:NSDictionary.class] || ![d[@"marrow"] isKindOfClass:NSNumber.class]) return false;
     NSDictionary *knobs = d[@"knobs"], *extra = d[@"extra"];
     NSString *session = d[@"session"];
+    knobs_mine(c);
     for (int i = 0; i < MW_PARAMS; i++) {
         id v = [knobs isKindOfClass:NSDictionary.class] ? knobs[@(MW_TABLE[i].key)] ?: (old_key(i) ? knobs[old_key(i)] : nil) : nil;
         /* A knob the project doesn't know yet gets its default. */
         mw_set(c, i, [v isKindOfClass:NSNumber.class] ? [v doubleValue] : MW_TABLE[i].def);
     }
+    NSArray *kept = [d[@"kept"] isKindOfClass:NSArray.class] ? d[@"kept"] : @[];
+    for (NSUInteger s = 0; s < 5; s++) {
+        NSArray *k = s < kept.count && [kept[s] isKindOfClass:NSArray.class] ? kept[s] : @[];
+        bool whole = k.count >= KNOBS;
+        for (NSUInteger i = 0; whole && i < KNOBS; i++) whole = [k[i] isKindOfClass:NSNumber.class] && isfinite([k[i] doubleValue]);
+        for (NSUInteger i = 0; whole && i < KNOBS; i++) atomic_store(&c->kept[s].v[i], [k[i] doubleValue]);
+        atomic_store(&c->kept[s].set, whole);
+    }
+    const int slot = (int)mw_get(c, MW_SLOT);
+    atomic_store(&c->using, atomic_load(&c->kept[0].set) && atomic_load(&c->kept[slot].set) ? slot : 0);
+    knobs_free(c);
     if (![extra isKindOfClass:NSDictionary.class]) extra = @{};
     pthread_mutex_lock(&c->lock);
     [(__bridge NSMutableDictionary *)c->extra setDictionary:extra];
@@ -696,6 +848,8 @@ void mw_process(mw_core *c, float *l, float *r, uint32_t frames, const mw_clock 
 {
     if (!frames) return;
     bool adopt = false;
+    /* Before the bank: once `opening` is over, the newest bank has the copy. */
+    const int want = (int)atomic_load(&c->param[MW_SLOT]), opening = (int)(atomic_load(&c->opening) % 8);
     if (!c->rt.old && atomic_load_explicit(&c->active, memory_order_acquire) != c->rt.cur) {
         const int slot = c->rt.ix ^ 1;
         uint64_t got = 0;
@@ -716,6 +870,9 @@ void mw_process(mw_core *c, float *l, float *r, uint32_t frames, const mw_clock 
     atomic_store_explicit(&c->bpm, clock->bpm, memory_order_relaxed);
     if (c->rt.cur && c->rt.engine) {
         marrow_Knobs k = knobs(c);
+        if (want || opening) c->rt.hold = want ? 0 : opening;
+        else if (c->rt.hold && atomic_load(&c->active) == c->rt.cur) c->rt.hold = 0, k.at_once = true;
+        k.slot = (uint32_t)(c->rt.hold ? c->rt.hold : want);
         k.playing = clock->playing;
         k.synced = clock->synced;
         k.bpm = clock->bpm;

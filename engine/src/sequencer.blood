@@ -16,6 +16,8 @@ pub const SPREADS: u64 = 5
 pub const CHIMERA: u32 = 24
 /// Longest piece of a sample one hit can hold: 6 s.
 const MAX_CUT: u64 = 288000
+/// How far a hit runs on by chance: 2 s.
+const TAKE: u64 = 96000
 
 @derive(Copy, Eq)
 pub enum Fx { None, Reverse, Stutter, Freeze, Comb, Delay, Buzz, TapeStop }
@@ -31,6 +33,13 @@ pub struct Pick {
     held: bool
     /// Taken out by hand: the layer is silent until new sounds fill it.
     off: bool = false
+    /// Set for this sample by hand: decibels, semitones, -100 (left) to 100 (right), and per cent of its usual length.
+    level: i64 = 0
+    shift: i64 = 0
+    pan: i64 = 0
+    size: i64 = 100
+    /// Some of its hits play on past their slice. Not in phrases from before there was such a thing.
+    takes: bool = false
 }
 
 /// One step the user changed by hand.
@@ -45,6 +54,8 @@ pub struct Edit {
     fx: i64
     /// The note of the scale it is put on, or -1 for the one it has.
     note: i64
+    /// How many steps it lasts, or 0 for the length it has.
+    len: i64 = 0
 }
 
 @derive(std.Json)
@@ -58,6 +69,9 @@ pub struct Recipe {
     /// From a .scl file. The recipe has its own copy, so loading another file doesn't change it.
     own: Option<Scale>
     edits: Vec<Edit> = []
+    groove: u64 = 0
+    /// Which opened keep it goes back to, 0 for none. Only undo asks.
+    opened: u64 = 0
 }
 
 /// One hit.
@@ -88,6 +102,9 @@ pub struct Hit {
     /// The sound's own pitch before any shift, 0 when it has none.
     hz: f32
     comb_hz: f32
+    /// Its note, or its length, was set by hand.
+    pinned: bool = false
+    sized: bool = false
 }
 
 pub struct Phrase {
@@ -107,12 +124,15 @@ pub struct Phrase {
     seed: u64
     /// Interleaved stereo at 48 kHz.
     pcm: Vec<f32>
+    triplets: bool
+    /// What is set for each sample, used as its hits start. Not part of the stamp: a new one needs no new sounds.
+    trims: [Trim; 25]
     /// The bed: a stereo loop at 48 kHz, `GHOST_FRAMES` long or empty.
     ghost: Vec<f32>
 }
 
 pub fn Phrase.empty() -> Phrase {
-    Phrase { stamp: 0, hits: [], first: Vec.filled(STEPS + 1, 0), fill: [], fill_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], ghost: [] }
+    Phrase { stamp: 0, hits: [], first: Vec.filled(STEPS + 1, 0), fill: [], fill_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], triplets: false, trims: [Trim {}; 25], ghost: [] }
 }
 
 fn below(mut s: u64, n: u64) -> u64 { std.num.min((audio.rng_u01(mut s).to_f64() * n.to_f64()).to_u64(), n - 1) }
@@ -143,12 +163,12 @@ fn Recipe.stamp(r: Recipe, p: Pool) -> u64 {
         h = std.hash.wymix(h ^ k.sample, 0x9e3779b97f4a7c15)
         h = std.hash.wymix(h ^ k.rhythm, 0x9e3779b97f4a7c15)
         h = std.hash.wymix(h ^ k.colour, 0x9e3779b97f4a7c15)
-        h = std.hash.wymix(h ^ (if k.off { 1 } else { 0 }), 0x9e3779b97f4a7c15)
+        h = std.hash.wymix(h ^ ((if k.off { 1 } else { 0 }) + (if k.takes { 2 } else { 0 })), 0x9e3779b97f4a7c15)
         // A lost sample leaves its layer out.
         h = std.hash.wymix(h ^ (if k.sample < p.samples.len() { p.samples[k.sample].pcm.len() } else { 0 }), 0x9e3779b97f4a7c15)
     }
-    for x in [r.fill, r.scale, r.root] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
-    for e in r.edits { for x in [e.layer, e.step, if e.on { 1 } else { 0 }, if e.sure { 1 } else { 0 }, (e.fx + 1).to_u64(), (e.note + 1).to_u64()] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } }
+    for x in [r.fill, r.scale, r.root, r.groove] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
+    for e in r.edits { for x in [e.layer, e.step, if e.on { 1 } else { 0 }, if e.sure { 1 } else { 0 }, (e.fx + 1).to_u64(), (e.note + 1).to_u64(), e.len.to_u64()] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } }
     let t = r.tuning()
     for c in t.cents { h = std.hash.wymix(h ^ std.f64.to_bits(c), 0x9e3779b97f4a7c15) }
     std.num.max(1, std.hash.wymix(h ^ std.f64.to_bits(t.period), 0x9e3779b97f4a7c15))
@@ -172,7 +192,7 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
     let some = false
     for x in p.samples { if x.open { some = true } }
     if !some { return r.clone() }
-    let out = Recipe { picks: [], fill: r.fill, scale: r.scale, root: r.root, own: r.own.clone(), edits: r.edits.clone() }
+    let out = Recipe { picks: [], fill: r.fill, scale: r.scale, root: r.root, own: r.own.clone(), edits: r.edits.clone(), groove: r.groove, opened: r.opened }
     if r.picks.is_empty() { out.fill = next_seed(mut s) }
     let taken: Vec<u64> = []
     for k in r.picks { if k.held { taken.push(k.sample) } }
@@ -184,7 +204,7 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
         let sample = cast_one(p, i, taken, mut s)
         taken.push(sample)
         let rhythm = if i < r.picks.len() { r.picks[i].rhythm } else { next_seed(mut s) }
-        out.picks.push(Pick { sample, rhythm, colour: next_seed(mut s), held: false })
+        out.picks.push(Pick { sample, rhythm, colour: next_seed(mut s), held: false, takes: true })
     }
     out
 }
@@ -192,9 +212,9 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
 /// New rhythms, slices and notes in every layer that isn't held. Samples stay, and so do changes by hand to held layers.
 pub fn Recipe.new_phrase(r: Recipe, seed: u64) -> Recipe {
     let s = seed
-    let out = Recipe { picks: [], fill: next_seed(mut s), scale: r.scale, root: r.root, own: r.own.clone() }
+    let out = Recipe { picks: [], fill: next_seed(mut s), scale: r.scale, root: r.root, own: r.own.clone(), groove: r.groove, opened: r.opened }
     for k in r.picks {
-        out.picks.push(if k.held { k } else { Pick { sample: k.sample, rhythm: next_seed(mut s), colour: next_seed(mut s), held: false, off: k.off } })
+        out.picks.push(if k.held { k } else { Pick { rhythm: next_seed(mut s), colour: next_seed(mut s), takes: true, ..k } })
     }
     for e in r.edits { if e.layer < r.picks.len() && r.picks[e.layer].held { out.edits.push(e) } }
     out
@@ -289,7 +309,7 @@ fn cut_in(p: Pool, sample: u64, sl: Slice, mut pcm: Vec<f32>) -> Cutting {
 }
 
 /// Up to `want` slices of one sample. Where there is a choice, the ones that agree best with the scale's chord.
-fn choose(p: Pool, sample: u64, want: u64, scale: Scale, root: u64, mut s: u64, mut pcm: Vec<f32>) -> Vec<(Cutting, Tuned)> {
+fn choose(p: Pool, sample: u64, want: u64, scale: Scale, root: u64, mut s: u64, mut pcm: Vec<f32>) -> Vec<(Cutting, Tuned, Slice)> {
     let x = p.samples[sample]
     let left = cut(x.info.mode, x.info.onsets, x.pcm.len() / 2, s)
     let tries: u64 = if x.label.drum && x.home.is_none() { want } else { want * 3 }
@@ -303,9 +323,14 @@ fn choose(p: Pool, sample: u64, want: u64, scale: Scale, root: u64, mut s: u64, 
         found.push((sl, p.analyzer.tune(x, x.pcm[(sl.start * 2)..((sl.start + frames) * 2)], scale, root)))
     }
     found.sort_by() { a, b => order(b.1.sweet, a.1.sweet) }
-    let out: Vec<(Cutting, Tuned)> = []
-    for f in found { if out.len() < want { out.push((cut_in(p, sample, f.0, mut pcm), f.1.clone())) } }
+    let out: Vec<(Cutting, Tuned, Slice)> = []
+    for f in found { if out.len() < want { out.push((cut_in(p, sample, f.0, mut pcm), f.1.clone(), f.0)) } }
     out
+}
+
+/// A slice and what follows it in its sample, up to `most` frames.
+fn run_on(p: Pool, sample: u64, sl: Slice, most: u64) -> Slice {
+    Slice { start: sl.start, len: std.num.max(sl.len, std.num.min(most, p.samples[sample].pcm.len() / 2 - sl.start)) }
 }
 
 /// The lowest the root above 16 Hz. Only its pitch class matters to the scale.
@@ -371,6 +396,9 @@ fn gap_of(st: u64, from: u64) -> f32 {
 pub fn build(r: Recipe, p: Pool) -> Phrase {
     let out = Phrase.empty()
     out.stamp = r.stamp(p)
+    out.triplets = r.groove == TRIPLETS
+    out.trims = r.trims()
+    let jobs = parts(r, p)
     let scale = r.tuning()
     let tonic = tonic_hz(r.root)
     let pillars = scale.chord(true)
@@ -389,17 +417,30 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
         let mine = choose(p, k.sample, if family is .Texture { 2 } else { 4 }, scale, r.root, mut s, mut out.pcm)
         if mine.is_empty() { continue }
         let (pan_l, pan_r) = audio.equal_power_pan(if family is .Low { 0.0 } else { 1.2 * (unit(mut s) - 0.5) })
-        let steps = rhythm(family, l, k.rhythm)
+        let steps = if r.groove == 0 { rhythm(family, l, k.rhythm) } else { groove_rhythm(r.groove, jobs[l], family, l, k.rhythm) }
         let drawn = steps.len()
-        for e in r.edits { if e.layer == l && e.on && e.step < STEPS { add_step(mut steps, e.step) } }
+        // A changed effect or note needs a hit to change, which another groove may not have here. Old projects count on more.
+        for e in r.edits { if e.layer == l && e.on && (e.sure || r.groove == 0) && e.step < STEPS && on_grid(r.groove, e.step) { add_step(mut steps, e.step) } }
         // Layers join one after another, then each one fills in.
         let joins = l.to_f32() / LAYERS.to_f32() * 0.9
         let first = true
+        // One slice of every third layer or so plays on into what comes after it. A note tuned by itself doesn't: the
+        // notes that follow wouldn't be in key.
+        let luck = k.colour + 104729
+        let runs: Option<(u64, Cutting)> = .None
+        if k.takes && !(family is .Low) && unit(mut luck) < 0.4 {
+            let i = below(mut luck, mine.len())
+            let more = run_on(p, k.sample, mine[i].2, TAKE)
+            if more.len * 2 > mine[i].2.len * 3 && (mine[i].1.hz <= 0.0 || mine[i].1.whole) { runs = .Some((i, cut_in(p, k.sample, more, mut out.pcm))) }
+        }
+        // Slices cut long for hits whose length was set by hand, one copy of each.
+        let cuts: Vec<(u64, Cutting)> = []
         for i in 0..steps.len() {
             let st = steps[i]
             // A step added by hand has dice of its own, so the others stay as they are.
             let extra = k.colour + 7919 * (st + 1)
-            let (c, tuned) = mine[if i < drawn { below(mut s, mine.len()) } else { below(mut extra, mine.len()) }]
+            let which = if i < drawn { below(mut s, mine.len()) } else { below(mut extra, mine.len()) }
+            let (c, tuned, slice) = mine[which]
             let d = if i < drawn { next_seed(mut s) } else { extra }
             let accent: f32 = if st % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut d) }
             let g = level(family) * accent
@@ -432,8 +473,31 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
                 // The root or the fifth, three or four octaves up from the lowest root.
                 comb_hz: (tonic * std.f64.exp2(3.0 + below(mut d, 2).to_f64() + pillars.cents[below(mut d, pillars.cents.len())] / 1200.0)).to_f32()
             }
+            if is_core(r.groove, jobs[l], st) {
+                h.density = 0.3 * joins
+                h.chance = 1.0
+            }
+            if runs is .Some(x) && x.0 == which {
+                h.at = x.1.at
+                h.frames = x.1.frames
+                h.short = 2.0
+                h.long = 16.0 * stretch
+            }
             if hand is .Some(e) {
                 if !e.on { continue }
+                h.pinned = pin >= 0
+                if e.len > 0 {
+                    h.sized = true
+                    h.short = e.len.to_f32()
+                    h.long = h.short
+                    let more = run_on(p, k.sample, slice, MAX_CUT)
+                    if more.len > h.frames {
+                        let n = cuts.find_index({ x => x.0 == which }) ?? cuts.len()
+                        if n == cuts.len() { cuts.push((which, cut_in(p, k.sample, more, mut out.pcm))) }
+                        h.at = cuts[n].1.at
+                        h.frames = cuts[n].1.frames
+                    }
+                }
                 if e.sure {
                     h.density = 0.0
                     h.gap = 2.0
@@ -471,9 +535,12 @@ fn figure(n: u64) -> ([u64; 3], u64, u64) {
 
 fn add_fill(mut out: Phrase, r: Recipe, p: Pool, scale: Scale, tonic: f64, voices: [(Hit, Tuned)]) {
     let s = r.fill
-    let (strokes, count, apart) = figure(below(mut s, 4))
-    let from = STEPS - 2 * apart - strokes[count - 1]
-    out.fill_from = from
+    let pick = below(mut s, 4)
+    // Counted in triplets where there are only twelve to a bar. The third figure is too long for that.
+    let (strokes, count, apart) = figure(if out.triplets && pick == 2 { 0 } else { pick })
+    let bar: u64 = if out.triplets { 12 } else { STEPS }
+    let from = bar - 2 * apart - strokes[count - 1]
+    out.fill_from = if out.triplets { from / 3 * 4 + from % 3 } else { from }
     // One drum and one note say it together, with a low sound under the last stroke.
     for want in [Family.Percussive, Family.Tonal, Family.Low] {
         let i: u64 = 0
@@ -488,7 +555,10 @@ fn add_fill(mut out: Phrase, r: Recipe, p: Pool, scale: Scale, tonic: f64, voice
                 let last = rep == 2 && k == count - 1
                 if want is .Low && !last { continue }
                 let h = v
-                h.step = from + rep * apart + strokes[k]
+                let at = from + rep * apart + strokes[k]
+                h.step = if out.triplets { at / 3 * 4 + at % 3 } else { at }
+                h.pinned = false
+                h.sized = false
                 h.fx = .None
                 h.density = 0.0
                 h.gap = 2.0
@@ -597,7 +667,8 @@ fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, s
     let (pan_l, pan_r) = audio.equal_power_pan(0.8 * (unit(mut s) - 0.5))
     let q = r.fill + 1
     let gap_at = 6 + 2 * below(mut q, 4)
-    let steps = rhythm(.Tonal, CHIMERA.to_u64(), next_seed(mut s))
+    let beat = next_seed(mut s)
+    let steps = if r.groove == TRIPLETS { groove_rhythm(r.groove, .Other, .Tonal, CHIMERA.to_u64(), beat) } else { rhythm(.Tonal, CHIMERA.to_u64(), beat) }
     for i in 0..steps.len() {
         let at = steps[i]
         let c = made[below(mut s, made.len())]
@@ -635,6 +706,8 @@ pub struct Session {
     studio: Studio
     /// The samples `clear` closed, until undo opens them again.
     cleared: Vec<u64>
+    /// Keeps opened so far.
+    opens: u64
 }
 
 /// A kept phrase stays finished, so a change to the live one doesn't make it again.
@@ -646,7 +719,7 @@ pub struct Keep {
 const HISTORY: u64 = 64
 
 pub fn Session.new(move pool: Pool) -> Session {
-    Session { pool, now: Recipe.empty(), live: Phrase.empty(), past: [], future: [], keeps: no_keeps(), own: .None, saved: [], studio: Studio.new(), cleared: [] }
+    Session { pool, now: Recipe.empty(), live: Phrase.empty(), past: [], future: [], keeps: no_keeps(), own: .None, saved: [], studio: Studio.new(), cleared: [], opens: 0 }
 }
 
 fn no_keeps() -> Vec<Option<Keep>> {
@@ -675,10 +748,63 @@ pub fn Session.set_scale(mut s: Session, scale: u64, root: u64) {
     if r.stamp(s.pool) != s.now.stamp(s.pool) { s.change(r) }
 }
 
-/// Changes one step by hand. `op`: 0 no hit, 1 a hit, 2 effect number `v`, 3 note `v` of the scale.
+pub fn Session.set_groove(mut s: Session, groove: u64) -> bool {
+    if groove >= GROOVES || groove == s.now.groove { return false }
+    let r = s.now.clone()
+    r.groove = groove
+    s.change(r)
+    true
+}
+
+/// What can be set for one sample, and how far it goes either way.
+const TRIM_RANGE: [(i64, i64); 4] = [(-36, 12), (-24, 24), (-100, 100), (10, 400)]
+
+/// Sets one sample's volume (`what` 0), pitch (1), pan (2) or length (3).
+pub fn Session.set_trim(mut s: Session, layer: u64, what: u64, v: i64, more: bool) -> bool {
+    if layer >= s.now.picks.len() || what > 3 { return false }
+    let r = s.now.clone()
+    let x = std.num.clamp(v, TRIM_RANGE[what].0, TRIM_RANGE[what].1)
+    match what {
+        0 => r.picks[layer].level = x
+        1 => r.picks[layer].shift = x
+        2 => r.picks[layer].pan = x
+        _ => r.picks[layer].size = x
+    }
+    if more { s.now = r } else { s.change(r) }
+    true
+}
+
+/// Another sample for one layer, on the same rhythm.
+pub fn Session.reroll(mut s: Session, layer: u64, seed: u64) -> bool {
+    if layer >= s.now.picks.len() || s.open_count() == 0 { return false }
+    let dice = seed
+    let taken: Vec<u64> = []
+    for k in s.now.picks { taken.push(k.sample) }
+    let r = s.now.clone()
+    let was = r.picks[layer]
+    r.picks[layer] = Pick { sample: cast_one(s.pool, layer, taken, mut dice), rhythm: was.rhythm, colour: next_seed(mut dice), held: was.held, takes: true }
+    s.change(r)
+    true
+}
+
+/// Makes a copy of a keep the live phrase. The keep stays as it is.
+pub fn Session.open_keep(mut s: Session, slot: u64) -> bool {
+    if slot >= 4 { return false }
+    let .Some(k) = s.keeps[slot] else { return false }
+    let r = k.recipe.clone()
+    let ph = k.phrase.clone()
+    s.opens += 1
+    r.opened = s.opens
+    s.change(r)
+    s.live = ph
+    true
+}
+
+/// Changes one step by hand. `op`: 0 no hit, 1 a hit, 2 effect number `v`, 3 note `v` of the scale, 4 a length of `v`
+/// steps, 0 for the one it had.
 /// `more` goes on with the change before it, so a stroke over ten steps is one step for undo.
 pub fn Session.edit(mut s: Session, layer: u64, step: u64, op: u64, v: u64, more: bool) -> bool {
-    if layer >= s.now.picks.len() || step >= STEPS || op > 3 || (op == 2 && v > 7) || (op == 3 && v >= 1024) { return false }
+    if layer >= s.now.picks.len() || step >= STEPS || op > 4 || (op == 2 && v > 7) || (op == 3 && v >= 1024) || (op == 4 && v > 32) { return false }
     let r = s.now.clone()
     let e = Edit { layer, step, on: op != 0, sure: op == 1, fx: -1, note: -1 }
     let rest: Vec<Edit> = []
@@ -686,11 +812,13 @@ pub fn Session.edit(mut s: Session, layer: u64, step: u64, op: u64, v: u64, more
         if x.layer != layer || x.step != step { rest.push(x) } else if op >= 2 {
             e.fx = x.fx
             e.note = x.note
+            e.len = x.len
             e.sure = x.sure
         }
     }
     if op == 2 { e.fx = v.to_i64() }
     if op == 3 { e.note = v.to_i64() }
+    if op == 4 { e.len = v.to_i64() }
     rest.push(e)
     r.edits = rest
     if more { s.now = r } else { s.change(r) }
@@ -706,12 +834,22 @@ pub fn Session.drop_layer(mut s: Session, layer: u64) -> bool {
     true
 }
 
+pub fn Session.bring_back(mut s: Session, layer: u64) -> bool {
+    if layer >= s.now.picks.len() || !s.now.picks[layer].off { return false }
+    let r = s.now.clone()
+    r.picks[layer].off = false
+    s.change(r)
+    true
+}
+
 /// Lets go of the folder and the phrase. Undo brings back both. The keeps stay.
 pub fn Session.clear(mut s: Session) {
     let r = Recipe.empty()
     r.scale = s.now.scale
     r.root = s.now.root
     r.own = s.now.own.clone()
+    r.groove = s.now.groove
+    r.opened = s.now.opened
     s.change(r)
     s.let_go()
 }
@@ -755,6 +893,12 @@ pub fn Session.redo(mut s: Session) -> bool {
     true
 }
 
+/// Copies what is in another slot, also 0 to 3.
+pub fn Session.copy_keep(mut s: Session, slot: u64, from: u64) {
+    if slot >= 4 || from >= 4 { return }
+    if s.keeps[from] is .Some(k) { s.keeps[slot] = .Some(Keep { recipe: k.recipe.clone(), phrase: k.phrase.clone() }) }
+}
+
 /// Slots are 0 to 3 here.
 pub fn Session.keep(mut s: Session, slot: u64) {
     if slot >= 4 { return }
@@ -766,7 +910,10 @@ pub fn Session.forget(mut s: Session, slot: u64) { if slot < 4 { s.keeps[slot] =
 
 /// Builds the live phrase, unless it is already the one asked for.
 pub fn Session.refresh(mut s: Session) {
-    if s.live.stamp == s.now.stamp(s.pool) { return }
+    if s.live.stamp == s.now.stamp(s.pool) {
+        s.live.trims = s.now.trims()
+        return
+    }
     let ph = build(s.now, s.pool)
     s.studio.dress(mut ph, s.now)
     s.live = ph
@@ -903,14 +1050,18 @@ pub fn Session.restore(mut s: Session, text: str) -> bool {
 const OLD_SCALES: [u64; 20] = [0, 1, 4, 14, 15, 1, 2, 2, 10, 0, 5, 5, 3, 2, 11, 4, 12, 14, 18, 19]
 
 fn usable(r: Recipe, files: u64) -> bool {
-    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 { return false }
-    for k in r.picks { if k.sample >= files { return false } }
-    for e in r.edits { if e.layer >= LAYERS || e.step >= STEPS || e.fx < -1 || e.fx > 7 || e.note < -1 || e.note > 1024 { return false } }
+    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 || r.groove >= GROOVES { return false }
+    for k in r.picks {
+        if k.sample >= files { return false }
+        for (v, range) in [(k.level, TRIM_RANGE[0]), (k.shift, TRIM_RANGE[1]), (k.pan, TRIM_RANGE[2]), (k.size, TRIM_RANGE[3])] { if v < range.0 || v > range.1 { return false } }
+    }
+    for e in r.edits { if e.layer >= LAYERS || e.step >= STEPS || e.fx < -1 || e.fx > 7 || e.note < -1 || e.note > 1024 || e.len < 0 || e.len > 32 { return false } }
     if r.own is .Some(t) { t.sound() } else { true }
 }
 
 fn placed(r: Recipe, at: Vec<u64>, old: bool) -> Recipe {
     let out = r.clone()
+    out.opened = 0
     if old { out.scale = OLD_SCALES[r.scale] }
     for k in mut out.picks { k.sample = at[k.sample] }
     out

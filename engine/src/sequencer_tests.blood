@@ -211,8 +211,10 @@ test "the quiet end of a loop stays quiet" {
 
 test "a break takes every downbeat but the first layer's" {
     assert gap_of(0, 12) < 1.0 && gap_of(3, 12) < 1.0 && gap_of(4, 12) == 2.0
+    let s = Session.new(band())
     for seed in 0..40u64 {
-        let s = session(seed)
+        s.now = Recipe.empty()
+        s.new_sounds(seed)
         let ph = build(s.now, s.pool)
         // Only recipes whose break runs past the bar line.
         let runs = false
@@ -428,7 +430,7 @@ test "an effect and a note set by hand stick, and are saved" {
     for r in h.ratios { assert (fold(1200.0 * std.f64.log2(h.hz.to_f64() * r.to_f64() / tonic_hz(5)) + 1.0, 1200.0) - 1.0).abs() < 0.5 }
     let t = Session.new(shelf())
     assert t.restore(s.save()) && t.next_saved() && t.now.edits.eq(s.now.edits)
-    for (l, st, op, v) in [(LAYERS, 0u64, 1u64, 0u64), (0, STEPS, 1, 0), (0, 0, 4, 0), (0, 0, 2, 8)] { assert !s.edit(l, st, op, v, false) }
+    for (l, st, op, v) in [(LAYERS, 0u64, 1u64, 0u64), (0, STEPS, 1, 0), (0, 0, 5, 0), (0, 0, 2, 8), (0, 0, 4, 33)] { assert !s.edit(l, st, op, v, false) }
 }
 
 test "a stroke is one step back, and an effect alone doesn't pin a hit" {

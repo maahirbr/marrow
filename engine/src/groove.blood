@@ -1,0 +1,152 @@
+/// What a phrase's rhythm is built on. A groove gives the kick, the snare and the hats a pattern to follow and leaves the
+/// rest to chance. Swing is a knob and acts on any groove while it plays.
+namespace marrow
+
+/// 0 is free: every rhythm is drawn by chance.
+pub const GROOVES: u64 = 7
+/// Plays three hits to a beat. The fourth step of each beat isn't used.
+pub const TRIPLETS: u64 = 6
+
+pub fn groove_name(g: u64) -> str { ["Free", "Four on the floor", "Half-time", "Breakbeat", "2-step", "Dembow", "Triplets"][g].clone() }
+
+/// A layer's job in a groove. The first layer of each kind leads and plays the pattern itself.
+@derive(Copy, Eq)
+pub enum Part { Kick, Snare, Hat, Other }
+
+/// Sixteen steps. 9 is always there, 1 to 8 is how likely a step is to join, 0 is left alone.
+fn pattern(groove: u64, part: Part) -> str {
+    match part {
+        .Kick => ["", "9000900090009001", "9001002000310200", "9090000000990000", "9000000000900200", "9000900090009000", "9000002090000020"][groove].clone()
+        .Snare => ["", "0000900000009010", "0000000090000001", "0000900609009004", "0000900200009010", "0009009000090090", "0000900000009020"][groove].clone()
+        .Hat => ["", "1090109010901092", "9090909090909191", "9090909090909090", "0092009200920092", "9090909090909090", "9290929092909290"][groove].clone()
+        .Other => ""
+    }
+}
+
+fn digit(p: str, st: u64) -> f64 { (std.bytes.of_str(p)[st] - 48).to_f64() }
+
+/// Whether the groove uses this step at all.
+pub fn on_grid(groove: u64, st: u64) -> bool { groove != TRIPLETS || st % 4 != 3 }
+
+/// A step the leading layer always plays.
+pub fn is_core(groove: u64, part: Part, st: u64) -> bool { groove != 0 && part != .Other && digit(pattern(groove, part), st) == 9.0 }
+
+/// How strongly a step draws a layer that doesn't lead.
+fn lean(groove: u64, family: Family, st: u64) -> f64 {
+    if !on_grid(groove, st) { return 0.0 }
+    match family {
+        .Low => 0.2 + digit(pattern(groove, .Kick), st)
+        .Percussive => 0.5 + 0.5 * digit(pattern(groove, .Hat), st) + 0.3 * digit(pattern(groove, .Snare), st)
+        _ => pull(family, st)
+    }
+}
+
+/// The parts of the layers, by what their samples are. Only names and brightness are looked at, so it costs nothing.
+pub fn parts(r: Recipe, p: Pool) -> Vec<Part> {
+    let out: Vec<Part> = Vec.filled(r.picks.len(), Part.Other)
+    if r.groove == 0 { return out }
+    let low: Option<u64> = .None
+    let snare: Option<u64> = .None
+    let hat: Option<u64> = .None
+    for pass in 0..2u64 {
+        for i in 0..r.picks.len() {
+            if r.picks[i].sample >= p.samples.len() { continue }
+            let x = p.samples[r.picks[i].sample]
+            let n = x.name.lower()
+            match x.role.family() {
+                .Low => if low.is_none() && (pass == 1 || x.role is .Kick) { low = .Some(i) }
+                .Percussive => {
+                    let bright = n.contains("hat") || n.contains("shaker") || n.contains("ride")
+                    let back = n.contains("snare") || n.contains("clap") || n.contains("rim")
+                    if snare.is_none() && hat != .Some(i) && (pass == 1 || back) { snare = .Some(i) } else if hat.is_none() && snare != .Some(i) && (pass == 1 || bright) { hat = .Some(i) }
+                }
+                _ => {}
+            }
+        }
+    }
+    if low is .Some(i) { out[i] = .Kick }
+    if snare is .Some(i) { out[i] = .Snare }
+    if hat is .Some(i) { out[i] = .Hat }
+    out
+}
+
+/// Steps in the order they join as Density rises: the pattern's own, then others it leaves room for.
+pub fn groove_rhythm(groove: u64, part: Part, family: Family, layer: u64, seed: u64) -> Vec<u64> {
+    let s = seed
+    let out: Vec<u64> = []
+    for st in 0..STEPS { if is_core(groove, part, st) { out.push(st) } }
+    // The first low layer always has the downbeat.
+    if layer == 0 { add_step(mut out, 0) }
+    let most = if part != .Other { std.num.min(out.len() + 2, 10) } else { match family { .Low => 3u64, .Percussive => 5, .Tonal => 6, .Texture => 3 } }
+    while out.len() < most {
+        let total: f64 = 0.0
+        let weight: Vec<f64> = []
+        for st in 0..STEPS {
+            let w = if out.contains(st) || !on_grid(groove, st) { 0.0 } else if part != .Other { digit(pattern(groove, part), st) } else { lean(groove, family, st) }
+            weight.push(w)
+            total += w
+        }
+        if total <= 0.0 { break }
+        let left = unit(mut s).to_f64() * total
+        let pick = STEPS
+        for st in 0..STEPS {
+            if weight[st] == 0.0 { continue }
+            pick = st
+            left -= weight[st]
+            if left < 0.0 { break }
+        }
+        out.push(pick)
+    }
+    out
+}
+
+/// How late step `st` of the bar is, in steps. Triplets are spread over the beat. Swing moves every second step, to
+/// half a step late at the most: two thirds of the way is a triplet shuffle.
+@budget(max_heap_allocs: 0)
+pub fn Phrase.lag(ph: Phrase, st: u64, swing: f32) -> f32 {
+    if ph.triplets { return (st % 4).to_f32() / 3.0 }
+    if st % 2 == 1 { 0.5 * audio.clamp_f32(swing, 0.0, 1.0) } else { 0.0 }
+}
+
+/// When a hit starts, in steps after its own. Never a whole step, or the engine would miss it.
+@budget(max_heap_allocs: 0)
+pub fn Phrase.delay(ph: Phrase, st: u64, late: f32, drift: f32, swing: f32) -> f32 { std.num.min(0.99, ph.lag(st, swing) + late * drift) }
+
+/// What the user set for one sample, ready to use on its hits.
+@derive(Copy)
+pub struct Trim {
+    left: f32 = 1.0
+    right: f32 = 1.0
+    ratio: f32 = 1.0
+    size: f32 = 1.0
+}
+
+pub fn Pick.trim(k: Pick) -> Trim {
+    let g = std.f64.exp(0.11512925464970229 * k.level.to_f64()).to_f32()
+    let pan = k.pan.to_f32() / 100.0
+    Trim {
+        left: g * std.num.min(1.0, 1.0 - pan), right: g * std.num.min(1.0, 1.0 + pan)
+        ratio: std.f64.exp2(k.shift.to_f64() / 12.0).to_f32(), size: k.size.to_f32() / 100.0
+    }
+}
+
+pub fn Recipe.trims(r: Recipe) -> [Trim; 25] {
+    let out: [Trim; 25] = [Trim {}; 25]
+    for i in 0..std.num.min(r.picks.len(), LAYERS) { out[i] = r.picks[i].trim() }
+    out
+}
+
+/// A hit with its sample's own volume, pitch, pan and length on it. What was set for the one hit by hand wins.
+@budget(max_heap_allocs: 0)
+pub fn Phrase.as_set(ph: Phrase, h: Hit) -> Hit {
+    let t = ph.trims[h.layer.to_u64()]
+    let out = h
+    out.left = h.left * t.left
+    out.right = h.right * t.right
+    if !h.pinned { for i in 0..SPREADS { out.ratios[i] = h.ratios[i] * t.ratio } }
+    if !h.sized {
+        out.short = h.short * t.size
+        out.long = h.long * t.size
+    }
+    out
+}

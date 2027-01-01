@@ -69,8 +69,9 @@ static void set(plugin *p, int id, double v)
 {
     if (id < 0 || id >= MW_PARAMS) return;
     const double was = mw_get(p->core, id);
+    if (id == MW_SLOT) return mw_go(p->core, (int)lround(fmin(4, fmax(0, v))));
     mw_set(p->core, id, v);
-    if ((id == MW_SCALE || id == MW_ROOT) && mw_get(p->core, id) != was) p->offline ? mw_tune(p->core) : ask(p, WANT_TUNE); /* a bounce can't wait for the main thread */
+    if (mw_tunes(id) && mw_get(p->core, id) != was) p->offline ? mw_tune(p->core) : ask(p, WANT_TUNE); /* a bounce can't wait for the main thread */
 }
 static void press(plugin *p, int key, bool down, uint32_t time, const clap_output_events_t *out)
 {
@@ -87,7 +88,8 @@ static void press(plugin *p, int key, bool down, uint32_t time, const clap_outpu
     if (key == NOTE_PHRASE) ask(p, WANT_PHRASE);
     if (key == NOTE_SOUNDS) ask(p, WANT_SOUNDS);
     if (mw_get(p->core, id) == v) return;
-    mw_set(p->core, id, v);
+    if (id == MW_SLOT) mw_go(p->core, (int)v);
+    else mw_set(p->core, id, v);
     emit(out, time, 'b', id, v);
     emit(out, time, 'v', id, v);
     emit(out, time, 'e', id, v);

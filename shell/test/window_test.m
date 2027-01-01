@@ -160,35 +160,73 @@ int main(int argc, char **argv)
         click(@"fill");
         click(@"ghost");
         CHECK(mw_get(c, MW_FILL) == 1 && mw_get(c, MW_GHOST) == 1, "both on again");
-        click(@"row3");
+        CHECK([js(@"hint") intValue] == 2 && ![js(@"S.seen") boolValue], "the first steps move on as they are taken");
+        js(@"all = true; render(); 1");
+        click(@"lock3");
         mw_wait(c, 5);
-        CHECK([slots(c)[0][@"layers"][3][@"held"] boolValue], "a click holds a layer");
+        CHECK([slots(c)[0][@"layers"][3][@"held"] boolValue], "the padlock locks a sample");
+        spin(0.1);
+        drag(@"ghost", 0, 40, 0);
+        CHECK(fabs(mw_get(c, MW_GHOST_LEVEL) - 0.25) < 0.02 && mw_get(c, MW_GHOST) == 1, "dragging the pad sets its volume: %.2f", mw_get(c, MW_GHOST_LEVEL));
         click(@"pal2");
         CHECK([mw_extra(c, @"palette") intValue] == 2, "the palette is saved");
         click(@"pal0");
 
-        /* Keeps: store, play, back to live, replace, empty. */
-        click(@"keep2");
-        mw_wait(c, 5);
-        CHECK(slots(c)[2] != NSNull.null && mw_get(c, MW_SLOT) == 0, "an empty slot stores the phrase");
+        /* Keeps: the button fills the next free place, a click plays one with its own knobs, and nothing changes one. */
+        NSDictionary *(^trimmed)(int) = ^NSDictionary *(int slot) { NSMutableDictionary *d = [slots(c)[slot] mutableCopy]; return d; };
+        mw_set(c, MW_DENSITY, 0.9);
         spin(0.1);
-        click(@"keep2");
-        CHECK(mw_get(c, MW_SLOT) == 2, "a full one plays it");
-        click(@"row5");
+        click(@"keep");
         mw_wait(c, 5);
-        CHECK(![slots(c)[0][@"layers"][5][@"held"] boolValue], "a keep's rows can't be held");
+        CHECK(slots(c)[1] != NSNull.null && slots(c)[2] == NSNull.null && mw_get(c, MW_SLOT) == 0, "Keep uses the first free place");
+        spin(0.1);
+        click(@"keep");
+        mw_wait(c, 5);
+        CHECK(slots(c)[2] == NSNull.null && [js(@"message") containsString:@"Already"], "the same phrase isn't kept twice");
         click(@"phrase");
-        CHECK(mw_get(c, MW_SLOT) == 0, "New phrase goes back to live");
         mw_wait(c, 5);
+        mw_set(c, MW_DENSITY, 0.4), mw_set(c, MW_LEVEL, 0.3);
         spin(0.1);
-        NSString *kept = [slots(c)[2] description];
-        click_with(@"keep2", NSEventModifierFlagShift);
+        NSString *other = live(c);
+        NSDictionary *kept = trimmed(1);
+        click(@"slot1");
+        CHECK(mw_get(c, MW_SLOT) == 1 && mw_get(c, MW_DENSITY) == 0.9 && mw_get(c, MW_LEVEL) == 0.3, "a click plays it, with its knobs but not its level");
+        click(@"slot0");
+        CHECK(mw_get(c, MW_SLOT) == 0 && mw_get(c, MW_DENSITY) == 0.4, "and back, with the live ones");
+        click(@"slot1");
+        drag(@"knob0", 0, 40, 0);
         mw_wait(c, 5);
-        CHECK(![[slots(c)[2] description] isEqualToString:kept], "shift-click replaces");
+        CHECK(mw_get(c, MW_SLOT) == 0 && fabs(mw_get(c, MW_DENSITY) - 0.65) < 0.02, "a knob opens the keep in Live: %.2f", mw_get(c, MW_DENSITY));
+        CHECK([trimmed(1) isEqual:kept] && [live(c) isEqualToString:[kept description]], "the keep stays, and Live is a copy of it");
         spin(0.1);
-        click_with(@"keep2", NSEventModifierFlagOption);
+        CHECK([js(@"message") containsString:@"Opened in Live"], "and it says so");
+        click(@"slot1");
+        CHECK(mw_get(c, MW_DENSITY) == 0.9, "the keep's knobs stayed too");
+        click(@"slot0");
+        click(@"undo");
         mw_wait(c, 5);
-        CHECK(slots(c)[2] == NSNull.null, "option-click empties");
+        CHECK([live(c) isEqualToString:other] && mw_get(c, MW_DENSITY) == 0.4, "undo brings back the live phrase and its knobs: %.2f", mw_get(c, MW_DENSITY));
+        spin(0.1);
+        for (int i = 2; i < 5; i++) { click(@"slot1"), click([NSString stringWithFormat:@"slot%d", i]); mw_wait(c, 5); spin(0.1); }
+        CHECK([trimmed(4) isEqual:kept] && mw_get(c, MW_SLOT) == 1, "a playing keep can be copied to an empty place");
+        click(@"slot0");
+        click(@"keep");
+        CHECK([js(@"choosing") boolValue], "with all four full it asks which to replace");
+        click(@"slot3");
+        mw_wait(c, 5);
+        CHECK([[slots(c)[3] description] isEqualToString:live(c)] && [trimmed(4) isEqual:kept] && ![js(@"choosing") boolValue], "and replaces that one");
+        spin(0.1);
+        js(@"hot = 'slot4'; render(); 1");
+        click(@"swap4");
+        mw_wait(c, 5);
+        CHECK([[slots(c)[4] description] isEqualToString:live(c)], "replace, under the pointer");
+        spin(0.1);
+        click(@"slot4");
+        js(@"hot = 'slot4'; render(); 1");
+        click(@"empty4");
+        mw_wait(c, 5);
+        CHECK(slots(c)[4] == NSNull.null && mw_get(c, MW_SLOT) == 0, "emptying the one that plays goes back to Live");
+        spin(0.1);
 
         /* Steps and notes by hand. */
         bool (^has)(int, int) = ^bool(int layer, int step) {
@@ -227,11 +265,70 @@ int main(int argc, char **argv)
             if ([h[0] intValue] == note_step) home_note = fabs(remainder(12 * log2([h[7] doubleValue] / 16.351597831), 12) - remainder(mw_get(c, MW_ROOT), 12)) < 0.05;
         CHECK(home_note, "a note dragged to the top line is the home note: %s", note.UTF8String);
         spin(0.1);
+        before = live(c);
         js(@"hot = 'row9'; render(); 1");
         click(@"drop9");
         mw_wait(c, 5);
         CHECK([slots(c)[0][@"layers"][9][@"off"] boolValue] && [slots(c)[0][@"layers"][9][@"hits"] count] == 0, "a sample is taken out");
         spin(0.1);
+        click(@"back9");
+        mw_wait(c, 5);
+        CHECK([live(c) isEqualToString:before], "and put back as it was");
+        spin(0.1);
+
+        /* One sample's settings, a longer hit, another sound. */
+        click(@"row9");
+        CHECK([js(@"sel") intValue] == 9 && at(@"trim3").x > 0, "a click on a name shows its settings");
+        drag(@"trim0", 0, 18, 0);
+        drag(@"trim1", 0, -60, 0);
+        mw_wait(c, 5);
+        NSArray *trim = slots(c)[0][@"layers"][9][@"trim"];
+        CHECK([trim[0] intValue] == -6 && [trim[1] intValue] == 12 && [trim[2] intValue] == 0 && [trim[3] intValue] == 100, "volume and pitch are dragged: %s", [trim componentsJoinedByString:@" "].UTF8String);
+        spin(0.1);
+        const NSPoint tp = at(@"trim1");
+        for (int i = 1; i < 3; i++) mouse(NSEventTypeLeftMouseDown, tp, 0, i), mouse(NSEventTypeLeftMouseUp, tp, 0, i);
+        mw_wait(c, 5);
+        CHECK([slots(c)[0][@"layers"][9][@"trim"][1] intValue] == 0, "a double click resets one");
+        spin(0.1);
+        click(@"row9");
+        NSString *dot = js(@"(() => { const b = boxes.find(b => b.len && b.len[1] < 8 && boxes.findLast(o => b.x + b.w / 2 >= o.x && b.x + b.w / 2 < o.x + o.w && b.y + b.h / 2 >= o.y && b.y + b.h / 2 < o.y + o.h) === b); return b ? b.id : ''; })()");
+        const int dot_layer = [[dot substringFromIndex:dot.length ? 3 : 0] intValue], dot_step = [[dot componentsSeparatedByString:@"_"].lastObject intValue];
+        const double reach = [js([NSString stringWithFormat:@"(() => { const b = boxes.find(b => b.id === '%@'); return (b.len[2] + 7 * STEP_W - 3 - b.x - b.w / 2) * scale; })()", dot]) doubleValue];
+        drag(dot, reach, 0, 0);
+        mw_wait(c, 5);
+        double lasts = 0;
+        for (NSArray *h in slots(c)[0][@"layers"][dot_layer][@"hits"]) if ([h[0] intValue] == dot_step) lasts = [h[4] doubleValue];
+        CHECK(lasts == 7, "the dot makes a hit 7 steps long: %s, %g", dot.UTF8String, lasts);
+        spin(0.1);
+        NSString *(^steps)(void) = ^{ NSMutableString *t = [NSMutableString string]; for (NSArray *h in slots(c)[0][@"layers"][6][@"hits"]) [t appendFormat:@"%@ ", h[0]]; return (NSString *)t; };
+        NSString *rhythm = steps(), *name = slots(c)[0][@"layers"][6][@"name"];
+        js(@"hot = 'row6'; render(); 1");
+        click(@"dice6");
+        mw_wait(c, 5);
+        CHECK(![slots(c)[0][@"layers"][6][@"name"] isEqual:name] && [steps() isEqualToString:rhythm], "the dice swaps one sound on the same rhythm");
+        spin(0.1);
+
+        /* Groove and swing. */
+        NSMenu *grooves = [w menuFor:MW_GROOVE];
+        CHECK(grooves.numberOfItems == 7, "7 grooves");
+        drag(@"swing", 20, 0, 0);
+        CHECK(mw_get(c, MW_SWING) > 0.5 && mw_get(c, MW_SWING) < 1, "swing is a slider: %.2f", mw_get(c, MW_SWING));
+        mw_set(c, MW_SWING, 0);
+        click(@"slot1");
+        [grooves performActionForItemAtIndex:6];
+        mw_wait(c, 5);
+        spin(0.1);
+        CHECK([slots(c)[0][@"groove"] intValue] == 6 && [slots(c)[1][@"groove"] intValue] == 0 && mw_get(c, MW_GROOVE) == 6 && mw_get(c, MW_SLOT) == 0, "a groove picked on a keep goes into a copy of it");
+        CHECK(at(@"cell5_2").x > 0 && at(@"cell5_3").x < 0, "triplets have three steps to a beat");
+        click(@"undo");
+        mw_wait(c, 5);
+        CHECK(mw_get(c, MW_GROOVE) == 0, "undo takes the groove back");
+        spin(0.1);
+        click(@"undo");
+        mw_wait(c, 5);
+        spin(0.1);
+        click(@"nohint");
+        CHECK([js(@"S.seen") boolValue] && [NSFileManager.defaultManager fileExistsAtPath:[mw_home() stringByAppendingPathComponent:@"hints-seen"]], "the tips go for good");
 
         /* Clearing, and back. */
         before = live(c);
@@ -361,7 +458,7 @@ int main(int argc, char **argv)
         /* One picture as it is, and one with help on. */
         for (int k = 0; k < 2 && argc > 1; k++) {
             NSString *to = k ? [@(argv[1]).stringByDeletingPathExtension stringByAppendingString:@"-help.png"] : @(argv[1]);
-            if (k) js(@"help = true; hot = 'knob4'; render(); 1");
+            js(k ? @"help = true; hot = 'knob4'; render(); 1" : @"all = false; sel = 1; S.p[SWING] = 0.6; render(); 1");
             __block bool done = false;
             [g_web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *i, NSError *e) {
                 (void)e;

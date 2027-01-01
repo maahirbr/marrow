@@ -16,8 +16,9 @@ engine() {
 core_tests() {
     clang "${FLAGS[@]}" shell/test/core_test.m "${SHARED[@]}" "${LIB[@]}" -o build/core_test &
     for san in thread address; do clang "${FLAGS[@]}" -fsanitize=$san shell/test/core_test.m "${SHARED[@]}" "${LIB[@]}" -o build/core_test_$san & done
-    wait
     local ok=0
+    for job in $(jobs -p); do wait "$job" || ok=1; done
+    [ $ok = 0 ] || return 1 # or the last build's tests would run
     for t in core_test core_test_thread core_test_address; do ./build/$t >build/$t.log 2>&1 & done
     for job in $(jobs -p); do wait "$job" || ok=1; done
     tail -n 4 build/core_test.log build/core_test_thread.log build/core_test_address.log

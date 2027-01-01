@@ -1,0 +1,264 @@
+namespace marrow
+
+test "a groove's own steps always play, in the layers that lead" {
+    for groove in 1..GROOVES {
+        let s = session(3)
+        assert s.set_groove(groove) && !s.set_groove(groove)
+        let ph = s.finish()
+        let jobs = parts(s.now, s.pool)
+        for part in [Part.Kick, Part.Snare, Part.Hat] {
+            let n: u64 = 0
+            for j in jobs { if j == part { n += 1 } }
+            assert n == 1
+            for l in 0..LAYERS {
+                if jobs[l] != part { continue }
+                for st in 0..STEPS {
+                    if !is_core(groove, part, st) { continue }
+                    let .Some(h) = at_step(ph, l, st) else { assert false }
+                    assert h.chance == 1.0 && h.density < 0.31
+                }
+            }
+        }
+        // The snare's layer really is the snare.
+        for l in 0..LAYERS { if jobs[l] == .Snare { assert s.pool.samples[s.now.picks[l].sample].name == "snare" } }
+    }
+    let s = session(3)
+    assert !s.set_groove(GROOVES)
+}
+
+test "triplets leave the fourth step of a beat alone, in every layer, the blend and the fill" (seed: u64) {
+    let s = session(seed)
+    s.set_groove(TRIPLETS)
+    s.edit(3, 7, 1, 0, false)
+    let ph = s.finish()
+    assert !ph.hits.is_empty() && !ph.fill.is_empty()
+    for list in [ph.hits.clone(), ph.chimera.clone(), ph.fill.clone()] { for h in list { assert h.step % 4 != 3 } }
+    assert ph.fill_from < STEPS && ph.fill[ph.fill.len() - 1].step == STEPS
+    for st in 0..12u64 { assert ((st / 3 * 4 + st % 3).to_f32() + ph.lag(st / 3 * 4 + st % 3, 1.0) - st.to_f32() * 4.0 / 3.0).abs() < 0.0001 }
+}
+
+test "swing moves every second step, and turning it never loses or doubles a hit" {
+    for (st, late) in [(2u64, 0u64), (3, 3000)] {
+        let t = solo(hit(st, 2400), flat(), Params { swing: 1.0, ..EXACT }, 40000)
+        let at = st * 6000 + late
+        assert t.l[at - 2] == 0.0 && t.l[at + 100] > 0.1
+    }
+    let bank = one([hit(3, 2400)], flat())
+    for (a, b) in [(0.0f32, 1.0f32), (1.0, 0.0)] {
+        for turn in [17000u64, 18100, 19500, 20900, 21100] {
+            let e = Engine.new(48000.0)
+            let x = play(mut e, bank, Params { swing: a, drift: 1.0, ..EXACT }, turn, 100)
+            let y = play(mut e, bank, Params { swing: b, drift: 1.0, ..EXACT }, 40000 - turn, 100)
+            for v in y.l { x.l.push(v) }
+            assert starts(x.l) == 1
+        }
+    }
+    // With full drift on top it still isn't a whole step late.
+    let late = Hit { late: 0.6, ..hit(3, 2400) }
+    assert starts(solo(late, flat(), Params { swing: 1.0, drift: 1.0, ..EXACT }, 40000).l) == 1
+}
+
+test "a sample's volume, pitch, pan and length are heard on its hits only, and need no new sounds" {
+    let s = session(5)
+    let was = s.bank().slots[0]
+    for (what, v) in [(0u64, -6i64), (1, 12), (2, 100), (3, 50)] { assert s.set_trim(2, what, v, false) }
+    let now = s.bank().slots[0]
+    assert now.stamp == was.stamp && now.pcm.eq(was.pcm)
+    for i in 0..was.hits.len() {
+        let a = was.as_set(was.hits[i])
+        let b = now.as_set(now.hits[i])
+        if a.layer != 2 {
+            assert a.left == b.left && a.right == b.right && a.long == b.long && a.ratios.eq(b.ratios)
+            continue
+        }
+        assert b.left == 0.0 && (b.right / a.right - 0.50119).abs() < 0.001
+        assert (b.ratios[0] / a.ratios[0] - 2.0).abs() < 0.0001 && (b.long / a.long - 0.5).abs() < 0.0001
+    }
+    // One drag is one step back.
+    let n = s.past.len()
+    for v in 0..9i64 { s.set_trim(4, 0, -v, v > 0) }
+    assert s.past.len() == n + 1 && s.undo() && s.now.picks[4].level == 0
+    // Out of range is brought in, and it all goes into the project. A new phrase keeps it, a new sample starts afresh.
+    s.set_trim(2, 1, 99, false)
+    assert s.now.picks[2].shift == 24 && !s.set_trim(2, 4, 0, false) && !s.set_trim(LAYERS, 0, 0, false)
+    s.new_phrase(8)
+    assert s.now.picks[2].shift == 24 && s.now.picks[2].size == 50
+    s.new_sounds(8)
+    assert s.now.picks[2].shift == 0 && s.now.picks[2].size == 100
+}
+
+test "a hit made longer by hand plays on past its slice, whatever the knobs say" {
+    let s = Session.new(loops())
+    s.new_sounds(2)
+    let was = build(s.now, s.pool)
+    for h in was.hits {
+        if s.pool.samples[s.now.picks[h.layer.to_u64()].sample].info.mode is .Whole { continue }
+        let l = h.layer.to_u64()
+        assert s.edit(l, h.step, 4, 8, false)
+        let ph = build(s.now, s.pool)
+        let .Some(x) = at_step(ph, l, h.step) else { assert false }
+        assert x.short == 8.0 && x.long == 8.0 && x.density == h.density && x.frames >= h.frames
+        assert (x.at + x.frames) * 2 <= ph.pcm.len()
+        s.set_trim(l, 3, 50, false)
+        assert build(s.now, s.pool).as_set(x).long == 8.0
+        assert s.edit(l, h.step, 4, 0, false)
+        let .Some(y) = at_step(build(s.now, s.pool), l, h.step) else { assert false }
+        assert y.long == h.long && y.frames == h.frames
+        return
+    }
+    assert false
+}
+
+test "chance makes some hits run on, but not in phrases from before it could" {
+    let longer: u64 = 0
+    for seed in 0..12u64 {
+        let s = Session.new(loops())
+        s.new_sounds(seed)
+        let new = build(s.now, s.pool)
+        for k in mut s.now.picks { k.takes = false }
+        let old = build(s.now, s.pool)
+        assert new.hits.len() == old.hits.len()
+        for i in 0..old.hits.len() {
+            let a = old.hits[i]
+            let b = new.hits[i]
+            assert a.step == b.step && a.density == b.density && b.frames >= a.frames && b.frames <= std.num.max(a.frames, TAKE)
+            if b.frames > a.frames { longer += 1 }
+        }
+    }
+    assert longer > 20
+}
+
+/// One-shots and two loops.
+fn loops() -> Pool {
+    let p = band()
+    for (name, kind) in [("top loop", Sound.Hat), ("break", Sound.Snare)] {
+        let x: Vec<f32> = []
+        for i in 0..16u64 { for y in make(if i % 4 == 2 { .Snare } else { kind }, 0.0, 180.0) { x.push(y) } }
+        p.add(name, FileKey.of(name, 1, 1), x)
+    }
+    p
+}
+
+test "a sample that was taken out comes back as it was" {
+    let s = session(9)
+    let was = s.finish()
+    assert !s.bring_back(2) && s.drop_layer(2) && s.bring_back(2)
+    assert s.finish().hits.len() == was.hits.len() && s.finish().stamp == was.stamp
+}
+
+test "another sample for one layer leaves the others alone" {
+    let s = Session.new(loops())
+    s.new_sounds(4)
+    let was = s.now.clone()
+    assert s.reroll(6, 77)
+    for i in 0..LAYERS { if i == 6 { assert s.now.picks[i].rhythm == was.picks[i].rhythm && s.now.picks[i].colour != was.picks[i].colour } else { assert s.now.picks[i] == was.picks[i] } }
+    assert s.undo() && s.now.picks.eq(was.picks)
+}
+
+test "opening a keep changes the live phrase and not the keep" {
+    let s = session(1)
+    s.keep(1)
+    let kept = s.now.clone()
+    s.new_phrase(2)
+    let live = s.now.clone()
+    assert !s.open_keep(0) && s.open_keep(1)
+    assert same_picks(s.now, kept) && s.live.stamp == s.now.stamp(s.pool)
+    s.edit(3, 5, 1, 0, false)
+    if s.keeps[1] is .Some(k) { assert k.recipe.edits.is_empty() && same_picks(k.recipe, kept) }
+    assert s.undo() && s.now.opened != 0 && s.undo() && s.now.opened == 0 && same_picks(s.now, live)
+    s.copy_keep(3, 1)
+    assert s.bank().filled[4] && s.bank().slots[4].stamp == s.bank().slots[2].stamp
+}
+
+test "a keep's knobs come in with it on the bar line" {
+    let b = one([hit(4, 2400), Hit { density: 0.8, ..hit(8, 2400) }], flat())
+    b.slots[1] = b.slots[0].clone()
+    b.filled[1] = true
+    let e = Engine.new(48000.0)
+    play(mut e, b, Params { density: 0.5, ..EXACT }, 12000, 512)
+    let t = play(mut e, b, Params { slot: 1, density: 1.0, ..EXACT }, 180000, 512)
+    // Step 8 is silent in the bar that is playing out, and heard in the keep's.
+    assert peak(t.l, 36000, 42000) < 0.001 && peak(t.l, 12000, 15000) > 0.1
+    assert peak(t.l, 96000 + 36000, 96000 + 42000) > 0.1
+}
+
+test "midi swings with the audio, and has a sample's pitch and volume" {
+    let b = one([Hit { hz: 440.0, left: 0.2, right: 0.2, family: .Tonal, ..hit(1, 24000) }], flat())
+    let plain = notes_of(b.slots[0], 0, for_export(EXACT, 1, 120.0))[0]
+    assert plain.on == TICKS && plain.key == 69
+    assert notes_of(b.slots[0], 0, for_export(Params { swing: 1.0, ..EXACT }, 1, 120.0))[0].on == TICKS + TICKS / 2
+    b.slots[0].trims[0] = Pick { sample: 0, rhythm: 0, colour: 0, held: false, level: -6, shift: 12 }.trim()
+    let set = notes_of(b.slots[0], 0, for_export(EXACT, 1, 120.0))[0]
+    assert set.key == 81 && set.velocity < plain.velocity
+}
+
+test "what follows an opened keep still belongs to it, and a saved project starts over" {
+    let s = session(1)
+    s.keep(0)
+    assert s.open_keep(0)
+    let mark = s.now.opened
+    s.new_phrase(5)
+    assert mark != 0 && s.now.opened == mark
+    s.new_sounds(6)
+    assert s.now.opened == mark
+    let t = Session.new(loops())
+    assert t.restore(s.save()) && t.next_saved() && t.now.opened == 0
+    s.clear()
+    assert s.now.opened == mark
+}
+
+test "a locked sample from before hits could run on stays as it was" {
+    let s = Session.new(loops())
+    s.new_sounds(3)
+    for k in mut s.now.picks { k.takes = false }
+    s.hold(4, true)
+    s.new_phrase(8)
+    s.new_sounds(9)
+    for i in 0..LAYERS { assert s.now.picks[i].takes == (i != 4) }
+}
+
+test "long hits of one slice share its sound" {
+    let s = Session.new(loops())
+    s.new_sounds(2)
+    for k in mut s.now.picks { k.takes = false }
+    let l: u64 = 0
+    while l < LAYERS && s.pool.samples[s.now.picks[l].sample].pcm.len() < 4 * 48000 { l += 1 }
+    assert l < LAYERS
+    for st in 0..STEPS { assert s.edit(l, st, 1, 0, st > 0) && s.edit(l, st, 4, 8, true) }
+    let places: Vec<u64> = []
+    let n: u64 = 0
+    for h in build(s.now, s.pool).hits {
+        if h.layer.to_u64() != l { continue }
+        n += 1
+        if !places.contains(h.at) { places.push(h.at) }
+    }
+    assert n == STEPS && places.len() <= 4
+}
+
+test "a changed note doesn't become a hit in a groove that has none there" {
+    let s = session(3)
+    s.set_groove(1)
+    let ph = build(s.now, s.pool)
+    for l in 0..LAYERS {
+        for st in 0..STEPS {
+            if at_step(ph, l, st) is .Some(_) { continue }
+            s.edit(l, st, 2, 1, false)
+            assert at_step(build(s.now, s.pool), l, st) is .None
+            s.edit(l, st, 1, 0, false)
+            assert at_step(build(s.now, s.pool), l, st) is .Some(_)
+            return
+        }
+    }
+    assert false
+}
+
+test "a keep that is opened while it plays goes on without waiting for the bar line" {
+    let b = one([hit(4, 2400), Hit { density: 0.8, ..hit(8, 2400) }], flat())
+    b.slots[1] = b.slots[0].clone()
+    b.filled[1] = true
+    let e = Engine.new(48000.0)
+    play(mut e, b, Params { slot: 1, density: 0.5, ..EXACT }, 12000, 512)
+    play(mut e, b, Params { slot: 0, density: 1.0, at_once: true, ..EXACT }, 512, 512)
+    let t = play(mut e, b, Params { slot: 0, density: 1.0, ..EXACT }, 60000, 512)
+    assert peak(t.l, 36000 - 512, 42000 - 512) > 0.1 && peak(t.l, 12000 - 512, 15000 - 512) > 0.1
+}

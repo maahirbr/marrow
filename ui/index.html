@@ -19,8 +19,8 @@
  * Native -> page: marrow.view(json) when the phrase changes, marrow.tick(state) up to 30 times a second, when anything changed.
  * Everything is drawn at 900 x 608 and scaled to the window. */
 const W = 900, H = 608;
-const DENSITY = 0, BREAK = 1, SIZE = 2, PITCH = 3, MORPH = 4, DRIFT = 5, GHOST_LEVEL = 6, LEVEL = 7, GHOST = 8, FILL = 9, SLOT = 10;
-const NEW_PHRASE = 0, NEW_SOUNDS = 1, UNDO = 2, REDO = 3, HOLD = 5, KEEP = 6, FORGET = 7, EDIT = 8, DROP = 9, CLEAR = 10;
+const DENSITY = 0, BREAK = 1, SIZE = 2, PITCH = 3, MORPH = 4, DRIFT = 5, GHOST_LEVEL = 6, LEVEL = 7, GHOST = 8, FILL = 9, SLOT = 10, SCALE = 11, ROOT = 12, SWING = 13, GROOVE = 14, TRIPLETS = 6;
+const NEW_PHRASE = 0, NEW_SOUNDS = 1, UNDO = 2, REDO = 3, HOLD = 5, KEEP = 6, FORGET = 7, EDIT = 8, DROP = 9, CLEAR = 10, REROLL = 12, TRIM = 13;
 const FX = ['', 'r', 's', 'f', 'c', 'd', 'b', 't'], FX_NAMES = ['no effect', 'reverse', 'stutter', 'freeze', 'comb', 'delay', 'buzz', 'tape stop'];
 const NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -40,9 +40,10 @@ const canvas = document.getElementById('c'), ctx = canvas.getContext('2d'), entr
 const post = m => { const w = window.webkit; if (w) w.messageHandlers.marrow.postMessage(m); else marrow.sent.push(m); };
 
 let view = null;
-let S = { p: [0.6, 0.2, 0.45, 0.35, 0.4, 0.2, 0.5, 0.5, 1, 1, 0, 1, 2], defs: [], texts: [], pos: -1, slot: 0, bpm: 120, app: true, host: false, play: false, scan: 0, of: 0, fail: false, pal: 0, exp: false };
+const GROOVE_NAMES = ['free', 'four on the floor', 'half-time', 'breakbeat', '2-step', 'dembow', 'triplets'];
+let S = { p: [0.6, 0.2, 0.45, 0.35, 0.4, 0.2, 0.5, 0.5, 1, 1, 0, 1, 2, 0, 0], defs: [], texts: [], k: [[], [], [], [], []], seen: true, pos: -1, slot: 0, bpm: 120, app: true, host: false, play: false, scan: 0, of: 0, fail: false, pal: 0, exp: false };
 let P = PALETTES[0];
-let fxView = false, help = false, bars = 1, scale = 1, dpr = 1;
+let fxView = false, help = false, all = false, choosing = false, sel = -1, hint = 1, bars = 1, scale = 1, dpr = 1;
 let message = '', messageEnd = 0;
 let hot = null, press = null, boxes = [], queued = false;
 /* Draws soon, once for however many changes. Not requestAnimationFrame, which stops in a covered window. */
@@ -160,7 +161,12 @@ const HELP = {
   bpm: ['Tempo', 'Drag up or down, or click and type. In a DAW it follows the song.'],
   root: ['Key', 'The home note. Set it to the key your song is in, and every note in the phrase moves to fit.'],
   scale: ['Scale', 'The notes the phrase may use. Minor and Major fit most songs. You can also load a .scl file.'],
-  keep: ['Keep', 'Four places to store phrases you like. Click an empty one to store this phrase, click it again later to hear it.'],
+  slot: ['What you hear', 'Live is the phrase you work on. 1 to 4 are phrases you kept, each with its own knobs. Click one to hear it. Change something and it opens in Live, and the keep stays as it was.'],
+  empty: ['Empty', 'Frees this place.'],
+  swap: ['Replace', 'Puts what you hear now in this place.'],
+  keep: ['Keep', 'Saves what you hear, knobs and all, in the next free place.'],
+  groove: ['Groove', 'The pattern the kick, snare and hats build on. Free leaves it to chance. Triplets puts three hits on a beat.'],
+  swing: ['Swing', 'Makes every second step late. Drag it. 67 % is a triplet shuffle. Triplets have no swing. Double-click for none.'],
   bars: ['Length', 'How many bars you get when you drag a file out. The fill comes in the last bar.'],
   xwav: ['WAV', 'Press and drag into your project: the whole phrase as one audio file.'],
   xstems: ['Stems', 'Press and drag into your project: drums, notes and textures as three audio files.'],
@@ -170,13 +176,24 @@ const HELP = {
   steps: ['Steps', 'Switches the grid between hits and effects. In the effects view, click a hit to change its effect, shift-click to go back: r reverse, s stutter, f freeze, c comb, d delay, b buzz, t tape stop.'],
   cell: ['Step', 'Click to add or remove a hit. Drag to paint. Hits you add always play, whatever the knobs say.'],
   cellfx: ['Step effect', 'Click to change this hit\u2019s effect, shift-click to go back.'],
-  row: ['Layer', 'One sample and its 16 steps. Click the name to hold it, so New phrase and New sounds leave it alone.'],
-  drop: ['Remove', 'Takes this one sample out of the phrase. New sounds puts another in its place.'],
+  row: ['Sample', 'Click a name to set this sample\u2019s volume, pitch, pan and length.'],
+  lock: ['Lock', 'New phrase and New sounds leave a locked sample alone.'],
+  dice: ['Another sound', 'Swaps only this sample. The rhythm stays.'],
+  drop: ['Remove', 'Takes this sample out of the phrase. Its name stays here, so you can put it back.'],
+  back: ['Put back', 'This sample is out of the phrase. Click to put it back as it was.'],
+  more: ['Quiet samples', 'Samples with no hits right now. Turn up Density to hear more of them.'],
+  trim0: ['Volume', 'How loud this sample is. Drag up or down. Double-click to reset.'],
+  trim1: ['Pitch', 'Moves this sample up or down in semitones, 12 to an octave. Other moves can leave the key. Notes you placed by hand stay where they are. Double-click to reset.'],
+  trim2: ['Pan', 'Left or right. Double-click to reset.'],
+  trim3: ['Length', 'How long this sample\u2019s hits last. Ones you set by hand stay. Double-click to reset.'],
+  shut: ['Close', 'Hides these settings.'],
+  nohint: ['Hide tips', 'Hides these first steps for good.'],
   blend: ['Blend', 'A new sound Marrow makes by melting two of your samples together. The Morph knob brings it in.'],
   grid: ['Notes', 'Every note in the phrase. Up is higher, left to right is one bar. Drag a note up or down to change it.'],
   note: ['Note', 'Drag up or down to put it on another note of the scale.'],
+  dot: ['Length', 'Drag the dot to the right to play more of the sample, past its slice and on into the loop. Double-click for the length it had.'],
   drums: ['Drums', 'The hits that have no note, one line for each layer.'],
-  ghost: ['Pad', 'A soft, blurred chord that plays under everything, made from the notes in the phrase. Click to turn it on or off.'],
+  ghost: ['Pad', 'A soft, blurred chord under everything, made from the notes in the phrase. Click to turn it on or off, drag up or down for its volume.'],
   fill: ['Fill', 'Every fourth bar ends with a short pattern played three times, and the last hit lands on beat one. Click to turn it on or off.'],
   knob0: ['Density', 'How many hits play. All the way down leaves only the first beat and the hits you added.'],
   knob1: ['Break', 'Takes hits out of part of the bar. At the top, half the bar is empty. The first beat and the hits you added stay.'],
@@ -186,56 +203,168 @@ const HELP = {
   knob5: ['Drift', 'Makes the timing looser and more human.'],
   knob6: ['Pad level', 'How loud the soft pad is.'],
   knob7: ['Level', 'The volume of everything.'],
-  phrase: ['New phrase', 'New rhythms and notes from the same samples. Layers you hold stay.'],
-  sounds: ['New sounds', 'New samples on the same rhythm. Layers you hold stay.'],
+  phrase: ['New phrase', 'New rhythms and notes from the same samples. Locked samples stay.'],
+  sounds: ['New sounds', 'New samples on the same rhythm. Locked samples stay.'],
   undo: ['Undo', 'One change back.'],
   redo: ['Redo', 'One change forward again.'],
   pal: ['Colours', 'Three looks for the window.'],
   grip: ['Size', 'Drag to resize the window. Double-click for the normal size.'],
   choose: ['Samples', 'Choose a folder of samples to start.'],
 };
-const BACK = 'This is a keep, so nothing here can change. Click the red number at the top to go back to the live phrase.';
 const about = b => HELP[b.id] || HELP[b.id.replace(/\d.*$/, '')] || null;
 function tipOf(b) { const a = about(b); return (a ? a[1] : '') + (b.tip ? (a ? ' ' : '') + b.tip : ''); }
 
 /* ---------------------------------------------------------------- the phrase */
 
-const LIST_X = 20, STEP_X = 158, CELL = 9.4,  TOP = 64, ROW = 14.4, LOOM_X = 378, LOOM_R = W - 20, LOOM_W = LOOM_R - LOOM_X, STEP_W = LOOM_W / 16;
-const PITCH_H = 236, STRIP = TOP + PITCH_H + 14, STRIP_H = 98, FOCAL_X = 322, FOCAL_Y = TOP + ROW * 12.5, KNOB_Y = H - 78;
+const LIST_X = 20, STEP_X = 196, CELL = 9.4, TOP = 92, LIST_H = 384, LOOM_X = 398, LOOM_R = W - 20, LOOM_W = LOOM_R - LOOM_X, STEP_W = LOOM_W / 16;
+const PITCH_H = 236, STRIP = TOP + PITCH_H + 14, STRIP_H = 92, LINE_Y = STRIP + STRIP_H + 24, KNOB_Y = H - 78;
+const KEPT = [DENSITY, BREAK, SIZE, PITCH, MORPH, DRIFT, GHOST_LEVEL, GHOST, FILL, SWING]; /* what a keep remembers, in marrow_core's order */
 
 const playing = () => S.pos >= 0;
-const shown = () => playing() ? S.slot : S.p[SLOT];
+const shown = () => S.p[SLOT];
 function phrase() { return view && view.slots && (view.slots[shown()] || view.slots[0]) || null; }
-const heard = h => h[1] <= S.p[DENSITY] && h[2] >= S.p[BREAK];
-const morphed = h => h[1] <= S.p[MORPH] && h[2] >= S.p[BREAK];
+const lit = (h, density, gap) => h[1] <= density && h[2] >= gap;
+const heard = h => lit(h, S.p[DENSITY], S.p[BREAK]);
+const morphed = h => lit(h, S.p[MORPH], S.p[BREAK]);
 const hz = h => h[7 + Math.round(S.p[PITCH] * 4)];
-const len = h => h[4] + (h[5] - h[4]) * S.p[SIZE] * S.p[SIZE];
+/* A hit ends with its sound, unless its effect holds it. */
+const len = h => { const want = h[4] + (h[5] - h[4]) * S.p[SIZE] * S.p[SIZE]; return h[3] === 3 || h[3] === 7 ? want : Math.min(want, h[12] * S.bpm / 15); };
+/* Where a step sits in the bar: three to a beat in triplets, and later when it swings. */
+const lag = (ph, s) => ph.groove === TRIPLETS ? (s % 4) / 3 : s % 2 ? S.p[SWING] / 2 : 0;
+const used = (ph, s) => ph.groove !== TRIPLETS || s % 4 !== 3;
+const stepX = (ph, s) => LOOM_X + (s + lag(ph, s)) * STEP_W;
+function nowStep(ph) {
+  if (!playing()) return -1;
+  const at = ((S.pos % 16) + 16) % 16;
+  return ph.groove === TRIPLETS ? Math.floor(at / 4) * 4 + Math.floor(at % 4 * 0.75) : Math.floor(at);
+}
 
 /* What is heard of a phrase now, as rows of hits: 24 layers, then the chimera. */
 function rows(ph) {
   const bar = Math.floor(S.pos / 16), step = S.pos - bar * 16;
   const answer = playing() && S.p[FILL] && ph.fill.length && ((bar % 4) + 4) % 4 === 3 && step >= ph.fill_from;
-  const out = ph.layers.map((L, i) => ({
-    name: L.name, held: L.held && !L.off, lost: L.lost, off: L.off, key: L.key, i, own: L.hits.filter(heard), /* without the fill, for editing */
-    hits: answer ? L.hits.filter(h => h[0] < ph.fill_from && heard(h)).concat(ph.fill.filter(t => t.layer === i && t.hit[0] < 16).map(t => t.hit)) : L.hits.filter(heard),
-  }));
-  const names = ph.parents.map(k => ph.layers[k] ? ph.layers[k].name : '');
-  out.push({ name: names.join(' × '), made: true, i: -1, hits: ph.chimera.filter(h => morphed(h) && !(answer && h[0] >= ph.fill_from)) });
+  const out = ph.layers.map((L, i) => {
+    const own = L.hits.filter(h => heard(h) && used(ph, h[0])); /* without the fill, for editing */
+    return { L, i, own, name: L.name, hits: answer ? own.filter(h => h[0] < ph.fill_from).concat(ph.fill.filter(t => t.layer === i && t.hit[0] < 16).map(t => t.hit)) : own };
+  });
+  out.push({ made: true, i: -1, hits: ph.chimera.filter(h => morphed(h) && !(answer && h[0] >= ph.fill_from)) });
   return out;
 }
-function noteY(ph, f) {
-  const c = 1200 * Math.log2(f / (16.351597831287414 * 2 ** (ph.root / 12))), at = c - ph.period * Math.floor((c + 1) / ph.period);
-  return TOP + PITCH_H - 11 - Math.max(0, at / ph.period) * (PITCH_H - 22);
+/* Height of a pitch in a plot of height `h`: 0 is the home note, and so is `h`. */
+function rise(ph, f) {
+  const c = 1200 * Math.log2(f / (16.351597831287414 * 2 ** (ph.root / 12)));
+  return Math.max(0, (c - ph.period * Math.floor((c + 1) / ph.period)) / ph.period);
+}
+const noteY = (ph, f) => TOP + PITCH_H - 11 - rise(ph, f) * (PITCH_H - 22);
+
+function padlock(x, y, shut, color) {
+  ctx.fillStyle = color; ctx.fillRect(x, y + 4, 8, 6);
+  ctx.beginPath(); ctx.arc(x + 4, y + 3.5, 2.6, Math.PI, 0); ctx.lineTo(x + 6.6, y + (shut ? 4.5 : 2.5)); ctx.moveTo(x + 1.4, y + 3.5); ctx.lineTo(x + 1.4, y + 4.5);
+  ctx.strokeStyle = color; ctx.lineWidth = 1.3; ctx.stroke();
+}
+function die(x, y, color) {
+  ctx.strokeStyle = color; ctx.lineWidth = 1.1; ctx.strokeRect(x + 0.5, y + 0.5, 9, 9);
+  ctx.fillStyle = color; [[2, 2], [6, 2], [4, 4], [2, 6], [6, 6]].forEach(([a, b]) => ctx.fillRect(x + a, y + b, 1.9, 1.9));
+}
+/* A phrase as a small picture: its notes above, its drums below. */
+function thumb(ph, k, x, y, w, h, color) {
+  ctx.fillStyle = color;
+  ph.layers.forEach(L => L.hits.forEach(q => {
+    if (!lit(q, k[0], k[1])) return;
+    const px = x + q[0] / 16 * w, f = q[8];
+    if (!f) ctx.fillRect(px, y + h - 3, w / 16 - 1.2, 2.4); else ctx.fillRect(px, y + (h - 8) * (1 - rise(ph, f)), w / 16 * 1.5, 2);
+  }));
+}
+const knobsOf = i => S.k[i].length ? S.k[i] : KEPT.map(id => S.p[id]);
+/* Live and the four keeps. */
+function slots() {
+  const w = 92, gap = (LOOM_W - 5 * w) / 4, y = 42, h = 36;
+  for (let i = 0; i < 5; i++) {
+    const x = LOOM_X + i * (w + gap), ph = view.slots[i], full = !!ph && ph.layers.length > 0, on = shown() === i && full, over = hot === 'slot' + i || hot === 'empty' + i || hot === 'swap' + i;
+    notched(x, y, w, h, 5);
+    if (full) { ctx.fillStyle = on ? P.bone : choosing && i ? P.pinkSoft : P.dim; ctx.fill(); }
+    else { ctx.strokeStyle = over ? P.ash : P.dim; ctx.lineWidth = 1; ctx.stroke(); }
+    if (on) { ctx.fillStyle = P.red; ctx.fillRect(x, y, 3, h); }
+    text(i ? String(i) : 'live', x + 9, y + 13, F.monoB, on ? P.bg : full ? P.bone : P.ash);
+    if (full) thumb(ph, knobsOf(i), x + 9, y + 15, w - 18, 17, on ? P.pink : P.boneMid);
+    else text(i && over ? 'keep here' : 'empty', x + 9, y + 28, F.mono, P.ash);
+    box('slot' + i, x, y, w, h, { on: () => { if (!full || (choosing && i)) { if (i) store(i); } else go(i); } });
+    if (!full || !i) continue;
+    if (choosing) text('replace', x + w - 8, y + 13, F.monoB, P.red, 'right');
+    else if (over) {
+      const c = on ? P.bg : P.boneMid;
+      text('×', x + w - 11, y + 13, F.bold, hot === 'empty' + i ? P.red : c, 'center');
+      box('empty' + i, x + w - 18, y, 18, 17, { on: () => post({ t: 'do', what: FORGET, a: i - 1, b: 0 }) });
+      if (!on) { text('replace', x + w - 21, y + 13, F.mono, hot === 'swap' + i ? P.red : c, 'right'); box('swap' + i, x + w - 66, y, 46, 17, { on: () => store(i) }); }
+    }
+  }
+}
+
+const TRIMS = [['vol', v => (v > 0 ? '+' : '') + v + ' dB', -36, 12, 0, 3], ['pitch', v => (v > 0 ? '+' : '') + v, -24, 24, 0, 5], ['pan', v => !v ? 'middle' : Math.abs(v) + (v < 0 ? ' left' : ' right'), -100, 100, 0, 0.8], ['length', v => v + ' %', 10, 400, 100, 0.6]];
+/* The settings of the sample that was clicked, as words to drag. */
+function trims(ph) {
+  let x = LOOM_X;
+  TRIMS.forEach(([name, show, , , def], k) => {
+    const v = ph.layers[sel].trim[k], id = 'trim' + k, over = hot === id || (press && press.b.id === id);
+    text(name, x, LINE_Y, F.mono, P.ash);
+    const a = width(name, F.mono) + 5, s = show(v);
+    text(s, x + a, LINE_Y, F.monoB, v !== def ? P.red : over ? P.bone : P.boneMid);
+    const w = a + width(s, F.monoB);
+    line(x + a, LINE_Y + 4, x + w, LINE_Y + 4, over ? P.ash : P.dim, 1);
+    box(id, x - 5, LINE_Y - 13, w + 10, 21, { trim: [sel, k], cursor: 'ns-resize' });
+    x += w + 15;
+  });
+  text('×', x + 2, LINE_Y, F.bold, hot === 'shut' ? P.red : P.ash, 'center');
+  box('shut', x - 6, LINE_Y - 13, 16, 21, { on: () => { sel = -1; } });
+}
+
+function drawRow(ph, r, y, rh, now, focus) {
+  const { L, i } = r, over = focus === i, picked = sel === i, x = LIST_X + 16;
+  if (L.off) {
+    const s = fit(L.name, F.body, 108), on = hot === 'back' + i;
+    text(s, x, y + 10.5, F.body, on ? P.boneMid : P.ash);
+    line(x, y + 7, x + width(s, F.body), y + 7, P.ash, 1);
+    text('put back', STEP_X - 8, y + 10.5, F.mono, on ? P.red : P.ash, 'right');
+    return box('back' + i, LIST_X - 4, y - 2, STEP_X + 16 * CELL - LIST_X + 4, rh, { on: () => post({ t: 'do', what: DROP, a: i, b: 1 }) });
+  }
+  if (picked) { ctx.fillStyle = P.pinkSoft; ctx.fillRect(x - 4, y - 1.5, STEP_X - x - 1, Math.min(rh - 1, 16)); }
+  padlock(LIST_X, y + 1, L.held, L.held ? P.red : over ? P.ash : P.dim);
+  const font = L.held || picked ? F.bold : F.body;
+  text(fit(L.name, font, over ? 112 : 152), x, y + 10.5, font, L.lost ? P.pinkDim : L.held || over || picked ? P.bone : r.own.length ? P.boneMid : P.ash);
+  box('row' + i, LIST_X + 12, y - 2, STEP_X - LIST_X - 14, rh, { on: () => { sel = picked ? -1 : i; }, tip: L.name + '.' + (L.key ? ` In ${L.key}.` : '') + (L.lost ? ' The file has moved.' : '') });
+  box('lock' + i, LIST_X - 4, y - 2, 16, rh, { on: () => { post({ t: 'do', what: HOLD, a: i, b: L.held ? 0 : 1 }); step(2); } });
+  if (over) {
+    if (!L.held && view.samples) { die(STEP_X - 36, y + 1.5, hot === 'dice' + i ? P.red : P.ash); box('dice' + i, STEP_X - 41, y - 2, 20, rh, { on: () => post({ t: 'do', what: REROLL, a: i, b: 0 }) }); }
+    text('×', STEP_X - 12, y + 10.5, F.bold, hot === 'drop' + i ? P.red : P.ash, 'center');
+    box('drop' + i, STEP_X - 20, y - 2, 17, rh, { on: () => post({ t: 'do', what: DROP, a: i, b: 0 }) });
+  }
+  for (let s = 0; s < 16; s++) {
+    if (!used(ph, s)) continue;
+    const h = r.hits.find(h => h[0] === s), mine = r.own.find(h => h[0] === s), cx = STEP_X + s * CELL, id = (fxView ? 'cellfx' : 'cell') + i + '_' + s;
+    if (fxView && h && h[3]) text(FX[h[3]], cx + 3.7, y + 10, F.monoB, s === now ? P.bone : P.red, 'center');
+    else { ctx.fillStyle = !h ? (hot === id ? P.pinkDim : P.dim) : s === now || h[3] ? P.red : L.held ? P.bone : P.boneMid; ctx.fillRect(cx, y + (fxView && h ? 5 : 2), 7.4, fxView && h ? 4 : 9); }
+    box(id, cx - 1, y - 2, CELL, rh, { cell: [i, s, mine], tip: fxView ? (mine ? 'Now: ' + FX_NAMES[mine[3]] + '.' : 'No hit here.') : '' });
+  }
+}
+/* A hit's tail, and the dot at its end that makes it longer. */
+function tail(r, h, x, y, color) {
+  const id = `dot${r.i}_${h[0]}`, held = press && press.b.id === id, w = Math.max(8, len(h) * STEP_W - 3), end = Math.min(LOOM_R - 3, x + w), over = held || hot === id;
+  ctx.fillStyle = color; ctx.fillRect(x, y - 0.8, end - x, 1.6);
+  if (r.made || !r.own.includes(h)) return;
+  ctx.beginPath(); ctx.arc(end, y, over ? 4 : 2.3, 0, Math.PI * 2); ctx.fillStyle = over ? P.red : color; ctx.fill();
+  if (held) text(h[5] + (h[5] > 1 ? ' steps' : ' step'), Math.min(end, LOOM_R - 40), y - 8, F.monoB, P.red, 'center');
+  /* Never over the start, which is there to be moved. */
+  const from = Math.max(x + 9, end - 6);
+  box(id, from, y - 6, Math.max(6, end + 6 - from), 12, { len: [r.i, h[0], x, h], cursor: 'ew-resize', tip: r.name + '.' });
 }
 function drawPhrase(ph) {
-  const now = playing() ? Math.floor(S.pos) % 16 : -1, all = rows(ph), live = shown() === 0;
+  const now = nowStep(ph), every = rows(ph), made = every.pop(), on = r => r.own.length || r.L.held || r.L.off || r.i === sel;
+  const show = every.filter(r => all || on(r)), quiet = every.filter(r => !on(r)).length, rh = Math.min(19, LIST_H / (show.length + 2));
+  const at = hot && hot.match(/^(row|lock|dice|drop|cell|cellfx|note|dot)(\d+)/), focus = at ? Number(at[2]) : sel;
 
-  if (S.p[GHOST]) {
-    ctx.fillStyle = dither(P.ghostDit, 0.08 + 0.4 * S.p[GHOST_LEVEL], 2);
-    ctx.fillRect(LOOM_X, TOP + 6, LOOM_W, PITCH_H - 12);
-  }
+  if (S.p[GHOST]) { ctx.fillStyle = dither(P.ghostDit, 0.08 + 0.4 * S.p[GHOST_LEVEL], 2); ctx.fillRect(LOOM_X, TOP + 6, LOOM_W, PITCH_H - 12); }
   /* Under everything else in the plot, so only help mode sees them. */
-  box('grid', LOOM_X - 34, TOP, LOOM_W + 34, PITCH_H, { tip: live ? '' : BACK });
+  box('grid', LOOM_X - 34, TOP, LOOM_W + 34, PITCH_H, {});
   box('drums', LOOM_X, STRIP, LOOM_W, STRIP_H, {});
   /* The scale: the home note at the bottom and again at the top. Names give way when an own scale has more notes than fit. */
   const degrees = ph.cents.concat([ph.period]);
@@ -248,7 +377,6 @@ function drawPhrase(ph) {
     last = y;
     text(home || known ? NOTES[(ph.root + (home ? 0 : near)) % 12] : String(Math.round(c)), LOOM_X - 8, y + 3.5, F.axis, home ? P.bone : P.boneMid, 'right');
   });
-
   if (playing()) {
     const x = LOOM_X + (S.pos % 16) / 16 * LOOM_W, from = Math.max(LOOM_X, x - 44), t = P.trail;
     const g = ctx.createLinearGradient(x - 44, 0, x, 0);
@@ -259,75 +387,62 @@ function drawPhrase(ph) {
     line(x, TOP, x, STRIP + STRIP_H, P.red, 1.1);
   }
 
-  const drums = all.filter(r => r.hits.some(h => !hz(h))), stripRow = Math.min(12, STRIP_H / Math.max(1, drums.length)), end = STEP_X + 16 * CELL + 2;
-  all.forEach((r, i) => {
-    const y = TOP + i * ROW, mid = y + 6, quiet = !r.hits.length, over = hot === 'row' + i;
-    const firing = r.hits.find(h => Math.floor(h[0]) === now);
-    ctx.beginPath(); ctx.arc(LIST_X + 3, mid, 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = r.held ? P.red : r.made ? P.pink : over ? P.pinkDim : P.dim; ctx.fill();
-    const font = r.held || r.made ? F.bold : F.body, here = live && !r.made && !r.off && (over || hot === 'drop' + i);
-    text(fit(r.off ? 'removed' : r.name, font, STEP_X - LIST_X - (here ? 32 : 18)), LIST_X + 12, y + 10, font, r.off ? P.dim : r.lost ? P.pinkDim : r.made ? P.pink : r.held || over ? P.bone : quiet ? P.ash : P.boneMid);
-    const at = new Map(r.hits.map(h => [Math.floor(h[0]), h]));
-    if (r.made) box('blend', LIST_X - 4, y - 1, end - LIST_X + 4, ROW, {});
-    else {
-      const key = r.key ? ` In ${r.key}.` : '';
-      box('row' + i, LIST_X - 4, y - 1, STEP_X - LIST_X + 2, ROW, live && !r.off ? { on: () => post({ t: 'do', what: HOLD, a: i, b: r.held ? 0 : 1 }), tip: r.name + '.' + key + (r.lost ? ' The file has moved.' : r.held ? ' Held: click to let go.' : '') } : { tip: r.off ? 'Removed.' : r.name + '.' + key + ' ' + BACK });
-      if (here) {
-        text('×', STEP_X - 11, y + 10, F.bold, hot === 'drop' + i ? P.red : P.ash, 'center');
-        box('drop' + i, STEP_X - 18, y - 1, 14, ROW, { on: () => post({ t: 'do', what: DROP, a: i, b: 0 }) });
-      }
-    }
-    for (let s = 0; s < 16; s++) {
-      const h = at.get(s), cx = STEP_X + s * CELL, id = (fxView ? 'cellfx' : 'cell') + i + '_' + s, can = live && !r.made && !r.off, mine = can && r.own.find(h => Math.floor(h[0]) === s);
-      if (fxView && h && h[3]) text(FX[h[3]], cx + 3.7, y + 9.5, F.monoB, s === now ? P.bone : P.red, 'center');
-      else {
-        ctx.fillStyle = !h ? (can && hot === id ? P.pinkDim : P.dim) : s === now || (h[3] && !r.made) ? P.red : r.made ? dither(P.pink, 0.72, 1) : r.held ? P.bone : P.boneMid;
-        ctx.fillRect(cx, y + (fxView && h ? 4 : 2), 7.4, fxView && h ? 4 : 8);
-      }
-      if (!r.made) box(id, cx - 1, y - 1, CELL, ROW, can ? { cell: [i, s, mine], tip: fxView ? (mine ? 'Now: ' + FX_NAMES[mine[3]] + '.' : 'No hit here.') : '' } : { tip: live ? '' : BACK });
-    }
+  show.forEach((r, n) => drawRow(ph, r, TOP + n * rh, rh, now, focus));
+  const by = TOP + show.length * rh;
+  ctx.beginPath(); ctx.arc(LIST_X + 4, by + 7, 2.5, 0, Math.PI * 2); ctx.fillStyle = P.pink; ctx.fill();
+  text('blend of two', LIST_X + 16, by + 10.5, F.bold, P.pink);
+  for (let s = 0; s < 16; s++) if (used(ph, s)) { ctx.fillStyle = made.hits.some(h => h[0] === s) ? dither(P.pink, 0.72, 1) : P.dim; ctx.fillRect(STEP_X + s * CELL, by + 2, 7.4, 9); }
+  const names = ph.parents.map(k => ph.layers[k] ? ph.layers[k].name : '').join(' and ');
+  box('blend', LIST_X - 4, by - 2, STEP_X + 16 * CELL - LIST_X + 4, rh, { tip: ph.chimera.length ? 'Now: ' + names + '.' : '' });
+  if (quiet || all) {
+    text(all ? 'hide quiet samples' : `+ ${quiet} quiet sample${quiet > 1 ? 's' : ''}`, LIST_X + 16, by + rh + 10.5, F.mono, hot === 'more' ? P.bone : P.ash);
+    box('more', LIST_X, by + rh - 2, 150, Math.min(17, rh), { on: () => { all = !all; } });
+  }
 
-    if (r.held || firing || (r.made && !quiet)) {
-      ctx.globalAlpha = firing || r.made ? 0.92 : 0.48;
-      line(end, mid, FOCAL_X, FOCAL_Y, r.made ? P.pink : firing ? P.red : P.thread, firing || r.made ? 1.15 : 0.85);
-      ctx.globalAlpha = 1;
-    }
-    const d = drums.indexOf(r);
-    if (d >= 0) for (let s = 0; s < 16; s++) {
-      const h = at.get(s);
-      ctx.fillStyle = h && !hz(h) ? (s === now || h[3] ? P.red : r.held ? P.bone : P.boneMid) : P.dim;
-      ctx.fillRect(LOOM_X + s * STEP_W + 1, STRIP + d * stripRow, STEP_W - 4, Math.min(6.5, stripRow - 2));
-    }
-    r.hits.forEach(h => {
-      const f = press && press.to !== undefined && press.b.id === `note${i}_${h[0]}` ? press.to : hz(h);
-      if (!f) return;
-      const x = LOOM_X + h[0] * STEP_W + 1, w = Math.min(LOOM_R - x, Math.max(8, len(h) * STEP_W - 3)), ny = noteY(ph, f), on = Math.floor(h[0]) === now;
-      if (r.made) {
-        ctx.fillStyle = P.bg; ctx.fillRect(x, ny - 4.5, w, 9);
-        ctx.fillStyle = dither(P.pink, 0.65, 1.5); ctx.fillRect(x, ny - 4.5, w, 9);
-        ctx.strokeStyle = P.pink; ctx.lineWidth = 0.85; ctx.strokeRect(x + 0.5, ny - 4, w - 1, 8);
-      } else {
-        /* The start is solid and the tail thin, so notes that ring over each other can still be told apart. */
-        ctx.fillStyle = on || h[3] ? P.red : r.held ? P.bone : P.boneMid;
-        ctx.fillRect(x, ny - 3.2, Math.min(w, 9), 6.5);
-        ctx.fillRect(x, ny - 0.8, w, 1.6);
-      }
-      if (live && !r.made && !r.off && r.own.includes(h)) box(`note${i}_${h[0]}`, x - 2, ny - 6, Math.min(w, 18) + 4, 12, { note: [i, h[0], h, ph], cursor: 'ns-resize' });
-      if (h[3]) text(FX[h[3]], x, ny - 6, F.monoB, P.red);
-      if (on) line(FOCAL_X, FOCAL_Y, x, ny, r.made ? P.pink : P.red, 1);
+  const color = (r, h) => h[0] === now || h[3] ? P.red : focus === r.i || r.L.held ? P.bone : focus >= 0 ? P.pinkDim : P.boneMid;
+  const drums = every.filter(r => r.hits.some(h => !hz(h))), sr = Math.min(12, STRIP_H / Math.max(1, drums.length)), wide = ph.groove === TRIPLETS ? STEP_W * 4 / 3 : STEP_W;
+  drums.forEach((r, d) => {
+    const y = STRIP + d * sr, th = Math.min(6.5, sr - 2), mine = r.hits.filter(h => !hz(h));
+    for (let s = 0; s < 16; s++) if (used(ph, s) && !mine.some(h => h[0] === s)) { ctx.fillStyle = P.dim; ctx.fillRect(stepX(ph, s) + 1, y, Math.min(wide - 4, LOOM_R - stepX(ph, s) - 1), th); }
+    mine.forEach(h => {
+      const x = stepX(ph, h[0]) + 1, c = color(r, h);
+      tail(r, h, x, y + th / 2, c);
+      ctx.fillStyle = c; ctx.fillRect(x, y, 9, th);
     });
   });
-  ctx.beginPath(); ctx.arc(FOCAL_X, FOCAL_Y, 4.2, 0, Math.PI * 2); ctx.fillStyle = P.red; ctx.fill();
-  ctx.beginPath(); ctx.arc(FOCAL_X, FOCAL_Y, 6.8, 0, Math.PI * 2); ctx.strokeStyle = P.pink; ctx.lineWidth = 1; ctx.stroke();
+  every.forEach(r => r.hits.forEach(h => {
+    const id = `note${r.i}_${h[0]}`, f = press && press.to !== undefined && press.b.id === id ? press.to : hz(h);
+    if (!f) return;
+    const x = stepX(ph, h[0]) + 1, y = noteY(ph, f), c = hot === id && h[0] !== now ? P.bone : color(r, h);
+    tail(r, h, x, y, c);
+    /* The start is solid and the tail thin, so notes that ring over each other can still be told apart. */
+    ctx.fillStyle = c; ctx.fillRect(x, y - 3.2, 9, 6.5);
+    if (h[3]) text(FX[h[3]], x, y - 6, F.monoB, P.red);
+    if (r.own.includes(h)) box(id, x - 2, y - 6, 11, 12, { note: [r.i, h[0], h, ph], cursor: 'ns-resize', tip: r.name + '.' });
+  }));
+  made.hits.forEach(h => {
+    if (!hz(h)) return;
+    const x = stepX(ph, h[0]) + 1, y = noteY(ph, hz(h)), w = Math.min(LOOM_R - x, Math.max(9, len(h) * STEP_W - 3));
+    ctx.fillStyle = P.bg; ctx.fillRect(x, y - 4.5, w, 9);
+    ctx.fillStyle = dither(P.pink, 0.65, 1.5); ctx.fillRect(x, y - 4.5, w, 9);
+    ctx.strokeStyle = P.pink; ctx.lineWidth = 0.85; ctx.strokeRect(x + 0.5, y - 4, w - 1, 8);
+  });
 
-  /* The fill: its hits on a bracket under the steps it takes over in every fourth bar. */
-  const on = S.p[FILL] > 0, y = STRIP + STRIP_H + 9;
-  if (ph.fill.length) {
-    const x = LOOM_X + ph.fill_from * STEP_W, col = on ? P.pink : P.dim;
-    line(x, y, LOOM_R, y, col, 1); line(LOOM_R - 0.5, y - 5, LOOM_R - 0.5, y, col, 1);
-    new Set(ph.fill.map(t => t.hit[0])).forEach(s => { if (s < 16) line(LOOM_X + s * STEP_W + 0.5, y - 5, LOOM_X + s * STEP_W + 0.5, y, col, 1); });
+  const w = tab('fill', LOOM_R, LINE_Y, 'fill', { active: S.p[FILL] > 0, pink: true, right: true, on: () => toggle(FILL) });
+  tab('ghost', LOOM_R - w - 6, LINE_Y, S.p[GHOST] ? 'pad ' + Math.round(S.p[GHOST_LEVEL] * 100) + ' %' : 'pad', { active: S.p[GHOST] > 0, pink: true, right: true, cursor: 'ns-resize', slide: GHOST_LEVEL, on: () => toggle(GHOST) });
+  if (sel >= 0 && ph.layers[sel] && !ph.layers[sel].off) trims(ph);
+  else if (!S.seen && HINTS[hint]) {
+    text(HINTS[hint], LOOM_X, LINE_Y, F.body, P.boneMid);
+    const x = LOOM_X + width(HINTS[hint], F.body) + 12;
+    text('×', x, LINE_Y, F.bold, hot === 'nohint' ? P.red : P.ash, 'center');
+    box('nohint', x - 8, LINE_Y - 13, 16, 21, { on: () => { S.seen = true; post({ t: 'seen' }); } });
   }
-  tab('fill', LOOM_R, y + 16, 'fill', { active: on, pink: true, right: true, on: () => toggle(FILL) });
+}
+/* The first steps, one at a time, until they have been taken once. */
+const HINTS = ['', 'Press New phrase until something catches you.', 'Lock the samples you like. New phrase leaves them be.', 'Keep saves this phrase, so you can go on freely.', 'Click a keep to hear it. Drag wav into your DAW.'];
+function step(done) {
+  if (S.seen || hint !== done) return;
+  if (++hint === HINTS.length) { S.seen = true; post({ t: 'seen' }); }
 }
 
 /* ---------------------------------------------------------------- the window */
@@ -346,81 +461,73 @@ function render() {
   ctx.fillStyle = P.bg; ctx.fillRect(0, 0, pw, ph0);
   ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
 
-  const ph = phrase(), some = !!ph && ph.layers.length > 0, kept = !!view && view.slots.slice(1).some(Boolean);
-  /* Top line: transport and tuning on the left, keeps and exports on the right. */
+  const ph = phrase(), some = !!ph && ph.layers.length > 0, kept = !!view && view.slots.slice(1).some(Boolean), loaded = !!view && view.samples > 0, scanning = S.of > 0;
+  if (!some || !ph.layers[sel] || ph.layers[sel].off) sel = -1;
+  /* Top line: transport, tuning and feel on the left, the window's own things on the right. */
   text('Marrow', 20, 26, F.title, P.bone);
   let x = 92;
-  if (some) x += tab('play', x, 25, S.host ? 'host' : S.play ? 'stop' : 'play', { active: S.play || S.host, on: S.host ? null : () => post({ t: 'play', v: S.play ? 0 : 1 }) }) + 8;
+  if (some) x += tab('play', x, 25, S.host ? 'host' : S.play ? 'stop' : 'play', { active: S.play || S.host, on: S.host ? null : () => post({ t: 'play', v: S.play ? 0 : 1 }) }) + 14;
   const word = (id, s, o) => { const w = width(s, F.monoB); text(s, x, 25, F.monoB, hot === id ? P.bone : P.boneMid); box(id, x - 4, 13, w + 8, 17, o); x += w + 16; };
   word('bpm', (Math.round(S.bpm * 100) / 100) + ' bpm', S.app ? { bpm: true } : {});
   if (some) {
     const menu = id => ({ down: b => post({ t: 'menu', id, x: b.x * scale, y: (b.y + b.h) * scale }) });
-    word('root', 'key ' + NOTES[ph.root], menu(12));
+    word('root', 'key ' + NOTES[ph.root], menu(ROOT));
     x -= 8;
-    word('scale', fit(ph.scale || 'Own scale', F.monoB, 130), menu(11));
+    word('scale', fit(ph.scale || 'Own scale', F.monoB, 120), menu(SCALE));
+    word('groove', GROOVE_NAMES[ph.groove], menu(GROOVE));
+    /* Swing, a slider. */
+    const v = S.p[SWING], can = ph.groove !== TRIPLETS, over = hot === 'swing' || (press && press.b.id === 'swing');
+    text('swing', x, 25, F.mono, can ? P.ash : P.dim);
+    x += width('swing', F.mono) + 8;
+    line(x, 21.5, x + 70, 21.5, P.dim, 2);
+    if (can) { line(x, 21.5, x + 70 * v, 21.5, P.red, 2); ctx.fillStyle = P.bone; ctx.fillRect(x + 70 * v - 2, over ? 15 : 16.5, 4, over ? 13 : 10); text(Math.round(v * 100) + ' %', x + 79, 25, F.monoB, v ? P.red : P.boneMid); }
+    box('swing', x - 6, 11, 82, 21, can ? { across: [SWING, x, 70], cursor: 'ew-resize' } : {});
   }
   x = W - 20;
-  x -= tab('help', x, 25, '?', { active: help, right: true, on: () => { help = !help; touch(); } }) + 10;
-  if (some) {
-    ['midi', 'stems', 'wav'].forEach((name, k) => { x -= tab('x' + name, x, 25, name, { right: true, down: () => post({ t: 'x', id: 2 - k, v: bars }) }) + 4; });
-    x -= tab('bars', x, 25, bars + (bars > 1 ? ' bars' : ' bar'), { right: true, on: () => { bars = bars === 4 ? 1 : bars * 2; touch(); } }) + 4;
-    text(S.exp ? 'MAKING' : 'DRAG', x - 2, 25, F.monoB, S.exp ? P.red : P.ash, 'right');
-    x -= 44;
-  }
-  if (some || kept) {
-    for (let i = 4; i > 0; i--) {
-      const full = !!view.slots[i], on = shown() === i, next = !on && S.p[SLOT] === i, id = 'keep' + i;
-      x -= 18;
-      if (full || on) { notched(x, 13, 18, 17, 3); ctx.fillStyle = on ? P.red : next ? P.pinkDim : P.dim; ctx.fill(); }
-      else line(x, 29.5, x + 18, 29.5, hot === id ? P.ash : P.dim, 1);
-      text(String(i), x + 9, 25, F.monoB, on ? '#fff' : full ? P.bone : P.ash, 'center');
-      box(id, x, 13, 18, 17, { on: e => keep(i, full, e), tip: on ? 'Playing now: click to go back to the live phrase.' : full ? 'Full: click to play it, shift-click to replace it, option-click to empty it.' : 'Empty.' });
-      x -= 3;
-    }
-    text('KEEP', x - 4, 25, F.monoB, P.ash, 'right');
-  }
-
-  const scanning = S.of > 0;
-  const loaded = view && view.samples;
-  if (some || scanning || loaded) {
-    let at = LIST_X + tab('folder', LIST_X, 50, scanning ? `reading ${S.scan} of ${S.of}` : 'samples · ' + (view ? view.samples : 0), { active: scanning, on: () => post({ t: 'folder' }) }) + 6;
-    at += tab('clear', at, 50, 'clear', { on: () => act(CLEAR) }) + 6;
-    if (some) tab('steps', at, 50, fxView ? 'step fx' : 'steps', { active: fxView, on: () => { fxView = !fxView; touch(); } });
-  }
-  if (some) {
-    tab('ghost', LOOM_R, 50, 'pad', { active: S.p[GHOST] > 0, pink: true, right: true, on: () => toggle(GHOST) });
-    drawPhrase(ph);
-  } else {
-    text(scanning ? 'Listening to your samples' : view && view.samples ? 'Press New sounds' : 'Drop a folder of samples here', LIST_X, 262, F.lead, P.bone);
-    if (!scanning && !(view && view.samples)) stamp('choose', LIST_X + Math.ceil(width('Choose a folder', F.stamp)) + 28, 296, 'Choose a folder', true, { on: () => post({ t: 'folder' }) });
-  }
-
-  [['Density', P.bone], ['Break', P.pink], ['Size', P.bone], ['Pitch', P.red], ['Morph', P.pink]].forEach(([l, c], i) => knob(i, 52 + i * 82, KNOB_Y, 23, l, c));
-  [['Drift', P.bone], ['Pad', P.pink], ['Level', P.bone]].forEach(([l, c], i) => knob(DRIFT + i, 458 + i * 58, KNOB_Y + 10, 13, l, c));
-
-  const note = S.fail ? 'The engine stopped. Close and reopen Marrow' : message;
-  if (note) text(fit(note, F.monoB, 260), W - 20, KNOB_Y - 14, F.monoB, P.red, 'right');
-  if (view && (view.samples || view.undo || view.redo)) {
-    let r = W - 20;
-    if (view.samples) r -= stamp('sounds', r, KNOB_Y + 14, 'New sounds', false, { on: () => act(NEW_SOUNDS) }) + 8;
-    r -= view.samples ? stamp('phrase', r, KNOB_Y + 14, 'New phrase', true, { on: () => act(NEW_PHRASE) }) : 200;
-    const step = (id, ok, what) => {
-      const w = width(id, F.monoB);
-      text(id, r, KNOB_Y + 44, F.monoB, !ok ? P.dim : hot === id ? P.bone : P.boneMid);
-      if (ok) box(id, r - 4, KNOB_Y + 32, w + 8, 17, { on: () => act(what) });
-      r += w + 16;
-    };
-    step('undo', view.undo, UNDO);
-    step('redo', view.redo, REDO);
-  }
+  x -= tab('help', x, 25, '?', { active: help, right: true, on: () => { help = !help; } }) + 12;
   /* The palette: three chips, the one in use marked in red. */
   PALETTES.forEach((q, i) => {
-    const cx = W - 58 + i * 14, cy = KNOB_Y + 36;
-    ctx.fillStyle = q.bg; ctx.fillRect(cx, cy, 9, 9);
-    ctx.fillStyle = q.pink; ctx.fillRect(cx, cy + 6, 9, 3);
-    ctx.strokeStyle = S.pal === i ? P.red : P.dim; ctx.lineWidth = 1; ctx.strokeRect(cx - 0.5, cy - 0.5, 10, 10);
-    box('pal' + i, cx - 2, cy - 3, 13, 15, { on: () => { S.pal = i; post({ t: 'pal', v: i }); }, tip: q.name + '.' });
+    const cx = x - 42 + i * 14;
+    ctx.fillStyle = q.bg; ctx.fillRect(cx, 17, 9, 9);
+    ctx.fillStyle = q.pink; ctx.fillRect(cx, 23, 9, 3);
+    ctx.strokeStyle = S.pal === i ? P.red : P.dim; ctx.lineWidth = 1; ctx.strokeRect(cx - 0.5, 16.5, 10, 10);
+    box('pal' + i, cx - 2, 14, 13, 15, { on: () => { S.pal = i; post({ t: 'pal', v: i }); }, tip: q.name + '.' });
   });
+  x -= 56;
+  if (view && (loaded || view.undo || view.redo)) [['redo', view.redo, REDO], ['undo', view.undo, UNDO]].forEach(([id, ok, what]) => {
+    text(id, x, 25, F.monoB, !ok ? P.dim : hot === id ? P.bone : P.boneMid, 'right');
+    if (ok) box(id, x - 28, 13, 32, 17, { on: () => act(what) });
+    x -= 38;
+  });
+
+  if (some || scanning || loaded) {
+    let at = LIST_X + tab('folder', LIST_X, 64, scanning ? `reading ${S.scan} of ${S.of}` : 'samples · ' + (view ? view.samples : 0), { active: scanning, on: () => post({ t: 'folder' }) }) + 6;
+    at += tab('clear', at, 64, 'clear', { on: () => act(CLEAR) }) + 6;
+    if (some) tab('steps', at, 64, fxView ? 'step fx' : 'steps', { active: fxView, on: () => { fxView = !fxView; } });
+  }
+  if (some || kept) slots();
+  if (some) drawPhrase(ph);
+  else {
+    text(scanning ? 'Listening to your samples' : loaded ? 'Press New sounds' : 'Drop a folder of samples here', LIST_X, 262, F.lead, P.bone);
+    if (!scanning && !loaded) stamp('choose', LIST_X + Math.ceil(width('Choose a folder', F.stamp)) + 28, 296, 'Choose a folder', true, { on: () => post({ t: 'folder' }) });
+  }
+
+  [['Density', P.bone], ['Break', P.pink], ['Size', P.bone], ['Pitch', P.red], ['Morph', P.pink]].forEach(([l, c], i) => knob(i, 48 + i * 78, KNOB_Y, 23, l, c));
+  [['Drift', P.bone], ['Pad', P.pink], ['Level', P.bone]].forEach(([l, c], i) => knob(DRIFT + i, 432 + i * 54, KNOB_Y + 10, 13, l, c));
+
+  let r = W - 20;
+  if (some) r -= stamp('keep', r, KNOB_Y - 14, choosing ? 'Cancel' : 'Keep', false, { on: keep }) + 8;
+  if (loaded) r -= stamp('sounds', r, KNOB_Y - 14, 'New sounds', false, { on: () => { act(NEW_SOUNDS); step(1); } }) + 8;
+  if (some) stamp('phrase', r, KNOB_Y - 14, 'New phrase', true, { on: () => { act(NEW_PHRASE); step(1); } });
+  const note = S.fail ? 'The engine stopped. Close and reopen Marrow' : choosing ? 'All four are full. Click the one to replace' : message;
+  if (note) text(fit(note, F.monoB, 284), W - 20, KNOB_Y + 32, F.monoB, P.red, 'right');
+  else if (some) text(S.exp ? 'making the file' : 'drag to your DAW', W - 20, KNOB_Y + 32, F.monoB, S.exp ? P.red : P.ash, 'right');
+  if (some) {
+    /* Everything that leaves for the DAW, in one place. */
+    r = W - 20;
+    ['midi', 'stems', 'wav'].forEach((name, k) => { r -= tab('x' + name, r, KNOB_Y + 53, name, { right: true, down: () => { post({ t: 'x', id: 2 - k, v: bars }); step(4); } }) + 4; });
+    tab('bars', r, KNOB_Y + 53, bars + (bars > 1 ? ' bars' : ' bar'), { right: true, on: () => { bars = bars === 4 ? 1 : bars * 2; } });
+  }
   if (!S.app) { /* the app's window has edges of its own */
     for (let i = 0; i < 3; i++) line(W - 6 - i * 4, H - 4, W - 4, H - 6 - i * 4, hot === 'grip' ? P.boneMid : P.pinkDim, 1);
     box('grip', W - 16, H - 16, 16, 16, { grip: true, cursor: 'nwse-resize' });
@@ -452,40 +559,64 @@ function card() {
 
 /* ---------------------------------------------------------------- what the pointer does */
 
-/* A change by hand shows at once. The engine's own answer follows and replaces it. */
-function edit(layer, step, op, v, more) {
+/* The phrase that a change by hand goes into. Native makes a copy of a playing keep the live phrase first, and so does this. */
+function toLive() {
+  const i = shown();
+  if (!i || !view.slots[i]) return;
+  view.slots[0] = JSON.parse(JSON.stringify(view.slots[i]));
+  S.p[SLOT] = 0;
+}
+/* It shows at once. The engine's own answer follows and replaces it. */
+function edit(layer, at, op, v, more) {
+  toLive();
   const L = view.slots[0] && view.slots[0].layers[layer];
   if (!L) return;
-  const i = L.hits.findIndex(h => h[0] === step), h = i >= 0 ? L.hits[i] : L.hits.length ? [...L.hits[0]] : [step, 0, 2, 0, 1, 2, 1, 0, 0, 0, 0, 0];
-  h[0] = step;
+  const i = L.hits.findIndex(h => h[0] === at), h = i >= 0 ? L.hits[i] : L.hits.length ? [...L.hits[0]] : [at, 0, 2, 0, 1, 2, 1, 0, 0, 0, 0, 0, 1];
+  h[0] = at;
   if (op === 1) { h[1] = 0; h[2] = 2; h[6] = 1; }
   if (op === 2) h[3] = v;
+  if (op === 3) for (let k = 7; k < 12; k++) h[k] = press_to;
+  if (op === 4 && v) { h[4] = h[5] = v; h[12] = Math.max(h[12], 6); }
   if (op === 0) { if (i >= 0) L.hits.splice(i, 1); } else if (i < 0) L.hits.push(h);
-  post({ t: 'do', what: EDIT, a: layer + (more ? 32 : 0), b: step + 16 * op + 64 * v });
+  post({ t: 'do', what: EDIT, a: layer + (more ? 32 : 0), b: at + 16 * op + 128 * v });
+}
+let press_to = 0; /* the pitch a note was dropped on */
+function setTrim(layer, k, v, more) {
+  toLive();
+  view.slots[0].layers[layer].trim[k] = v;
+  post({ t: 'do', what: TRIM, a: layer + (more ? 32 : 0), b: k + 4 * (v + 512) });
 }
 /* The first cell of a stroke decides whether the stroke adds or takes away. */
 function paint(b, e) {
-  const [layer, step, h] = b.cell, id = layer + '_' + step;
+  const [layer, at, h] = b.cell, id = layer + '_' + at;
   if (press.done.has(id)) return;
   press.done.add(id);
-  if (fxView) { if (h && press.done.size === 1) edit(layer, step, 2, (h[3] + (e.shiftKey ? 7 : 1)) % 8); return; }
+  if (fxView) { if (h && press.done.size === 1) edit(layer, at, 2, (h[3] + (e.shiftKey ? 7 : 1)) % 8); return; }
   if (press.op === undefined) press.op = h ? 0 : 1;
-  if (!h === (press.op === 1)) { edit(layer, step, press.op, 0, press.sent); press.sent = true; }
+  if (!h === (press.op === 1)) { edit(layer, at, press.op, 0, press.sent); press.sent = true; }
 }
 const act = what => post({ t: 'do', what, a: 0, b: 0 });
-function set(id, v) { S.p[id] = v; post({ t: 'b', id }); post({ t: 'v', id, v }); post({ t: 'e', id }); }
+function set(id, v) { if (id !== SLOT && id !== LEVEL) toLive(); S.p[id] = v; post({ t: 'b', id }); post({ t: 'v', id, v }); post({ t: 'e', id }); }
 const toggle = id => set(id, S.p[id] ? 0 : 1);
-function keep(i, full, e) {
-  if (full && e.altKey) { if (S.p[SLOT] === i) set(SLOT, 0); post({ t: 'do', what: FORGET, a: i - 1, b: 0 }); }
-  else if (!full || e.shiftKey) { if (S.p[SLOT] === 0) post({ t: 'do', what: KEEP, a: i - 1, b: 0 }); }
-  else set(SLOT, S.p[SLOT] === i ? 0 : i);
+function go(i) { choosing = false; if (shown() !== i) set(SLOT, i); }
+function store(i) { post({ t: 'do', what: KEEP, a: i - 1, b: shown() }); choosing = false; say('Kept in ' + i); step(3); }
+function keep() {
+  /* A lock is about the next New phrase, so it doesn't make a phrase a different one. */
+  const same = i => JSON.stringify([view.slots[i], knobsOf(i).map(v => Math.round(v * 1000))], (k, v) => k === 'held' ? undefined : v);
+  const now = same(shown()), at = [1, 2, 3, 4].find(i => view.slots[i] && same(i) === now), free = [1, 2, 3, 4].find(i => !view.slots[i]);
+  if (choosing) choosing = false; else if (at) say('Already kept in ' + at); else if (free) store(free); else choosing = true;
 }
+function say(m) { message = m; clearTimeout(messageEnd); messageEnd = setTimeout(() => { message = ''; touch(); }, 6000); touch(); }
 const spot = e => [e.clientX / scale, e.clientY / scale];
 function find(e) {
   const [x, y] = spot(e);
   for (let i = boxes.length - 1; i >= 0; i--) { const b = boxes[i]; if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) return b; }
   return null;
 }
+/* A knob in the hand. Native's values for it wait until it is let go. */
+function begin(id) { if (id !== LEVEL) toLive(); press.id = id; post({ t: 'b', id }); }
+function turn(id, v) { S.p[id] = v; S.texts[id] = ''; post({ t: 'v', id, v }); }
+const across = (b, e) => turn(b.across[0], Math.min(1, Math.max(0, (spot(e)[0] - b.across[1]) / b.across[2])));
 const clampBpm = v => Math.min(300, Math.max(20, v));
 canvas.onpointerdown = e => {
   if (e.button !== 0) return;
@@ -493,8 +624,10 @@ canvas.onpointerdown = e => {
   const b = find(e);
   if (!b) return;
   canvas.setPointerCapture(e.pointerId);
-  press = { b, y: e.clientY, x: e.clientX, moved: false, v: b.knob !== undefined ? S.p[b.knob] : S.bpm, w: innerWidth };
-  if (b.knob !== undefined) post({ t: 'b', id: b.knob });
+  press = { b, y: e.clientY, x: e.clientX, moved: false, v: b.knob !== undefined ? S.p[b.knob] : b.slide !== undefined ? S.p[b.slide] : b.trim ? phrase().layers[b.trim[0]].trim[b.trim[1]] : S.bpm, w: innerWidth };
+  if (b.knob !== undefined) begin(b.knob);
+  if (b.across) { begin(b.across[0]); across(b, e); }
+  if (choosing && !/^(slot|keep$)/.test(b.id)) choosing = false;
   if (b.down) { b.down(b); press = null; }
   if (b.cell) { press.done = new Set(); paint(b, e); }
   touch();
@@ -514,8 +647,22 @@ canvas.onpointermove = e => {
   if (b.knob !== undefined) {
     press.v = Math.min(1, Math.max(0, press.v + dy / (e.shiftKey ? 1600 : 160)));
     press.y = e.clientY;
-    S.p[b.knob] = press.v; S.texts[b.knob] = '';
-    post({ t: 'v', id: b.knob, v: press.v });
+    turn(b.knob, press.v);
+  } else if (b.across) {
+    across(b, e);
+  } else if (b.slide !== undefined && press.moved) {
+    if (press.id === undefined) begin(b.slide);
+    press.v = Math.min(1, Math.max(0, press.v + dy / (e.shiftKey ? 1600 : 160)));
+    press.y = e.clientY;
+    turn(b.slide, press.v);
+  } else if (b.trim) {
+    const [layer, k] = b.trim, [, , lo, hi, , px] = TRIMS[k];
+    press.v = Math.min(hi, Math.max(lo, press.v + dy / px / (e.shiftKey ? 5 : 1)));
+    press.y = e.clientY;
+    if (Math.round(press.v) !== phrase().layers[layer].trim[k]) { setTrim(layer, k, Math.round(press.v), press.sent); press.sent = true; }
+  } else if (b.len && press.moved) {
+    const [layer, at, x] = b.len, v = Math.min(32, Math.max(1, Math.round((spot(e)[0] - x + 3) / STEP_W)));
+    if (v !== press.steps) { edit(layer, at, 4, v, press.sent); press.sent = true; press.steps = v; }
   } else if (b.bpm && press.moved) {
     press.v = clampBpm(press.v + dy / (e.shiftKey ? 20 : 2));
     press.y = e.clientY;
@@ -542,15 +689,14 @@ function release(e) {
   const p = press;
   press = null; touch();
   if (!p) return;
-  if (p.b.knob !== undefined) post({ t: 'e', id: p.b.knob });
+  if (p.id !== undefined) post({ t: 'e', id: p.id });
   if (!e || e.type !== 'pointerup') return;
   if (p.to !== undefined) {
-    const h = p.b.note[2];
-    for (let k = 7; k < 12; k++) h[k] = p.to;
+    press_to = p.to;
     return edit(p.b.note[0], p.b.note[1], 3, p.degree);
   }
   const at = find(e);
-  if (p.b.on && at && at.id === p.b.id) p.b.on(e);
+  if (p.b.on && p.id === undefined && at && at.id === p.b.id) { p.b.on(e); touch(); }
   else if (p.b.bpm && !p.moved) typeBpm(p.b);
 }
 canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = release;
@@ -558,6 +704,9 @@ canvas.onpointerleave = () => { if (!press) { hot = null; touch(); } };
 canvas.ondblclick = e => {
   const b = find(e);
   if (b && b.knob !== undefined && S.defs.length) { S.texts[b.knob] = ''; set(b.knob, S.defs[b.knob]); }
+  if (b && b.across) set(b.across[0], S.defs[b.across[0]] || 0);
+  if (b && b.trim) setTrim(...b.trim, TRIMS[b.trim[1]][4], false);
+  if (b && b.len) edit(b.len[0], b.len[1], 4, 0, false);
   if (b && b.grip) post({ t: 'Z', w: W, h: H });
   touch();
 };
@@ -596,11 +745,11 @@ const marrow = window.marrow = {
   sent: [],
   view(v) { view = v; touch(); },
   tick(s) {
-    const mine = press && press.b.knob;
+    const mine = press && press.id;
     if (mine !== undefined && mine !== null) { s.p[mine] = S.p[mine]; s.texts[mine] = ''; }
     if (press && press.b.bpm) s.bpm = S.bpm;
-    if (s.msg) { message = s.msg; clearTimeout(messageEnd); messageEnd = setTimeout(() => { message = ''; touch(); }, 6000); }
     S = s;
+    if (s.msg) say(s.msg);
     render();
   },
   boxes: () => boxes, /* for the tests */
