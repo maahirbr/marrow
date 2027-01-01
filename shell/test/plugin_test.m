@@ -252,13 +252,13 @@ int main(int argc, char **argv)
             const double held = value(q, 9);
             note(30, 42, false);
             block(q, x, y, 64, -1);
-            CHECK(held == 1 && value(q, 9) == was, "Tihai is on while held, then as it was: %.0f %.0f", held, value(q, 9));
+            CHECK(held == 1 && value(q, 9) == was, "Fill is on while held, then as it was: %.0f %.0f", held, value(q, 9));
         }
         param(0, 11, 3), param(0, 12, 7);
         block(q, x, y, 64, -1);
         main_thread(q);
         NSDictionary *state = [NSJSONSerialization JSONObjectWithData:save(q) options:0 error:nil];
-        CHECK([state[@"knobs"][@"scale"] intValue] == 3 && [state[@"session"] length] > 0 && ![state[@"session"] isEqual:[NSJSONSerialization JSONObjectWithData:saved options:0 error:nil][@"session"]], "an automated raag reaches the phrase");
+        CHECK([state[@"knobs"][@"scale"] intValue] == 3 && [state[@"session"] length] > 0 && ![state[@"session"] isEqual:[NSJSONSerialization JSONObjectWithData:saved options:0 error:nil][@"session"]], "an automated scale reaches the phrase");
         q->deactivate(q);
         CHECK(![bounce(q, 48000, 5, 4096) isEqual:a], "and is heard");
 

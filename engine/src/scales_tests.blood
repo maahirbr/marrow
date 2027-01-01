@@ -4,7 +4,7 @@ fn scl(s: str) -> Scale fails { BadScale } { parse_scl(std.bytes.of_str(s))? }
 
 fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.01 }
 
-test "built-in scales start on Sa, rise, and stay inside the octave" {
+test "built-in scales start on the root, rise, and stay inside the octave" {
     for id in 0..SCALE_COUNT {
         let s = Scale.builtin(id)
         assert s.cents[0] == 0.0
@@ -16,44 +16,19 @@ test "built-in scales start on Sa, rise, and stay inside the octave" {
     }
 }
 
-test "raags hold their exact ratios" {
-    let yaman = Scale.builtin(2)
-    assert yaman.name == "Yaman"
-    let want = [0.0f64, 203.91, 386.314, 590.224, 701.955, 884.359, 1088.269]
-    assert yaman.cents.len() == 7
-    for i in 0..7u64 { assert near(yaman.cents[i], want[i]) }
-    for id in 2..SCALE_COUNT {
-        let s = Scale.builtin(id)
-        assert s.near(701.955).is_none() == (s.name == "Malkauns" || s.name == "Marwa")
-    }
+test "the scales are the ones every DAW knows, in equal temperament" {
+    let d = Scale.builtin(2)
+    assert d.name == "Dorian" && d.cents.eq([0.0, 200.0, 300.0, 500.0, 700.0, 900.0, 1000.0])
+    assert Scale.builtin(1).name == "Minor" && Scale.builtin(18).cents.len() == 12
+    for id in 0..SCALE_COUNT { for c in Scale.builtin(id).cents { assert fold(c, 100.0) == 0.0 } }
 }
 
-test "all 17 raags match the cents on the page they came from" {
-    let want = [
-        "0 203.91 386.31 590.22 701.96 884.36 1088.27",
-        "0 90.22 386.31 498.04 701.96 792.18 1088.27",
-        "0 90.22 294.13 590.22 701.96 792.18 1088.27",
-        "0 203.91 294.13 498.04 701.96 792.18 996.09",
-        "0 203.91 315.64 498.04 701.96 884.36 996.09",
-        "0 203.91 315.64 498.04 701.96 884.36 996.09",
-        "0 203.91 386.31 701.96 884.36",
-        "0.0 203.91 386.31 498.04 701.96 884.36 1088.27",
-        "0.0 203.91 386.31 498.04 701.96 884.36 996.09 1088.27",
-        "0.0 203.91 386.31 498.04 701.96 884.36 996.09 1088.27",
-        "0.0 111.73 315.64 498.04 701.96 813.69 996.09",
-        "0.0 203.91 315.64 498.04 701.96 884.36 996.09",
-        "0.0 315.64 498.04 813.69 996.09",
-        "0.0 111.73 386.31 609.78 884.36 1088.27",
-        "0.0 315.64 386.31 498.04 701.96 996.09",
-        "0.0 111.73 386.31 590.22 701.96 813.69 1088.27",
-        "0 111.73 203.91 315.64 386.31 498.04 590.22 701.96 813.69 884.36 1017.6 1088.27",
-    ]
-    assert want.len() == 17
-    for i in 0..17u64 {
-        let s = Scale.builtin(i + 2)
-        let c = want[i].split(" ")
-        assert c.len() == s.cents.len()
-        for j in 0..c.len() { assert near(s.cents[j], std.num.parse_f64(c[j])?) }
+test "a scale's chord is its root, third and fifth, and the bass leaves out the third" {
+    for (id, want) in [(0u64, [0.0f64, 400.0, 700.0]), (1, [0.0, 300.0, 700.0]), (6, [0.0, 300.0, 600.0]), (11, [0.0, 300.0, 700.0]), (13, [0.0, 400.0, 700.0])] {
+        let c = Scale.builtin(id).chord(false)
+        assert c.cents.len() == 3
+        for i in 0..3u64 { assert near(c.cents[i], want[i]) }
+        assert Scale.builtin(id).chord(true).cents.len() == 2
     }
 }
 
@@ -108,16 +83,15 @@ test "snapping lands exactly on a sung note, from any pitch" {
     }
 }
 
-test "gravity pulls to Sa and Pa, or Ma without Pa" {
-    let yaman = Scale.builtin(2)
-    // 120 cents above Sa: Re is nearer, gravity prefers Sa.
+test "gravity pulls to the root and the fifth, or the fourth without a fifth" {
+    let lydian = Scale.builtin(4)
+    // 120 cents above the root: the second is nearer, gravity prefers the root.
     let hz = 100.0 * std.f64.exp2(120.0 / 1200.0)
-    assert near(1200.0 * std.f64.log2(yaman.snap(hz, 100.0, 0.0)), 83.91)
-    assert near(1200.0 * std.f64.log2(yaman.snap(hz, 100.0, 1.0)), -120.0)
-    let malkauns = Scale.builtin(14)
-    assert malkauns.name == "Malkauns"
-    // 400 cents: komal Ga (316) is nearer than Ma (498), gravity prefers Ma.
-    let mid = 100.0 * std.f64.exp2(400.0 / 1200.0)
-    assert malkauns.snap(mid, 100.0, 0.0) < 1.0
-    assert malkauns.snap(mid, 100.0, 1.0) > 1.0
+    assert near(1200.0 * std.f64.log2(lydian.snap(hz, 100.0, 0.0)), 80.0)
+    assert near(1200.0 * std.f64.log2(lydian.snap(hz, 100.0, 1.0)), -120.0)
+    let open = Scale { name: "no fifth", cents: [0.0, 300.0, 500.0, 800.0, 1000.0], period: 1200.0 }
+    // 390 cents: the third is nearer than the fourth, gravity prefers the fourth.
+    let mid = 100.0 * std.f64.exp2(390.0 / 1200.0)
+    assert open.snap(mid, 100.0, 0.0) < 1.0
+    assert open.snap(mid, 100.0, 1.0) > 1.0
 }

@@ -15,7 +15,7 @@ test "a real phrase loops without a click, ghost and all" (seed: u64) {
     let b = s.bank()
     assert !b.slots[0].ghost.is_empty()
     // Only the ghost: its own steepest step is the measure.
-    let x = bounce(b, Params { density: -1.0, morph: -1.0, tihai: false, ghost_level: 1.0 }, 2, 133.0).samples
+    let x = bounce(b, Params { density: -1.0, morph: -1.0, fill: false, ghost_level: 1.0 }, 2, 133.0).samples
     let n = x.len()
     assert largest(x) > 0.2
     let rough: f32 = 0.0
@@ -93,14 +93,14 @@ fn notes_on(e: Vec<Event>) -> Vec<Event> {
 test "midi has each hit at its time, on its note, bent into tune" {
     let h = hit(4, 24000)
     h.hz = 440.0
-    // Komal Re above A: 90.2 cents, so B flat pulled down by 9.8.
+    // A small semitone above A: 90.2 cents, so B flat pulled down by 9.8.
     h.ratios = [1.0534979; 5]
     h.late = 0.5
     let k = hit(8, 24000)
     k.family = .Low
     k.layer = 1
     let b = one([h, k], flat())
-    let e = events(midi(b.slots[0], ["a", "kick"], Params { drift: 1.0, tihai: false }, 2, 120.0))?
+    let e = events(midi(b.slots[0], ["a", "kick"], Params { drift: 1.0, fill: false }, 2, 120.0))?
     let n = notes_on(e)
     assert n.len() == 4
     assert n[0].tick == 4 * 120 + 60 && n[1].tick == 20 * 120 + 60 && n[0].a == 70
@@ -136,7 +136,7 @@ test "midi notes are as loud and as long as their hits" {
 test "midi lists the hits that are heard, no more and no fewer" (seed: u64) {
     let s = session(seed + 60)
     let ph = s.bank().slots[0].clone()
-    for p in [Params {}, Params { density: 1.0, gap: 0.0, morph: 1.0 }, Params { tihai: false, density: 0.2 }] {
+    for p in [Params {}, Params { density: 1.0, gap: 0.0, morph: 1.0 }, Params { fill: false, density: 0.2 }] {
         let made = notes_on(events(midi(ph, [], p, 4, 124.0))?).len()
         // The engine's own count, one layer of flat sound at a time would be slow, so count its decisions.
         let q = for_export(p, 4, 124.0)
@@ -148,7 +148,7 @@ test "midi lists the hits that are heard, no more and no fewer" (seed: u64) {
                     for i in ph.first[st]..ph.first[st + 1] { if plays(ph, ph.hits[i], i, bar, landing, q) { want += 1 } }
                     for i in 0..ph.chimera.len() { if ph.chimera[i].step == st && plays(ph, ph.chimera[i], i, bar, landing, q) { want += 1 } }
                 }
-                for t in ph.tihai { if (answering && t.step == st) || (landing && t.step == STEPS) { want += 1 } }
+                for t in ph.fill { if (answering && t.step == st) || (landing && t.step == STEPS) { want += 1 } }
             }
         }
         assert made == want && made > 0
@@ -156,7 +156,7 @@ test "midi lists the hits that are heard, no more and no fewer" (seed: u64) {
 }
 
 test "midi and audio start their notes together" {
-    // Hits with every reason to be skipped: density, break, chance, and a tihai.
+    // Hits with every reason to be skipped: density, break, chance, and a fill.
     let hits: Vec<Hit> = []
     for st in 0..STEPS {
         let h = hit(st, 300)
@@ -167,9 +167,9 @@ test "midi and audio start their notes together" {
     }
     let b = one(hits, flat())
     b.slots[0].seed = 99
-    b.slots[0].tihai_from = 8
-    for st in [8u64, 12, 16] { b.slots[0].tihai.push(hit(st, 300)) }
-    let p = Params { density: 0.8, gap: 0.3, drift: 0.0, tihai: true }
+    b.slots[0].fill_from = 8
+    for st in [8u64, 12, 16] { b.slots[0].fill.push(hit(st, 300)) }
+    let p = Params { density: 0.8, gap: 0.3, drift: 0.0, fill: true }
     let x = bounce(b, p, 4, 120.0).samples
     let left: Vec<f32> = []
     for i in 0..(x.len() / 2) { left.push(x[i * 2]) }
@@ -187,5 +187,5 @@ test "midi numbers of every size, and file names that stay put" {
     }
     assert file_name("../a/b:c") == "-.-a-b-c"
     assert file_name("") == "marrow"
-    assert file_name("raag 7") == "raag 7"
+    assert file_name("scale 7") == "scale 7"
 }

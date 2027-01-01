@@ -37,7 +37,7 @@ fn Session.finish(s: Session) -> Phrase {
     ph
 }
 
-fn same_picks(a: Recipe, b: Recipe) -> bool { a.picks.eq(b.picks) && a.tihai == b.tihai && a.scale == b.scale && a.root == b.root }
+fn same_picks(a: Recipe, b: Recipe) -> bool { a.picks.eq(b.picks) && a.fill == b.fill && a.scale == b.scale && a.root == b.root }
 
 test "the test band covers every family" {
     let p = band()
@@ -75,41 +75,38 @@ test "hits are well formed and the first beat always sounds" (seed: u64) {
     assert beat
 }
 
-test "every pitch of every hit is on the raag" (seed: u64) {
+test "every pitch of every hit is on the scale" (seed: u64) {
     let s = session(seed)
-    // Malkauns on D.
-    s.set_scale(14, 2)
-    let scale = Scale.builtin(14)
+    // Minor Pentatonic on D.
+    s.set_scale(11, 2)
+    let scale = Scale.builtin(11)
     let p = build(s.now, s.pool)
     let tuned: u64 = 0
     for h in p.hits {
         for r in h.ratios {
-            if h.hz == 0.0 {
-                assert r == 1.0
-                continue
-            }
+            if h.hz == 0.0 { continue }
             tuned += 1
-            assert on_scale(scale, h.hz.to_f64() * r.to_f64(), sa_hz(2))
+            assert on_scale(scale, h.hz.to_f64() * r.to_f64(), tonic_hz(2))
             assert r > 0.49 && r < 2.01
         }
     }
     assert tuned > 0
 }
 
-fn on_scale(s: Scale, hz: f64, sa: f64) -> bool {
-    let at = fold(1200.0 * std.f64.log2(hz / sa), s.period)
+fn on_scale(s: Scale, hz: f64, tonic: f64) -> bool {
+    let at = fold(1200.0 * std.f64.log2(hz / tonic), s.period)
     for c in s.cents { if (at - c).abs() < 0.5 || s.period - (at - c).abs() < 0.5 { return true } }
     false
 }
 
 test "walking the scale" {
-    let s = Scale.builtin(14)
-    // From Sa in Malkauns: up five notes is an octave, down one is komal Ni an octave below.
+    let s = Scale.builtin(11)
+    // From the root in Minor Pentatonic: up five notes is an octave, down one is the seventh below.
     assert (s.walk(100.0, 100.0, 0.0, 5) - 1200.0).abs() < 0.001
     assert (s.walk(100.0, 100.0, 0.0, -5) + 1200.0).abs() < 0.001
-    assert (s.walk(100.0, 100.0, 0.0, -1) + 203.91).abs() < 0.01
-    assert (s.walk(100.0, 100.0, 0.0, -6) + 1403.91).abs() < 0.01
-    assert (s.walk(100.0, 100.0, 0.0, 1) - 315.641).abs() < 0.01
+    assert (s.walk(100.0, 100.0, 0.0, -1) + 200.0).abs() < 0.01
+    assert (s.walk(100.0, 100.0, 0.0, -6) + 1400.0).abs() < 0.01
+    assert (s.walk(100.0, 100.0, 0.0, 1) - 300.0).abs() < 0.01
 }
 
 test "held layers stay, the rest change" {
@@ -149,16 +146,16 @@ test "undo and redo walk back and forth" {
     assert n == 64
 }
 
-test "every tihai says its figure three times, evenly, and lands on Sam" (seed: u64) {
+test "every fill says its figure three times, evenly, and lands on beat one" (seed: u64) {
     let s = session(seed * 31 + 5)
     let p = build(s.now, s.pool)
     let steps: Vec<u64> = []
-    for h in p.tihai { if h.layer == p.tihai[0].layer { steps.push(h.step) } }
+    for h in p.fill { if h.layer == p.fill[0].layer { steps.push(h.step) } }
     assert steps.len() % 3 == 0 && steps.len() >= 6
     let n = steps.len() / 3
     let apart = steps[n] - steps[0]
     for i in 0..(n * 2) { assert steps[i + n] - steps[i] == apart }
-    assert steps[0] == p.tihai_from
+    assert steps[0] == p.fill_from
     assert steps[steps.len() - 1] == STEPS
 }
 
@@ -191,9 +188,9 @@ test "no sound is pushed further than its role allows, on any scale" {
         let scale = Scale.builtin(id)
         for (role, hz, most) in [(Role.Bass, 55.0f64, 500.0f64), (Role.Bass, 82.0, 500.0), (Role.PitchedHit, 311.0, 700.0), (Role.Tone, 440.0, 1200.0)] {
             for n in 0..25u64 {
-                let r = ratio(scale, sa_hz(id % 12), role, hz, n.to_i64() - 12).to_f64()
+                let r = ratio(scale, tonic_hz(id % 12), role, hz, n.to_i64() - 12).to_f64()
                 assert (1200.0 * std.f64.log2(r)).abs() <= most + 0.1
-                assert on_scale(scale, hz * r, sa_hz(id % 12))
+                assert on_scale(scale, hz * r, tonic_hz(id % 12))
             }
         }
     }
@@ -233,8 +230,8 @@ test "two notes meet on the nearest octave" {
 
 test "the chimera and ghost are the same every time, in tune, and inside their sound" (seed: u64) {
     let s = session(seed + 500)
-    s.set_scale(14, 2)
-    let scale = Scale.builtin(14)
+    s.set_scale(11, 2)
+    let scale = Scale.builtin(11)
     let a = s.finish()
     let b = s.finish()
     assert a.pcm.eq(b.pcm) && a.ghost.eq(b.ghost) && a.chimera.len() == b.chimera.len()
@@ -243,7 +240,7 @@ test "the chimera and ghost are the same every time, in tune, and inside their s
     for h in a.chimera {
         assert h.layer == CHIMERA && h.step < STEPS && (h.at + h.frames) * 2 <= a.pcm.len()
         assert h.density > 0.0 && h.density <= 0.9
-        if h.hz > 0.0 { for r in h.ratios { assert on_scale(scale, h.hz.to_f64() * r.to_f64(), sa_hz(2)) } }
+        if h.hz > 0.0 { for r in h.ratios { assert on_scale(scale, h.hz.to_f64() * r.to_f64(), tonic_hz(2)) } }
     }
     // Everything cast from samples is as it was.
     let plain = build(s.now, s.pool)
@@ -263,10 +260,10 @@ test "a phrase that didn't change isn't built again, and any change that matters
     s.set_scale(0, 0)
     assert s.past.len() == steps
     let seen: Vec<u64> = [was]
-    s.set_scale(14, 0)
+    s.set_scale(11, 0)
     s.refresh()
     seen.push(s.live.stamp)
-    s.set_scale(14, 2)
+    s.set_scale(11, 2)
     s.refresh()
     seen.push(s.live.stamp)
     s.new_phrase(8)
@@ -387,4 +384,132 @@ test "new sounds come only from the open folder" {
     s.new_sounds(2)
     assert s.now.picks[0].sample == held
     for i in 1..LAYERS { assert s.now.picks[i].sample == n }
+}
+
+// ---- By hand ----
+
+/// What one layer plays on one step, in a phrase built from a recipe.
+fn at_step(ph: Phrase, layer: u64, step: u64) -> Option<Hit> {
+    for h in ph.hits { if h.layer == layer.to_u32() && h.step == step { return .Some(h) } }
+    .None
+}
+
+test "a step added by hand always plays, one taken out never does, and nothing else moves" (seed: u64) {
+    let s = session(seed)
+    let was = build(s.now, s.pool)
+    let layer = 1 + seed % (LAYERS - 1)
+    for st in [5u64, 14] {
+        let there = at_step(was, layer, st).is_some()
+        assert s.edit(layer, st, if there { 0 } else { 1 }, 0, false)
+        let ph = build(s.now, s.pool)
+        assert at_step(ph, layer, st).is_some() == !there
+        if at_step(ph, layer, st) is .Some(h) { assert h.density == 0.0 && h.gap == 2.0 && h.chance == 1.0 }
+        for h in was.hits {
+            if h.layer == layer.to_u32() && h.step == st { continue }
+            let .Some(now) = at_step(ph, h.layer.to_u64(), h.step) else { assert false }
+            assert now.ratios.eq(h.ratios) && now.density == h.density && now.fx == h.fx && now.at == h.at
+        }
+        assert s.undo()
+        assert build(s.now, s.pool).hits.len() == was.hits.len()
+    }
+}
+
+test "an effect and a note set by hand stick, and are saved" {
+    let s = Session.new(shelf())
+    s.new_sounds(4)
+    s.set_scale(1, 2)
+    let layer: u64 = 0
+    for l in 0..LAYERS { if s.pool.samples[s.now.picks[l].sample].role is .Tone { layer = l } }
+    assert s.edit(layer, 6, 2, 4, false) && s.edit(layer, 6, 3, 2, false)
+    let .Some(h) = at_step(build(s.now, s.pool), layer, 6) else { assert false }
+    assert h.fx is .Comb
+    // The third note of D minor is F, wherever the Pitch knob stands.
+    assert h.hz > 0.0
+    for r in h.ratios { assert (fold(1200.0 * std.f64.log2(h.hz.to_f64() * r.to_f64() / tonic_hz(5)) + 1.0, 1200.0) - 1.0).abs() < 0.5 }
+    let t = Session.new(shelf())
+    assert t.restore(s.save()) && t.next_saved() && t.now.edits.eq(s.now.edits)
+    for (l, st, op, v) in [(LAYERS, 0u64, 1u64, 0u64), (0, STEPS, 1, 0), (0, 0, 4, 0), (0, 0, 2, 8)] { assert !s.edit(l, st, op, v, false) }
+}
+
+test "a stroke is one step back, and an effect alone doesn't pin a hit" {
+    let s = session(9)
+    let was = build(s.now, s.pool)
+    let steps = s.past.len()
+    for st in 2..9u64 { assert s.edit(5, st, 1, 0, st > 2) }
+    assert s.past.len() == steps + 1 && s.undo() && s.now.edits.is_empty()
+    for h in was.hits {
+        if h.density == 0.0 { continue }
+        assert s.edit(h.layer.to_u64(), h.step, 2, 1, false)
+        let .Some(now) = at_step(build(s.now, s.pool), h.layer.to_u64(), h.step) else { assert false }
+        assert now.fx is .Reverse && now.density == h.density && now.chance == h.chance && now.gap == h.gap
+        break
+    }
+}
+
+test "the blend of a loop whose notes are off is still in key" {
+    let p = Pool.new(Cache.new())
+    let x: Vec<f32> = []
+    for (n, off) in [(0.0f64, 0.0f64), (3.0, 30.0), (7.0, -35.0), (10.0, 20.0)] {
+        for y in make(.Pluck, 220.0 * std.f64.exp2(n / 12.0 + off / 1200.0), 250.0) { x.push(y) }
+    }
+    p.add("riff", FileKey.of("a", 1, 1), x)
+    p.add("hat", FileKey.of("b", 1, 1), make(.Hat, 0.0, 120.0))
+    assert p.samples[0].info.onsets.len() >= 3
+    let seen: u64 = 0
+    for seed in 0..8u64 {
+        let s = Session.new(p.clone())
+        s.new_sounds(seed)
+        s.set_scale(1, 9)
+        for h in s.finish().chimera { if h.hz > 0.0 { for r in h.ratios {
+            seen += 1
+            let at = fold(1200.0 * std.f64.log2(h.hz.to_f64() * r.to_f64() / tonic_hz(9)), 100.0)
+            assert at < 2.0 || at > 98.0
+        } } }
+    }
+    assert seen > 40
+}
+
+test "a new phrase drops the steps set by hand, except where a layer is held" {
+    let s = session(9)
+    s.edit(2, 7, 1, 0, false)
+    s.edit(3, 7, 1, 0, false)
+    s.hold(3, true)
+    s.new_sounds(10)
+    assert s.now.edits.len() == 2
+    s.new_phrase(11)
+    assert s.now.edits.len() == 1 && s.now.edits[0].layer == 3
+}
+
+test "one sound can be taken out, and everything can be cleared, and undo brings it back" {
+    let s = session(9)
+    let was = s.finish()
+    assert s.drop_layer(2) && !s.drop_layer(2)
+    for h in s.finish().hits { assert h.layer != 2 }
+    s.new_phrase(3)
+    for h in s.finish().hits { assert h.layer != 2 }
+    s.new_sounds(3)
+    assert !s.now.picks[2].off
+    for _ in 0..3u64 { assert s.undo() }
+    assert s.finish().pcm.eq(was.pcm)
+    s.keep(0)
+    s.clear()
+    assert s.finish().hits.is_empty() && s.now.picks.is_empty() && s.bank().filled[1]
+    for x in s.pool.samples { assert !x.open }
+    assert s.undo() && s.finish().pcm.eq(was.pcm)
+    for x in s.pool.samples { assert x.open }
+    assert s.redo() && s.open_count() == 0 && s.undo() && s.open_count() == s.pool.samples.len()
+}
+
+test "a project from the first version still opens" {
+    let s = Session.new(shelf())
+    s.new_sounds(1)
+    s.set_scale(14, 0)
+    let now = s.save()
+    let old = now.replace("\"fill\":", "\"tihai\":").replace(",\"edits\":[]", "").replace(",\"off\":false", "")
+    assert old != now && !old.contains("edits") && !old.contains("off")
+    let t = Session.new(shelf())
+    assert t.restore(old) && t.next_saved()
+    assert t.now.picks.eq(s.now.picks) && t.now.fill == s.now.fill && t.now.edits.is_empty()
+    // The fourteenth scale was five notes that are Minor Pentatonic now, or as good as.
+    assert t.now.scale == 11
 }

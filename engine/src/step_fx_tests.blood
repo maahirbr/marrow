@@ -18,7 +18,7 @@ fn abuse() -> Vec<f32> {
     v
 }
 
-test "the jawari curve is smooth and its integral is right" {
+test "the buzz curve is smooth and its integral is right" {
     let b = Bridge {}
     let u: f64 = -4.0
     while u < 4.0 {
@@ -28,9 +28,9 @@ test "the jawari curve is smooth and its integral is right" {
     }
 }
 
-test "jawari survives +24 dB and settles to silence" {
+test "buzz survives +24 dB and settles to silence" {
     for z in [0.0f64, 0.5, 1.0] {
-        let j = Jawari.new(z, 48000.0)
+        let j = Buzzer.new(z, 48000.0)
         let last: f32 = 0.0
         for x in abuse() {
             last = j.step(x)
@@ -41,9 +41,9 @@ test "jawari survives +24 dB and settles to silence" {
     }
 }
 
-test "jawari has no glitch where it switches to the midpoint formula" {
+test "buzz has no glitch where it switches to the midpoint formula" {
     // A very quiet, slow tone keeps every step near the 1e-5 switch. The curve is a straight line here.
-    let j = Jawari.new(0.0, 48000.0)
+    let j = Buzzer.new(0.0, 48000.0)
     let worst: f64 = 0.0
     let prev: f64 = 0.0
     for i in 0..48000u64 {

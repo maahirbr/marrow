@@ -10,9 +10,10 @@ It was the plan for the v1 build. Where the build went another way, "As built" b
 - **C interface.** `engine/src/ffi.blood` is the truth, and `build/marrow_engine.h` is generated from it. Handles are plain numbers. Section 4 is only the first sketch.
 - **Knobs** are one atomic number each, not a 3-slot exchange: none of them has to change together with another.
 - **The worker** is one thread with a queue, not a GCD queue, because the Blood runtime wants to be entered once per thread. A folder is read in slices of about 20 ms between other jobs, so buttons answer during a scan. Ten presses in a row build one phrase, the last.
-- **Memory.** The analysis is kept, the sound is not: a sample is decoded again when a phrase picks it. A phrase is 10 to 16 MB and takes 0.1 to 0.2 s to build.
+- **Memory.** The analysis is kept, the sound is not: a sample is decoded again when a phrase picks it. A phrase is 10 to 16 MB and takes 0.2 to 0.4 s to build.
 - **Threads.** There is no process-wide thread hook, which a plugin must not install in a DAW. The first call on a new audio thread may allocate once, so the plugin makes that call in `start_processing`.
 - **Exports** are made in the temporary folder. When a drag starts they are copied to `~/Music/Marrow`, because a DAW may play a dropped file from where it lies, and removed again if they were dropped nowhere.
+- **Scales and words.** The raags and their terms below were taken out after the first listening test. `engine/src/scales.blood` has the list, and `docs/TUNING.md` says how sounds are kept in key. What this plan calls tihai is the fill.
 - **The VST3** builds from `shell/vst3/CMakeLists.txt` with the sources in `~/.cache/clap-vst3`, without a network.
 
 ---

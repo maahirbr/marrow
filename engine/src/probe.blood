@@ -8,6 +8,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
     if args.len() > 0 && args[0] == "slices" { return slices(a, args)? }
     std.sys.Stdio.write_out("role\tmode\thits\tpitched\thz\tclarity\tspread\tdrift\tactive\tattack\tdecay\tcrest\tsharp\tsub\tlowmid\tcentroid\tflat\tms\tfile\n")?
     for path in args {
+        if path == "keys" { continue }
         let wav = audio.decode_wav(std.sys.Fs.read(path)?) ?? audio.Buffer { sample_rate: 0, samples: [] }
         if wav.sample_rate != 48000 {
             std.sys.Stdio.write_out("unreadable or not 48 kHz\t$path\n")?
@@ -18,6 +19,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
         let took = (std.sys.Clock.now() - t).to_f64() / 1.0e6
         let .Some(x) = r else {
             std.sys.Stdio.write_out("silent\t$path\n")?
+            continue
+        }
+        if args[0] == "keys" {
+            let h = match x.home { .Some(k) => "${k.root}\t${if k.mode is .Major { "maj" } else { "min" }}", .None => "-\t-" }
+            std.sys.Stdio.write_out("${role(x.role)}\t$h\t$path\n")?
             continue
         }
         let d = x.desc

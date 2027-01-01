@@ -16,7 +16,7 @@ pub struct Knobs {
     ghost_level: f32
     gain: f32
     ghost: u32
-    tihai: u32
+    fill: u32
     slot: u32
     playing: u32
     /// Follow the host's clock. Otherwise the engine keeps its own time at `bpm`.
@@ -39,7 +39,7 @@ pub struct Heard {
 fn Knobs.params(k: Knobs) -> Params {
     Params {
         density: k.density, gap: k.gap, size: k.size, spread: k.spread, morph: k.morph, drift: k.drift
-        ghost_level: k.ghost_level, gain: k.gain, ghost: k.ghost != 0, tihai: k.tihai != 0, slot: k.slot.to_u64()
+        ghost_level: k.ghost_level, gain: k.gain, ghost: k.ghost != 0, fill: k.fill != 0, slot: k.slot.to_u64()
         playing: k.playing != 0, bpm: k.bpm
     }
 }
@@ -110,7 +110,13 @@ fn give(s: str, mut out: [u8]) -> u64 {
 }
 
 /// Starts a new folder. What is playing stays until new sounds are asked for.
-@export("marrow_close_folder") pub fn close_folder(s: u64) { std.hot.with_box_mut<Session, ()>(s) { x => x.pool.close() } }
+@export("marrow_close_folder") pub fn close_folder(s: u64) { std.hot.with_box_mut<Session, ()>(s) { x =>
+    x.pool.close()
+    x.cleared = []
+} }
+
+/// How many samples are in the open folder.
+@export("marrow_samples") pub fn samples(s: u64) -> u64 { std.hot.with_box<Session, u64>(s) { x => x.open_count() } }
 
 /// 1 when the file is already known, so it needn't be decoded.
 @export("marrow_know") pub fn know(s: u64, name: [u8], path: [u8], mtime_ns: u64, size: u64) -> u32 {
@@ -150,8 +156,10 @@ fn give(s: str, mut out: [u8]) -> u64 {
     std.hot.with_box_mut<Session, ()>(s) { x => x.pool.fill(sample, FileKey.of(x.pool.samples[sample].path, mtime_ns, size), sound.clone()) }
 }
 
-/// 0 new phrase (a seed). 1 new sounds (a seed). 2 undo. 3 redo. 4 scale (its number, Sa). 5 hold (layer, on or off).
-/// 6 keep (slot 0 to 3). 7 forget a keep. Returns 0 when there was nothing to do. Fill what is `missing` afterwards.
+/// 0 new phrase (a seed). 1 new sounds (a seed). 2 undo. 3 redo. 4 scale (its number, the root). 5 hold (layer, on or off).
+/// 6 keep (slot 0 to 3). 7 forget a keep.
+/// 8 change a step (layer, or layer + 32 to go on with the last change; step + 16 * op + 64 * value, see `Session.edit`). 9 drop a layer. 10 clear.
+/// Returns 0 when there was nothing to do. Fill what is `missing` afterwards.
 @export("marrow_do") pub fn act(s: u64, what: u32, a: u64, b: u64) -> u32 {
     std.hot.with_box_mut<Session, u32>(s) { x =>
         let did = match what {
@@ -181,13 +189,19 @@ fn give(s: str, mut out: [u8]) -> u64 {
                 x.forget(a)
                 true
             }
+            8 => x.edit(a % 32, b % 16, b / 16 % 4, b / 64, a >= 32)
+            9 => x.drop_layer(a)
+            10 => {
+                x.clear()
+                true
+            }
             _ => false
         }
         if did { 1 } else { 0 }
     }
 }
 
-/// Reads a .scl file. `marrow_do(s, 4, 19, sa)` then plays in it. 0 when it isn't one.
+/// Reads a .scl file. `marrow_do(s, 4, 19, tonic)` then plays in it. 0 when it isn't one.
 @export("marrow_load_scl") pub fn load_scl(s: u64, file: [u8]) -> u32 {
     let .Some(scale) = (try parse_scl(file)).ok() else { return 0 }
     std.hot.with_box_mut<Session, ()>(s) { x => x.own = .Some(scale.clone()) }
@@ -225,7 +239,7 @@ fn give(s: str, mut out: [u8]) -> u64 {
     }
 }
 
-/// The live recipe's scale number and Sa, as `scale * 16 + sa`.
+/// The live recipe's scale number and the root, as `scale * 16 + tonic`.
 @export("marrow_scale") pub fn scale_now(s: u64) -> u32 { std.hot.with_box<Session, u32>(s) { x => (x.now.scale * 16 + x.now.root).to_u32() } }
 
 /// Writes an export into `dir`: 0 one WAV, 1 three stems, 2 MIDI. `out` gets the paths, a line each. Returns their
@@ -265,11 +279,15 @@ struct LayerView {
     family: str
     held: bool
     lost: bool
+    /// Taken out by hand.
+    off: bool
+    /// Its own key, "" when there is none to go by.
+    key: str
     hits: Vec<Vec<f32>>
 }
 
 @derive(std.Json)
-struct TihaiView {
+struct FillView {
     layer: u32
     hit: Vec<f32>
 }
@@ -283,8 +301,8 @@ struct SlotView {
     layers: Vec<LayerView>
     chimera: Vec<Vec<f32>>
     parents: Vec<u64>
-    tihai: Vec<TihaiView>
-    tihai_from: u64
+    fill: Vec<FillView>
+    fill_from: u64
 }
 
 @derive(std.Json)
@@ -299,26 +317,31 @@ struct View {
     slots: Vec<Option<SlotView>>
 }
 
+fn Sample.key_name(x: Sample) -> str {
+    let .Some(h) = x.home else { return "" }
+    let note = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][h.root]
+    match h.mode { .Major => "$note major", .Minor => "$note minor", .Note => note.clone() }
+}
+
 fn view_of_slot(p: Pool, r: Recipe, ph: Phrase) -> SlotView {
     let t = r.tuning()
     let out = SlotView {
         scale: t.name.clone(), cents: t.cents.clone(), period: t.period, root: r.root, layers: [], chimera: []
-        parents: [ph.parents[0], ph.parents[1]], tihai: [], tihai_from: ph.tihai_from
+        parents: [ph.parents[0], ph.parents[1]], fill: [], fill_from: ph.fill_from
     }
     for k in r.picks {
         let x = p.samples[k.sample]
-        let family = match x.info.role.family() { .Low => "low", .Percussive => "perc", .Tonal => "tone", .Texture => "tex" }
-        out.layers.push(LayerView { name: x.name.clone(), family, held: k.held, lost: x.lost, hits: [] })
+        let family = match x.role.family() { .Low => "low", .Percussive => "perc", .Tonal => "tone", .Texture => "tex" }
+        out.layers.push(LayerView { name: x.name.clone(), family, held: k.held, lost: x.lost, off: k.off, key: x.key_name(), hits: [] })
     }
     for h in ph.hits { if h.layer.to_u64() < out.layers.len() { out.layers[h.layer.to_u64()].hits.push(h.numbers()) } }
     for h in ph.chimera { out.chimera.push(h.numbers()) }
-    for h in ph.tihai { out.tihai.push(TihaiView { layer: h.layer, hit: h.numbers() }) }
+    for h in ph.fill { out.fill.push(FillView { layer: h.layer, hit: h.numbers() }) }
     out
 }
 
 pub fn Session.view_json(s: Session) -> str {
-    let v = View { samples: 0, undo: !s.past.is_empty(), redo: !s.future.is_empty(), own: if s.own is .Some(t) { t.name.clone() } else { "" }, slots: [] }
-    for x in s.pool.samples { if x.open { v.samples += 1 } }
+    let v = View { samples: s.open_count(), undo: !s.past.is_empty(), redo: !s.future.is_empty(), own: if s.own is .Some(t) { t.name.clone() } else { "" }, slots: [] }
     v.slots.push(.Some(view_of_slot(s.pool, s.now, s.live)))
     for i in 0..4u64 { if s.keeps[i] is .Some(k) { v.slots.push(.Some(view_of_slot(s.pool, k.recipe, k.phrase))) } else { v.slots.push(.None) } }
     std.json.encode(v)

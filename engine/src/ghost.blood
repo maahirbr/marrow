@@ -1,5 +1,5 @@
 /// The bed under a phrase: the long tones of its own notes, blurred until nothing moves, and pulled towards
-/// the raag. Made on the worker as a loop with no seam. docs/DSP_RESEARCH.md section 2, with the changes in 5.3.
+/// the scale. Made on the worker as a loop with no seam. docs/DSP_RESEARCH.md section 2, with the changes in 5.3.
 namespace marrow
 
 const WIDE: u64 = 8192
@@ -11,13 +11,13 @@ pub const GHOST_FRAMES: u64 = 262144
 const HEARD: u64 = 65536
 
 /// `sources` are interleaved stereo, already in tune. Gives nothing when they are silent.
-pub fn Studio.ghost(st: Studio, sources: Vec<Vec<f32>>, scale: Scale, sa: f64, seed: u64) -> Vec<f32> requires sa > 0.0 {
+pub fn Studio.ghost(st: Studio, sources: Vec<Vec<f32>>, scale: Scale, tonic: f64, seed: u64) -> Vec<f32> requires tonic > 0.0 {
     let power: Vec<f64> = Vec.filled(WIDE_HALF + 1, 0.0)
     for x in sources { st.steady(x, mut power) }
     let total: f64 = 0.0
     for v in power { total += v }
     if !(total > 0.0) { return [] }
-    let pull = raag_mask(scale, sa)
+    let pull = scale_mask(scale, tonic)
     let mag: Vec<f32> = []
     for k in 0..(WIDE_HALF + 1) {
         let hz = k.to_f64() * RATE / WIDE.to_f64()
@@ -110,14 +110,14 @@ fn Studio.steady(st: Studio, x: Vec<f32>, mut power: Vec<f64>) {
     for k in 0..mid.len() { power[k] += mid[k] / sum }
 }
 
-/// How much of each bin to keep: all of it on Sa, less on the other notes, a quarter between them.
-fn raag_mask(scale: Scale, sa: f64) -> Vec<f64> requires sa > 0.0 {
+/// How much of each bin to keep: all of it on the root, less on the other notes, a quarter between them.
+fn scale_mask(scale: Scale, tonic: f64) -> Vec<f64> requires tonic > 0.0 {
     let g: Vec<f64> = Vec.filled(WIDE_HALF + 1, 0.25)
     let bin = RATE / WIDE.to_f64()
     for i in 0..scale.cents.len() {
         let c = scale.cents[i]
         let weight: f64 = if i == 0 { 1.0 } else if (c - 701.955).abs() < 35.0 { 0.85 } else if (c - 498.045).abs() < 35.0 { 0.72 } else { 0.6 }
-        let hz = sa * std.f64.exp2(c / 1200.0)
+        let hz = tonic * std.f64.exp2(c / 1200.0)
         while hz < 10000.0 {
             // Low down only the pillars stay, so the bottom is a drone and not a chord.
             if hz >= 45.0 && (hz >= 110.0 || weight > 0.7) {

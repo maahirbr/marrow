@@ -6,7 +6,7 @@
 
 enum { QUEUE = 1024 };
 /* Notes a keyboard or a clip can press, from C1. None of them toggles, so a looping clip does the same every time. */
-enum { NOTE_KEEP = 36, NOTE_PHRASE = 40, NOTE_SOUNDS, NOTE_TIHAI, NOTE_LIVE, NOTES_END };
+enum { NOTE_KEEP = 36, NOTE_PHRASE = 40, NOTE_SOUNDS, NOTE_FILL, NOTE_LIVE, NOTES_END };
 /* Work the audio thread or the worker leaves for the main thread. */
 enum { WANT_TUNE = 1, WANT_PHRASE = 2, WANT_SOUNDS = 4, WANT_RESCAN = 8 };
 
@@ -26,8 +26,8 @@ typedef struct {
     /* The transport, for the window. */
     _Atomic bool play, host_plays;
     _Atomic double bpm;
-    bool tihai_held;  /* by a note */
-    double tihai_was; /* before it */
+    bool fill_held;  /* by a note */
+    double fill_was; /* before it */
     MRRW01Window *window;
     uint32_t w, h;
 } plugin;
@@ -70,19 +70,19 @@ static void set(plugin *p, int id, double v)
     if (id < 0 || id >= MW_PARAMS) return;
     const double was = mw_get(p->core, id);
     mw_set(p->core, id, v);
-    if ((id == MW_SCALE || id == MW_SA) && mw_get(p->core, id) != was) p->offline ? mw_tune(p->core) : ask(p, WANT_TUNE); /* a bounce can't wait for the main thread */
+    if ((id == MW_SCALE || id == MW_ROOT) && mw_get(p->core, id) != was) p->offline ? mw_tune(p->core) : ask(p, WANT_TUNE); /* a bounce can't wait for the main thread */
 }
 static void press(plugin *p, int key, bool down, uint32_t time, const clap_output_events_t *out)
 {
     int id = MW_SLOT;
     double v = 0;
-    if (key < NOTE_KEEP || key >= NOTES_END || (!down && key != NOTE_TIHAI)) return;
+    if (key < NOTE_KEEP || key >= NOTES_END || (!down && key != NOTE_FILL)) return;
     if (key < NOTE_KEEP + 4) v = key - NOTE_KEEP + 1;
-    if (key == NOTE_TIHAI) { /* on for as long as it's held, then as it was */
-        if (down == p->tihai_held) return;
-        p->tihai_held = down;
-        if (down) p->tihai_was = mw_get(p->core, MW_TIHAI);
-        id = MW_TIHAI, v = down ? 1 : p->tihai_was;
+    if (key == NOTE_FILL) { /* on for as long as it's held, then as it was */
+        if (down == p->fill_held) return;
+        p->fill_held = down;
+        if (down) p->fill_was = mw_get(p->core, MW_FILL);
+        id = MW_FILL, v = down ? 1 : p->fill_was;
     }
     if (key == NOTE_PHRASE) ask(p, WANT_PHRASE);
     if (key == NOTE_SOUNDS) ask(p, WANT_SOUNDS);
@@ -261,7 +261,7 @@ static uint32_t names_count(const clap_plugin_t *c) { (void)c; return NOTES_END 
 static bool names_get(const clap_plugin_t *c, uint32_t i, clap_note_name_t *out)
 {
     (void)c;
-    static const char *const NAMES[] = {"Keep 1", "Keep 2", "Keep 3", "Keep 4", "New Phrase", "New Sounds", "Tihai", "Live"};
+    static const char *const NAMES[] = {"Keep 1", "Keep 2", "Keep 3", "Keep 4", "New Phrase", "New Sounds", "Fill", "Live"};
     if (i >= NOTES_END - NOTE_KEEP) return false;
     *out = (clap_note_name_t){.port = -1, .key = (int16_t)(NOTE_KEEP + i), .channel = -1};
     strlcpy(out->name, NAMES[i], sizeof out->name);
@@ -433,7 +433,7 @@ static const void *extension(const clap_plugin_t *c, const char *id)
 
 static const clap_plugin_descriptor_t DESC = {
     .clap_version = CLAP_VERSION_INIT, .id = "com.maahir.marrow", .name = "Marrow", .vendor = "Maahir", .url = "", .manual_url = "", .support_url = "", .version = "1.0.0",
-    .description = "Chops a folder of samples into phrases, in tune with a raag",
+    .description = "Chops a folder of samples into phrases, in tune with a scale",
     .features = (const char *const[]){CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SAMPLER, CLAP_PLUGIN_FEATURE_STEREO, NULL},
 };
 static uint32_t factory_count(const clap_plugin_factory_t *f) { (void)f; return 1; }

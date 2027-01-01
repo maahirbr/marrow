@@ -16,7 +16,7 @@ pub struct Params {
     spread: f32 = 0.35
     drift: f32 = 0.2
     gain: f32 = 1.0
-    tihai: bool = true
+    fill: bool = true
     /// How much of the chimera is heard.
     morph: f32 = 0.4
     ghost: bool = true
@@ -96,7 +96,7 @@ pub struct Engine {
     comb_right: [f32; 8]
     /// Frames each comb still has to ring. 0 is asleep.
     comb_rest: [u64; 8]
-    buzz: Vec<Jawari>
+    buzz: Vec<Buzzer>
     next_buzz: u64
     /// The delay's memory, left then right.
     tape: Vec<f32>
@@ -138,9 +138,9 @@ pub struct Engine {
 pub fn Engine.new(sr: f64) -> Engine {
     let rate = if std.f64.is_finite(sr) { std.num.clamp(sr, 8000.0, 384000.0) } else { RATE }
     let combs: Vec<Comb> = []
-    let buzz: Vec<Jawari> = []
+    let buzz: Vec<Buzzer> = []
     for _ in 0..UNITS { combs.push(Comb.new()) }
-    for _ in 0..(UNITS * 2) { buzz.push(Jawari.new(0.7, rate)) }
+    for _ in 0..(UNITS * 2) { buzz.push(Buzzer.new(0.7, rate)) }
     let cap: u64 = 1024
     while cap.to_f64() < 2.0 * rate { cap = cap * 2 }
     let duck = audio.SidechainDucker.new(6.0)
@@ -399,12 +399,14 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
             e.drift_to = s
         }
         let (answering, landing) = turnaround(bank.slots[slot], bar, st, p)
+        // Nothing steps back for a chimera that isn't there.
+        let q = if bank.slots[slot].chimera.is_empty() { Params { morph: 0.0, ..p } } else { p }
         if !answering {
             for i in bank.slots[slot].first[st]..bank.slots[slot].first[st + 1] {
                 let h = bank.slots[slot].hits[i]
                 if !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
                 let time = s.to_f64() + (h.late * e.drifts[wrap(s, 8).to_u64()]).to_f64()
-                free = std.num.min(free, e.maybe_start(h, slot, time, due, rate, p))
+                free = std.num.min(free, e.maybe_start(h, slot, time, due, rate, q))
             }
             for i in 0..bank.slots[slot].chimera.len() {
                 let h = bank.slots[slot].chimera[i]
@@ -415,9 +417,9 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
         }
         if answering || landing {
             let step = if landing { STEPS } else { st }
-            for i in 0..bank.slots[slot].tihai.len() {
-                let h = bank.slots[slot].tihai[i]
-                if h.step == step { free = std.num.min(free, e.maybe_start(h, slot, s.to_f64(), due, rate, p)) }
+            for i in 0..bank.slots[slot].fill.len() {
+                let h = bank.slots[slot].fill[i]
+                if h.step == step { free = std.num.min(free, e.maybe_start(h, slot, s.to_f64(), due, rate, q)) }
             }
         }
     }
@@ -425,20 +427,20 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, p: P
     free
 }
 
-/// Whether a step belongs to the tihai, and whether it is the beat the tihai lands on.
+/// Whether a step belongs to the fill, and whether it is the beat the fill lands on.
 fn turnaround(ph: Phrase, bar: i64, st: u64, p: Params) -> (bool, bool) {
-    if !p.tihai || ph.tihai.is_empty() { return (false, false) }
+    if !p.fill || ph.fill.is_empty() { return (false, false) }
     let round = if p.loop_bars > 0 { p.loop_bars } else { CYCLE }
     let lap = wrap(bar, round)
-    (lap == round - 1 && st >= ph.tihai_from, lap == 0 && st == 0)
+    (lap == round - 1 && st >= ph.fill_from, lap == 0 && st == 0)
 }
 
 /// Whether hit `i` of its list is heard in this bar.
 fn plays(ph: Phrase, h: Hit, i: u64, bar: i64, landing: bool, p: Params) -> bool {
     let made = h.layer == CHIMERA
     if h.density > (if made { p.morph } else { p.density }) || h.gap < p.gap { return false }
-    // The tihai's last stroke takes this layer's place.
-    if landing && lands(ph.tihai, h.layer) { return false }
+    // The fill's last stroke takes this layer's place.
+    if landing && lands(ph.fill, h.layer) { return false }
     let turn = wrap(bar, if p.loop_bars > 0 { p.loop_bars } else { 1000000 })
     let dice = audio.hash_event_seed(ph.seed, turn.to_u32(), (if made { i + 100000 } else { i }).to_u32())
     audio.rng_u01(mut dice) < h.chance
@@ -453,8 +455,8 @@ fn Hit.steps(h: Hit, p: Params) -> f32 {
 /// Its place among the five settings of the Pitch knob.
 fn pitch_at(p: Params) -> u64 { (audio.clamp_f32(p.spread, 0.0, 1.0) * (SPREADS - 1).to_f32() + 0.5).to_u64() }
 
-fn lands(tihai: Vec<Hit>, layer: u32) -> bool {
-    for h in tihai { if h.step == STEPS && h.layer == layer { return true } }
+fn lands(fill: Vec<Hit>, layer: u32) -> bool {
+    for h in fill { if h.step == STEPS && h.layer == layer { return true } }
     false
 }
 
@@ -478,9 +480,10 @@ fn Engine.start(mut e: Engine, h: Hit, slot: u64, rate: f64, p: Params) {
     }
     let step = h.ratios[pitch_at(p)].to_f64() * RATE / e.sr
     let want = std.num.max(64.0, h.steps(p).to_f64() / rate)
-    // The Morph knob brings the chimera up as well as adding hits. A stem plays everything, the rest unheard,
-    // so ducking and cut-offs match the whole.
-    let level: f32 = if p.stem != .All && p.stem != h.stem() { 0.0 } else if h.layer == CHIMERA { 0.5 + 0.5 * audio.clamp_f32(p.morph, 0.0, 1.0) } else { 1.0 }
+    // As Morph rises the chimera comes forward and the rest steps back, the bass least, until it has the floor. A stem plays
+    // everything, the rest unheard, so ducking and cut-offs match the whole.
+    let m = audio.clamp_f32(p.morph, 0.0, 1.0)
+    let level: f32 = if p.stem != .All && p.stem != h.stem() { 0.0 } else if h.layer == CHIMERA { 0.8 + 2.2 * m } else if h.family is .Low { 1.0 - 0.4 * m * m } else { 1.0 - 0.85 * m * m }
     // Frames the sample lasts at this speed.
     let lasts = std.num.max(32.0, (h.frames - 8).to_f64() / step)
     let v = Voice {
@@ -521,8 +524,8 @@ fn Engine.start(mut e: Engine, h: Hit, slot: u64, rate: f64, p: Params) {
         .Buzz => {
             v.unit = e.next_buzz
             e.next_buzz = (e.next_buzz + 1) % UNITS
-            e.buzz[v.unit * 2] = Jawari.new(0.7, e.sr)
-            e.buzz[v.unit * 2 + 1] = Jawari.new(0.7, e.sr)
+            e.buzz[v.unit * 2] = Buzzer.new(0.7, e.sr)
+            e.buzz[v.unit * 2 + 1] = Buzzer.new(0.7, e.sr)
         }
         _ => {}
     }

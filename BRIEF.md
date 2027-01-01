@@ -1,5 +1,7 @@
 # Marrow — Build Brief
 
+> The brief from before the build. The raags and their terms were taken out on 1 January 2027 at Maahir's word: see `docs/TUNING.md` and CLAUDE.md, DECISIONS.
+
 Chance-driven multi-layer sample chopper, Raag/microtonal phrase generator, and spectral chimera instrument. Built with one shared **Blood 0.0.25** static library core (`libmarrow_engine.a`) powering three deliverables: **CLAP**, **VST3** (via `~/Code/clap-vst3` / `clap-wrapper`), and a **Standalone Mac `.app`** sharing one `WKWebView` UI.
 
 ---

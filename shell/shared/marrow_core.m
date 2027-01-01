@@ -12,16 +12,18 @@ const mw_param MW_TABLE[MW_PARAMS] = {
     [MW_PITCH] = {"pitch", "Pitch", 1, 0.35, false},
     [MW_MORPH] = {"morph", "Morph", 1, 0.4, false},
     [MW_DRIFT] = {"drift", "Drift", 1, 0.2, false},
-    [MW_GHOST_LEVEL] = {"ghost_level", "Ghost Level", 1, 0.5, false},
+    [MW_GHOST_LEVEL] = {"ghost_level", "Pad Level", 1, 0.5, false},
     [MW_LEVEL] = {"level", "Level", 1, 0.5, false},
-    [MW_GHOST] = {"ghost", "Ghost", 1, 1, true},
-    [MW_TIHAI] = {"tihai", "Tihai", 1, 1, true},
+    [MW_GHOST] = {"ghost", "Pad", 1, 1, true},
+    [MW_FILL] = {"fill", "Fill", 1, 1, true},
     [MW_SLOT] = {"slot", "Phrase", 4, 0, true},
-    [MW_SCALE] = {"scale", "Raag", 19, 14, true},
-    [MW_SA] = {"sa", "Sa", 11, 2, true},
+    [MW_SCALE] = {"scale", "Scale", 19, 1, true},
+    [MW_ROOT] = {"root", "Key", 11, 2, true},
 };
 enum { OWN_SCALE = 19, SCALES = 19, FIRST_LOOK = 48, LONG_LOOK = 2000 };
 NSString *const MWFolder = @"folder";
+/* What the first version's projects call a knob that has another name now. */
+static NSString *old_key(int id) { return id == MW_FILL ? @"tihai" : id == MW_ROOT ? @"sa" : nil; }
 
 /* Jobs above marrow_do's. */
 enum { JOB_OPEN = 100, JOB_SCAN, JOB_LOAD, JOB_EXPORT };
@@ -69,6 +71,8 @@ struct mw_core {
     int retirees;
     uint64_t scan; /* counts folders, so a scan of an earlier one stops */
     CFMutableArrayRef files;
+    CFArrayRef cleared; /* the folder that was let go, until undo brings it back */
+    bool cut;      /* it was let go in the middle of its scan */
     bool fresh;    /* the open folder still owes its first new sounds */
     bool gone;     /* a phrase misses a file */
     CFStringRef export_dir; /* the last export's */
@@ -194,9 +198,9 @@ static void rebuild(mw_core *c)
 static void follow_scale(mw_core *c)
 {
     const uint32_t at = marrow_scale(c->s);
-    if ((int)mw_get(c, MW_SCALE) == (int)(at / 16) && (int)mw_get(c, MW_SA) == (int)(at % 16)) return;
+    if ((int)mw_get(c, MW_SCALE) == (int)(at / 16) && (int)mw_get(c, MW_ROOT) == (int)(at % 16)) return;
     mw_set(c, MW_SCALE, at / 16);
-    mw_set(c, MW_SA, at % 16);
+    mw_set(c, MW_ROOT, at % 16);
     if (c->changed) c->changed(c->ctx);
 }
 
@@ -234,7 +238,7 @@ static void job_open(mw_core *c, NSArray<NSString *> *paths, bool restoring)
             say(c, [NSString stringWithFormat:@"%@ isn't a scale", paths[0].lastPathComponent]);
             return;
         }
-        marrow_do(c->s, MW_DO_SCALE, OWN_SCALE, (uint64_t)mw_get(c, MW_SA));
+        marrow_do(c->s, MW_DO_SCALE, OWN_SCALE, (uint64_t)mw_get(c, MW_ROOT));
         follow_scale(c);
         c->stale = true;
         return;
@@ -247,6 +251,8 @@ static void job_open(mw_core *c, NSArray<NSString *> *paths, bool restoring)
     /* In a random order, so the first few already are a fair taste of a big folder. */
     for (NSUInteger i = files.count - 1; i > 0; i--) [files exchangeObjectAtIndex:i withObjectAtIndex:arc4random_uniform((uint32_t)i + 1)];
     marrow_close_folder(c->s);
+    if (c->cleared) CFRelease(c->cleared);
+    c->cleared = NULL;
     if (c->files) CFRelease(c->files);
     c->files = (CFMutableArrayRef)CFBridgingRetain(files);
     c->fresh = !restoring;
@@ -305,6 +311,34 @@ static void job_scan(mw_core *c, uint64_t scan)
     }
 }
 
+/* The folder goes and comes back with its samples. */
+static void follow_clear(mw_core *c, bool had)
+{
+    const bool has = marrow_samples(c->s) > 0;
+    NSArray *again = nil;
+    pthread_mutex_lock(&c->lock);
+    NSMutableDictionary *extra = (__bridge NSMutableDictionary *)c->extra;
+    if (had && !has && extra[MWFolder]) {
+        if (c->cleared) CFRelease(c->cleared);
+        c->cleared = CFBridgingRetain(extra[MWFolder]);
+        [extra removeObjectForKey:MWFolder];
+    } else if (!had && has && c->cleared) {
+        extra[MWFolder] = CFBridgingRelease(c->cleared);
+        c->cleared = NULL;
+        if (c->cut) again = extra[MWFolder];
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (again) push(c, JOB_OPEN, 1, 0, again); /* the rest of it is still to be read */
+}
+
+static void stop_scan(mw_core *c)
+{
+    c->scan++;
+    c->fresh = false;
+    atomic_store(&c->to_scan, 0);
+    atomic_store(&c->scanned, 0);
+}
+
 static void job_load(mw_core *c, NSData *session)
 {
     if (!marrow_restore(c->s, BYTES(session))) {
@@ -321,7 +355,7 @@ static marrow_Knobs knobs(const mw_core *c)
     return (marrow_Knobs){
         .density = K(MW_DENSITY), .gap = K(MW_BREAK), .size = K(MW_SIZE), .spread = K(MW_PITCH), .morph = K(MW_MORPH),
         .drift = K(MW_DRIFT), .ghost_level = K(MW_GHOST_LEVEL), .gain = 2 * K(MW_LEVEL),
-        .ghost = K(MW_GHOST) >= 0.5f, .tihai = K(MW_TIHAI) >= 0.5f, .slot = (uint32_t)(K(MW_SLOT) + 0.5f),
+        .ghost = K(MW_GHOST) >= 0.5f, .fill = K(MW_FILL) >= 0.5f, .slot = (uint32_t)(K(MW_SLOT) + 0.5f),
     };
 #undef K
 }
@@ -343,11 +377,11 @@ static void job_export(mw_core *c, int kind, int bars, double bpm)
     if ([[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
         marrow_Knobs k = knobs(c);
         k.bpm = bpm;
-        char scale[128], sa[8];
+        char scale[128], root[8];
         mw_text(c, MW_SCALE, mw_get(c, MW_SCALE), scale, sizeof scale);
-        mw_text(c, MW_SA, mw_get(c, MW_SA), sa, sizeof sa);
+        mw_text(c, MW_ROOT, mw_get(c, MW_ROOT), root, sizeof root);
         /* A number of its own, so files from two drags never share a name. */
-        NSString *name = [NSString stringWithFormat:@"marrow %s %s %.0fbpm %04x", scale, sa, k.bpm, arc4random() & 0xffff];
+        NSString *name = [NSString stringWithFormat:@"marrow %s %s %.0fbpm %04x", root, scale, k.bpm, arc4random() & 0xffff];
         uint8_t out[8192];
         const uint64_t n = marrow_export(c->s, (uint32_t)kind, &k, (uint32_t)bars, BYTES(utf8(dir)), BYTES(utf8(name)), out, sizeof out);
         if (n > 0 && n <= sizeof out) {
@@ -371,7 +405,7 @@ static void *work(void *arg)
     marrow_rt_thread_enter();
     @autoreleasepool {
         c->s = marrow_new(BYTES(utf8(cache_path())));
-        marrow_do(c->s, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_SA)); /* the two always agree */
+        marrow_do(c->s, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_ROOT)); /* the two always agree */
         show(c);
     }
     int done = 0; /* jobs taken whose result can't be heard yet */
@@ -413,6 +447,8 @@ static void *work(void *arg)
             } else {
                 done++;
                 if (what == MW_KEEP && c->stale) fill_missing(c); /* it keeps what was asked for, not what was built */
+                const bool had = marrow_samples(c->s) > 0;
+                if (what == MW_CLEAR) c->cut = atomic_load(&c->to_scan) > 0, stop_scan(c);
                 if (what == JOB_OPEN) job_open(c, j.thing, j.a != 0);
                 else if (what == JOB_LOAD) job_load(c, j.thing);
                 else if (marrow_do(c->s, (uint32_t)what, j.a, j.b)) {
@@ -420,6 +456,7 @@ static void *work(void *arg)
                     else c->stale = true;
                 }
                 if (what == MW_UNDO || what == MW_REDO) follow_scale(c);
+                if (what == MW_UNDO || what == MW_REDO || what == MW_CLEAR) follow_clear(c, had || what == MW_CLEAR);
             }
             /* Ten presses in a row build one phrase, the last. */
             bool more = false;
@@ -480,7 +517,7 @@ void mw_destroy(mw_core *c)
     const uint64_t last = atomic_exchange(&c->active, 0);
     if (last) c->retired[c->retirees++] = last;
     sweep(c);
-    CFTypeRef held[] = {c->jobs, c->view, c->message, c->session, c->exported, c->extra, c->files};
+    CFTypeRef held[] = {c->jobs, c->view, c->message, c->session, c->exported, c->extra, c->files, c->cleared};
     for (size_t i = 0; i < sizeof held / sizeof *held; i++) if (held[i]) CFRelease(held[i]);
     pthread_mutex_destroy(&c->lock);
     pthread_cond_destroy(&c->wake);
@@ -515,7 +552,7 @@ void mw_set(mw_core *c, int id, double v)
     atomic_store_explicit(&c->param[id], MW_TABLE[id].stepped ? round(v) : v, memory_order_relaxed);
 }
 
-void mw_tune(mw_core *c) { push(c, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_SA), nil); }
+void mw_tune(mw_core *c) { push(c, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_ROOT), nil); }
 
 void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
 {
@@ -530,9 +567,9 @@ void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
     const int n = (int)lround(v);
     if (id == MW_SCALE && n == OWN_SCALE) snprintf(out, cap, "Own scale");
     else if (id == MW_SCALE) snprintf(out, cap, "%s", n >= 0 && n < SCALES && n < (int)scales.count ? scales[(NSUInteger)n].UTF8String : "");
-    else if (id == MW_SA) snprintf(out, cap, "%s", NOTES[((n % 12) + 12) % 12]);
+    else if (id == MW_ROOT) snprintf(out, cap, "%s", NOTES[((n % 12) + 12) % 12]);
     else if (id == MW_SLOT) n ? snprintf(out, cap, "Keep %d", n) : snprintf(out, cap, "Live");
-    else if (id == MW_GHOST || id == MW_TIHAI) snprintf(out, cap, n ? "On" : "Off");
+    else if (id == MW_GHOST || id == MW_FILL) snprintf(out, cap, n ? "On" : "Off");
     else if (id == MW_LEVEL) v > 0 ? snprintf(out, cap, "%+.1f dB", 20 * log10(2 * v)) : snprintf(out, cap, "-inf dB");
     else snprintf(out, cap, "%.0f %%", v * 100);
     (void)c;
@@ -540,7 +577,7 @@ void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
 
 void mw_do(mw_core *c, int what, uint64_t a, uint64_t b)
 {
-    if (what < MW_NEW_PHRASE || what > MW_FORGET) return;
+    if (what < MW_NEW_PHRASE || what > MW_CLEAR) return;
     push(c, what, what == MW_NEW_PHRASE || what == MW_NEW_SOUNDS ? dice() : a, b, nil);
 }
 
@@ -592,7 +629,7 @@ bool mw_load(mw_core *c, NSData *data)
     NSDictionary *knobs = d[@"knobs"], *extra = d[@"extra"];
     NSString *session = d[@"session"];
     for (int i = 0; i < MW_PARAMS; i++) {
-        id v = [knobs isKindOfClass:NSDictionary.class] ? knobs[@(MW_TABLE[i].key)] : nil;
+        id v = [knobs isKindOfClass:NSDictionary.class] ? knobs[@(MW_TABLE[i].key)] ?: (old_key(i) ? knobs[old_key(i)] : nil) : nil;
         /* A knob the project doesn't know yet gets its default. */
         mw_set(c, i, [v isKindOfClass:NSNumber.class] ? [v doubleValue] : MW_TABLE[i].def);
     }

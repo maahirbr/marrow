@@ -10,7 +10,7 @@
 /* Ids are stored in saved projects. Never reorder them, only append. */
 enum {
     MW_DENSITY, MW_BREAK, MW_SIZE, MW_PITCH, MW_MORPH, MW_DRIFT, MW_GHOST_LEVEL, MW_LEVEL,
-    MW_GHOST, MW_TIHAI, MW_SLOT, MW_SCALE, MW_SA, MW_PARAMS
+    MW_GHOST, MW_FILL, MW_SLOT, MW_SCALE, MW_ROOT, MW_PARAMS
 };
 typedef struct {
     const char *key; /* its name in a saved project */
@@ -20,8 +20,9 @@ typedef struct {
 } mw_param;
 extern const mw_param MW_TABLE[MW_PARAMS];
 
-/* What `mw_do` takes. The numbers up to 7 are marrow_do's. */
-enum { MW_NEW_PHRASE, MW_NEW_SOUNDS, MW_UNDO, MW_REDO, MW_DO_SCALE, MW_HOLD, MW_KEEP, MW_FORGET };
+/* What `mw_do` takes: marrow_do's numbers. An edit's `a` is the layer, + 32 to go on with the last edit, and
+ * its `b` step + 16 * op + 64 * value. */
+enum { MW_NEW_PHRASE, MW_NEW_SOUNDS, MW_UNDO, MW_REDO, MW_DO_SCALE, MW_HOLD, MW_KEEP, MW_FORGET, MW_EDIT, MW_DROP, MW_CLEAR };
 enum { MW_WAV, MW_STEMS, MW_MIDI };
 
 typedef struct {
@@ -32,7 +33,7 @@ typedef struct {
 
 typedef struct mw_core mw_core;
 
-/* `changed` is called from the worker when an undo or a saved project moved the scale or Sa. */
+/* `changed` is called from the worker when an undo or a saved project moved the scale or the root. */
 mw_core *mw_create(void (*changed)(void *ctx), void *ctx);
 void mw_destroy(mw_core *c); /* waits for the worker's current job */
 
@@ -40,7 +41,7 @@ void mw_destroy(mw_core *c); /* waits for the worker's current job */
 bool mw_activate(mw_core *c, double rate); /* audio must be stopped */
 void mw_deactivate(mw_core *c);            /* audio must be stopped */
 double mw_get(const mw_core *c, int id);   /* any thread */
-void mw_set(mw_core *c, int id, double v); /* any thread. Follow with mw_tune, off the audio thread, after a scale or Sa */
+void mw_set(mw_core *c, int id, double v); /* any thread. Follow with mw_tune, off the audio thread, after a scale or the root */
 void mw_tune(mw_core *c);
 void mw_text(const mw_core *c, int id, double v, char *out, size_t cap);
 void mw_do(mw_core *c, int what, uint64_t a, uint64_t b);

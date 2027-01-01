@@ -1,5 +1,7 @@
 # Marrow — DSP Research & Implementation Reference
 
+> Research from before the build. The raags and their terms were taken out of Marrow on 1 January 2027: `docs/TUNING.md` has what replaced them.
+
 Concrete math, parameter defaults, Blood 0.0.25 `pkg/audio` reuse, edge-case traps, and citations for Marrow's hardest DSP subsystems. Synthesized ahead of the v1 build from four dedicated research passes covering offline Spectral Chimera, offline Ghost Spectral Bed, MIR/slicing/role casting, and real-time Step-FX + lock-free buffer hot-swap.
 
 > **Shared Blood 0.0.25 `pkg/audio` primitives reused across all sections:**

@@ -3,7 +3,7 @@
  *   b, v, e {id, v}       a param's gesture
  *   do {what, a, b}       mw_do
  *   play {v}, bpm {v}     our own transport
- *   menu {id, x, y}       the raag or Sa menu, under the word that was pressed
+ *   menu {id, x, y}       the scale or the root menu, under the word that was pressed
  *   folder                choose samples
  *   x {id, v}             an export was pressed: id is MW_WAV.., v the bars
  *   pal {v}               the palette
@@ -125,7 +125,7 @@ static NSString *exports(void)
     if (id < 0 || id >= MW_PARAMS) return;
     if (kind == 'v') {
         mw_set(_core, id, v);
-        if (id == MW_SCALE || id == MW_SA) mw_tune(_core);
+        if (id == MW_SCALE || id == MW_ROOT) mw_tune(_core);
     }
     _cb.param(_cb.ctx, kind, id, mw_get(_core, id));
 }
@@ -140,7 +140,7 @@ static NSString *exports(void)
 /* Everything that changes the live phrase also goes back to hearing it. */
 - (void)act:(int)what a:(uint64_t)a b:(uint64_t)b
 {
-    if (what <= MW_REDO) [self set:MW_SLOT to:0];
+    if (what <= MW_REDO || what >= MW_EDIT) [self set:MW_SLOT to:0];
     mw_do(_core, what, a, b);
     _cb.edited(_cb.ctx);
 }
@@ -166,7 +166,7 @@ static NSString *exports(void)
         [self param:(char)[t characterAtIndex:0] id:id value:v];
     } else if ([t isEqualToString:@"do"]) {
         const double what = number(m[@"what"]), a = number(m[@"a"]), b = number(m[@"b"]);
-        if (what >= 0 && what <= MW_FORGET && what != MW_DO_SCALE && a >= 0 && a < 64 && b >= 0 && b < 64) [self act:(int)what a:(uint64_t)a b:(uint64_t)b];
+        if (what >= 0 && what <= MW_CLEAR && what != MW_DO_SCALE && a >= 0 && a < 64 && b >= 0 && b < (what == MW_EDIT ? 1 << 17 : 64)) [self act:(int)what a:(uint64_t)a b:(uint64_t)b];
     } else if ([t isEqualToString:@"play"]) {
         _cb.play(_cb.ctx, v > 0.5);
     } else if ([t isEqualToString:@"bpm"]) {
@@ -194,7 +194,7 @@ static NSString *exports(void)
 
 - (NSMenu *)menuFor:(int)id
 {
-    if (id != MW_SCALE && id != MW_SA) return nil;
+    if (id != MW_SCALE && id != MW_ROOT) return nil;
     NSMenu *menu = [[NSMenu alloc] init];
     menu.autoenablesItems = NO;
     const int now = (int)mw_get(_core, id);

@@ -7,7 +7,7 @@ fn cents_off(a: f32, b: f64) -> f64 { (1200.0 * std.f64.log2(a.to_f64() / b)).ab
 fn read(x: [f32]) -> Analysis {
     let r = Analyzer.new().analyze(x)
     assert r.is_some()
-    r.unwrap_or(Analysis { desc: Descriptor {}, role: .Hit, mode: .Whole, onsets: [] })
+    r.unwrap_or(Analysis { desc: Descriptor {}, role: .Hit, mode: .Whole, onsets: [], home: .None })
 }
 
 test "steady notes read within 5 cents, short or long, low or high" {

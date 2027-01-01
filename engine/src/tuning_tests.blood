@@ -1,0 +1,92 @@
+namespace marrow
+
+fn home(root: u64, mode: Mode) -> Option<Home> { .Some(Home { root, mode }) }
+
+test "a file's name gives its key or its note, and says when it's a drum" {
+    for (name, want, drum) in [
+        ("Project_Bass_Loop_10_Dmin_150.wav", home(2, .Minor), false)
+        ("Project_808_07_G#.wav", home(8, .Note), false)
+        ("Project_Bass_Loop_04_D_160.wav", home(2, .Note), false)
+        ("lead Bb major 120", home(10, .Major), false)
+        ("keys F#m", home(6, .Minor), false)
+        ("pluck C3", home(0, .Note), false)
+        ("Kick_12.wav", .None, true)
+        ("Snare_F#.wav", home(6, .Note), true)
+        ("Drum Loop A 140", .None, true)
+        ("loop B", .None, false)
+        ("A big sound", .None, false)
+        ("FM8 Bell", .None, false)
+        ("GM Piano", .None, false)
+        ("AM Radio Pad", .None, false)
+        ("E Piano Chords", .None, false)
+        ("E-Piano 02", .None, false)
+        ("R&B Keys", .None, false)
+        ("D&B Reese", .None, false)
+        ("Hammond B3", .None, false)
+        ("D-50 Bell", .None, false)
+        ("Pad A", .None, false)
+        ("Pad 03 A", home(9, .Note), false)
+        ("Lead Cmaj 90", home(0, .Major), false)
+        ("Steel Drum Melody Am", home(9, .Minor), false)
+        ("untitled 3", .None, false)
+    ] {
+        let x = read_name(name)
+        assert x.drum == drum && x.home == want
+    }
+}
+
+/// Notes of a key, as chords, one after another.
+fn tune(root: u64, notes: [u64]) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for n in notes { for y in chord([tonic_hz(root) * std.f64.exp2(4.0 + n.to_f64() / 12.0), tonic_hz(root) * std.f64.exp2(5.0 + n.to_f64() / 12.0)], 400.0) { v.push(y) } }
+    v
+}
+
+test "a key is heard from the notes" {
+    let a = Analyzer.new()
+    for root in [0u64, 3, 9] {
+        let x = clean_mono(tune(root, [0, 4, 7, 0, 5, 9, 7, 4, 0])) ?? []
+        assert a.home(x) == home(root, .Major)
+    }
+    assert a.home(clean_mono(make(.Snare, 0.0, 900.0)) ?? []).is_none()
+}
+
+test "a key moves the short way, and minor meets major as its relative" {
+    // D minor into E minor: up two. A minor is C major already.
+    assert Scale.builtin(1).welcome(4, Home { root: 2, mode: .Minor }) == 2
+    assert Scale.builtin(0).welcome(0, Home { root: 9, mode: .Minor }) == 0
+    assert Scale.builtin(1).welcome(0, Home { root: 11, mode: .Minor }) == 1
+}
+
+test "a labelled chord loop lands in the phrase's key at every Pitch setting" {
+    let p = Pool.new(Cache.new())
+    let notes = [0u64, 3, 7, 8, 3, 7, 0]
+    let n = p.add("Loop_01_Dmin_120.wav", FileKey.of("a", 1, 1), tune(2, notes)) ?? 99
+    let x = p.samples[n]
+    assert x.home == home(2, .Minor)
+    let scale = Scale.builtin(1)
+    for root in [2u64, 4, 9] {
+        let t = p.analyzer.tune(x, x.pcm.slice(0, 38400), scale, root)
+        for k in 0..SPREADS { for reach in [-1.0f64, 0.0, 1.0] {
+            let c = t.cents(scale, root, x.role, reach, k)
+            assert on_scale(scale, tonic_hz(2) * std.f64.exp2(c / 1200.0), tonic_hz(root))
+            // Up to the middle of the knob it stays on the chord.
+            if k < 2 { assert on_scale(scale.chord(false), tonic_hz(2) * std.f64.exp2(c / 1200.0), tonic_hz(root)) }
+        } }
+    }
+}
+
+test "a drum is never moved, and a labelled one-shot is always tuned" {
+    let p = Pool.new(Cache.new())
+    p.add("Snare_01.wav", FileKey.of("a", 1, 1), make(.Snare, 0.0, 250.0))
+    p.add("Perc_02.wav", FileKey.of("b", 1, 1), make(.Pluck, 330.0, 500.0))
+    p.add("808_07_G", FileKey.of("c", 1, 1), make(.Kick, 0.0, 400.0))
+    let scale = Scale.builtin(1)
+    for i in 0..2u64 { assert p.analyzer.tune(p.samples[i], p.samples[i].pcm, scale, 4).cents(scale, 4, p.samples[i].role, 1.0, 4) == 0.0 }
+    // A blip no one has named.
+    let n = p.add("Blip 01", FileKey.of("d", 1, 1), make(.Pluck, 900.0, 45.0)) ?? 99
+    if !p.samples[n].role.tunes() { assert p.analyzer.tune(p.samples[n], p.samples[n].pcm, scale, 4).cents(scale, 4, p.samples[n].role, 1.0, 4) == 0.0 }
+    p.samples[n].role = .Hit
+    assert p.analyzer.tune(p.samples[n], p.samples[n].pcm, scale, 4).hz == 0.0
+    assert p.samples[2].role is .Bass && p.samples[2].home == home(7, .Note)
+}

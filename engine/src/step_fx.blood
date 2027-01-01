@@ -1,4 +1,4 @@
-/// The step effects that need their own memory: the jawari buzz and the tuned comb. Reverse, stutter, freeze
+/// The step effects that need their own memory: the buzz buzz and the tuned comb. Reverse, stutter, freeze
 /// and tape stop only change how a voice reads its sample, so they live in `engine.blood`.
 /// Tested first in `spikes/dsp`; the maths is in docs/DSP_RESEARCH.md sections 4.1, 4.2 and 5.1.
 namespace marrow
@@ -34,7 +34,7 @@ pub fn Bridge.area(b: Bridge, u: f64) -> f64 {
 }
 
 @derive(Copy)
-pub struct Jawari {
+pub struct Buzzer {
     bridge: Bridge
     drive: f64
     bias: f64
@@ -47,9 +47,9 @@ pub struct Jawari {
 }
 
 /// `z` 0..1 is how much buzz.
-pub fn Jawari.new(z: f64, sr: f64) -> Jawari {
+pub fn Buzzer.new(z: f64, sr: f64) -> Buzzer {
     let bias = 0.05 + 0.1 * z
-    Jawari {
+    Buzzer {
         bridge: Bridge {}
         drive: 1.0 + 2.5 * z
         bias
@@ -63,7 +63,7 @@ pub fn Jawari.new(z: f64, sr: f64) -> Jawari {
 }
 
 @budget(max_heap_allocs: 0)
-pub fn Jawari.step(mut j: Jawari, x: f32) -> f32 {
+pub fn Buzzer.step(mut j: Buzzer, x: f32) -> f32 {
     let u = j.drive * x.to_f64() + j.bias
     let du = u - j.u1
     let shaped = if du.abs() > 0.00001 {

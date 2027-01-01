@@ -132,7 +132,7 @@ fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
             }
             if answering || landing {
                 let step = if landing { STEPS } else { st }
-                for h in ph.tihai { if h.layer == layer && h.step == step { out.push(note_of(h, at, 0.0, p)) } }
+                for h in ph.fill { if h.layer == layer && h.step == step { out.push(note_of(h, at, 0.0, p)) } }
             }
         }
     }

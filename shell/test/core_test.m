@@ -115,7 +115,7 @@ int main(void)
 
         /* Nothing loaded: silence, and every button is harmless. */
         mw_core *c = mw_create(on_changed, NULL);
-        for (int w = MW_NEW_PHRASE; w <= MW_FORGET; w++) mw_do(c, w, 0, 0);
+        for (int w = MW_NEW_PHRASE; w <= MW_CLEAR; w++) mw_do(c, w, 0, 0);
         CHECK(mw_wait(c, 5), "buttons on an empty instance");
         CHECK(level(render(c, 48000, 0.5, 256)) == 0, "an empty instance is silent");
         mw_open(c, @[ [tmp stringByAppendingPathComponent:@"nowhere"] ]);
@@ -207,7 +207,7 @@ int main(void)
         CHECK(mw_get(c, MW_SCALE) == 19 && [view(c)[@"slots"][0][@"cents"] count] == 3 && [view(c)[@"own"] isEqual:@"mine"], "a .scl file is used at once");
         mw_do(c, MW_UNDO, 0, 0);
         mw_wait(c, 5);
-        CHECK(mw_get(c, MW_SCALE) == 14 && atomic_load(&g_changed) > 0, "undo takes the raag knob back too");
+        CHECK(mw_get(c, MW_SCALE) == 14 && atomic_load(&g_changed) > 0, "undo takes the scale knob back too");
         [@"nonsense" writeToFile:scl atomically:YES encoding:NSUTF8StringEncoding error:nil];
         mw_open(c, @[ scl ]);
         mw_wait(c, 5);
@@ -236,7 +236,7 @@ int main(void)
         CHECK(layers(f, 0).count == 24 && [[[NSString alloc] initWithData:first encoding:NSUTF8StringEncoding] containsString:@"rhythm"], "ready means the phrase is there");
         const int scale = (int)mw_get(f, MW_SCALE);
         mw_do(f, MW_UNDO, 0, 0), mw_wait(f, 5);
-        CHECK(layers(f, 0).count == 24 && mw_get(f, MW_SCALE) == scale, "nothing to undo to, and the raag stays");
+        CHECK(layers(f, 0).count == 24 && mw_get(f, MW_SCALE) == scale, "nothing to undo to, and the scale stays");
 
         /* Keep right behind New Sounds keeps all of them. */
         for (int i = 0; i < 6; i++) mw_do(f, MW_NEW_SOUNDS, 0, 0);
@@ -271,15 +271,47 @@ int main(void)
         }
         mw_destroy(f);
 
-        /* An empty project keeps its raag. */
+        /* A project from the first version: two knobs had other names. */
+        mw_core *v = mw_create(NULL, NULL);
+        mw_load(v, [@"{\"marrow\":1,\"knobs\":{\"tihai\":0,\"sa\":9,\"scale\":1}}" dataUsingEncoding:NSUTF8StringEncoding]);
+        mw_wait(v, 5);
+        CHECK(mw_get(v, MW_FILL) == 0 && mw_get(v, MW_ROOT) == 9, "the first version's knobs are read");
+
+        /* Steps by hand are saved. Clearing in the middle of a scan stops it, and the folder is let go. */
+        mw_open(v, @[ elsewhere ]);
+        until(20, ^bool { return scanned(v); });
+        mw_do(v, MW_EDIT, 3, 9 + 16), mw_do(v, MW_DROP, 4, 0);
+        NSData *byhand = mw_save(v);
+        mw_core *u = mw_create(NULL, NULL);
+        mw_load(u, byhand), mw_wait(u, 10);
+        CHECK([render(u, 48000, 2, 512) isEqual:render(v, 48000, 2, 512)] && [layers(u, 0)[4][@"off"] boolValue], "edits come back with the project");
+        mw_destroy(u);
+        mw_open(v, @[ make_folder(tmp, 60) ]);
+        mw_do(v, MW_CLEAR, 0, 0);
+        mw_wait(v, 5);
+        usleep(50000);
+        CHECK(mw_now(v).to_scan == 0 && layers(v, 0).count == 0 && [view(v)[@"samples"] intValue] == 0 && !mw_extra(v, MWFolder), "a clear stops a scan");
+        mw_open(v, @[ elsewhere ]);
+        until(20, ^bool { return scanned(v); });
+        NSString *many = make_folder(tmp, 300);
+        mw_open(v, @[ many ]);
+        until(10, ^bool { return mw_now(v).scanned > 50; });
+        mw_do(v, MW_CLEAR, 0, 0);
+        mw_do(v, MW_UNDO, 0, 0);
+        mw_wait(v, 10);
+        until(20, ^bool { return scanned(v); });
+        CHECK([view(v)[@"samples"] intValue] == 300 && mw_extra(v, MWFolder), "undo reads the rest of a folder that was cleared half way: %d", [view(v)[@"samples"] intValue]);
+        mw_destroy(v);
+
+        /* An empty project keeps its scale. */
         mw_core *o = mw_create(NULL, NULL);
-        mw_set(o, MW_SCALE, 7), mw_set(o, MW_SA, 9), mw_tune(o);
+        mw_set(o, MW_SCALE, 7), mw_set(o, MW_ROOT, 9), mw_tune(o);
         NSData *blank = mw_save(o);
         mw_destroy(o);
         o = mw_create(NULL, NULL);
         mw_load(o, blank), mw_open(o, @[ elsewhere ]);
         until(20, ^bool { return scanned(o); });
-        CHECK(mw_get(o, MW_SCALE) == 7 && mw_get(o, MW_SA) == 9 && [view(o)[@"slots"][0][@"root"] intValue] == 9, "a raag picked before any samples is used");
+        CHECK(mw_get(o, MW_SCALE) == 7 && mw_get(o, MW_ROOT) == 9 && [view(o)[@"slots"][0][@"root"] intValue] == 9, "a scale picked before any samples is used");
         mw_destroy(o);
 
         /* Closing in the middle of a scan. */

@@ -68,7 +68,7 @@ test "saving swaps the file in, and a missing file is empty" {
 }
 
 test "merging caches keeps both, and only the newest version of a file" {
-    let a = Analysis { desc: Descriptor {}, role: .Hit, mode: .Whole, onsets: [0] }
+    let a = Analysis { desc: Descriptor {}, role: .Hit, mode: .Whole, onsets: [0], home: .None }
     let old = Cache.new()
     old.put(FileKey.of("x", 1, 10), a.clone())
     old.put(FileKey.of("y", 1, 10), a.clone())

@@ -9,7 +9,7 @@ pub enum Role {
     Kick
     Drone
     Noise
-    /// A bell, a tabla, a marimba.
+    /// A bell, a marimba, a conga.
     PitchedHit
     Hit
     Tone
@@ -71,6 +71,11 @@ pub struct Sample {
     /// Interleaved stereo at 48 kHz. Empty until a phrase needs it.
     pcm: Vec<f32>
     info: Analysis
+    /// What its file name says.
+    label: Label
+    /// Its job and its key, from `label` and `info` together. See `Sample.judge`.
+    role: Role
+    home: Option<Home>
     /// `info` comes from the sound itself. False for a saved sample whose analysis is no longer in the cache.
     heard: bool
     /// In the folder that is open now, so new sounds may come from it.
@@ -99,12 +104,26 @@ pub fn Pool.add(mut p: Pool, name: str, key: FileKey, move pcm: Vec<f32>) -> Opt
             fresh
         }
     }
-    .Some(p.place(Sample { name: name.clone(), path: "", key, pcm, info, heard: true, open: true, lost: false }))
+    .Some(p.place(Sample { name: name.clone(), path: "", key, pcm, info, heard: true, open: true, lost: false, label: read_name(name), role: .Hit, home: .None }))
+}
+
+/// The file's name knows better than the ear: a labelled 808 that falls is still a bass, and a drum is never a tune.
+pub fn Sample.judge(mut x: Sample) {
+    let drum = x.label.drum && (x.label.home is .None || x.label.home is .Some(h) && h.mode is .Note)
+    x.home = if x.label.home.is_some() { x.label.home } else { x.info.home }
+    x.role = x.info.role
+    if drum {
+        x.role = match x.info.role { .Bass | .Kick => .Kick, .Drone | .Noise => .Noise, _ => .Hit }
+        x.home = .None
+    } else if x.home is .Some(h) {
+        x.role = match x.info.role { .Kick => .Bass, .Noise => .Drone, .Hit => .Tone, .PitchedHit => if h.mode is .Note { .PitchedHit } else { .Tone }, _ => x.info.role }
+    }
 }
 
 /// Adds a sample. One that was lost and now has the same name and size somewhere else is the same file, moved: it
 /// keeps its number, so phrases find it again.
 fn Pool.place(mut p: Pool, move x: Sample) -> u64 {
+    x.judge()
     for i in 0..p.samples.len() {
         if p.samples[i].lost && p.samples[i].name == x.name && p.samples[i].key.size == x.key.size {
             p.samples[i] = x
@@ -127,7 +146,7 @@ pub fn Pool.know(mut p: Pool, name: str, path: str, key: FileKey) -> Option<u64>
         }
     }
     let .Some(info) = p.cache.get(key, std.u64.MAX) else { return .None }
-    .Some(p.place(Sample { name: name.clone(), path: path.clone(), key, pcm: [], info, heard: true, open: true, lost: false }))
+    .Some(p.place(Sample { name: name.clone(), path: path.clone(), key, pcm: [], info, heard: true, open: true, lost: false, label: read_name(name), role: .Hit, home: .None }))
 }
 
 /// Gives sample `i` its sound. An empty `pcm` means the file is gone.
@@ -142,6 +161,7 @@ pub fn Pool.fill(mut p: Pool, i: u64, key: FileKey, move pcm: Vec<f32>) {
                 p.samples[i].info = fresh
                 p.samples[i].key = key
                 p.samples[i].heard = true
+                p.samples[i].judge()
             }
             .None => pcm = []
         }
@@ -156,7 +176,7 @@ pub fn Pool.close(mut p: Pool) { for s in mut p.samples { s.open = false } }
 /// Numbers of the open samples in one family.
 pub fn Pool.cast(p: Pool, f: Family) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..p.samples.len() { if p.samples[i].open && p.samples[i].info.role.family() == f { out.push(i) } }
+    for i in 0..p.samples.len() { if p.samples[i].open && p.samples[i].role.family() == f { out.push(i) } }
     out
 }
 
@@ -166,7 +186,7 @@ pub fn Pool.cast(p: Pool, f: Family) -> Vec<u64> {
 
 const MAGIC: str = "MRRWD100"
 /// Raise this whenever the analysis changes its answers, so old caches are thrown away.
-pub const ANALYSIS_VERSION: u32 = 2
+pub const ANALYSIS_VERSION: u32 = 3
 const HEAD: u64 = 32
 const REC: u64 = 128
 
@@ -209,6 +229,7 @@ pub fn Cache.encode(c: Cache) -> Vec<u8> {
         recs.push_u32_le(mode_number(a.mode))
         recs.push_u32_le(if a.desc.pitched { 1 } else { 0 })
         for f in floats(a.desc) { recs.push_u32_le(std.f32.to_bits(f)) }
+        recs.push_u32_le(home_number(a.home))
         for o in a.onsets { hits.push_u32_le(o) }
         total += a.onsets.len().to_u32()
         count += 1
@@ -253,7 +274,8 @@ pub fn Cache.decode(b: [u8]) -> Cache {
             centroid_hz: f[7], flatness: f[8], hz: f[9], clarity: f[10], drift_cents: f[11], spread_cents: f[12]
             pitched: std.bytes.load_u32_le(b, r + 40) != 0
         }
-        c.put(key, Analysis { desc, role, mode, onsets })
+        let .Some(home) = home_from(std.bytes.load_u32_le(b, r + 96)) else { return Cache.new() }
+        c.put(key, Analysis { desc, role, mode, onsets, home })
     }
     c
 }
@@ -297,4 +319,17 @@ fn mode_number(m: SliceMode) -> u32 {
 
 fn mode_from(n: u32) -> Option<SliceMode> {
     match n { 0 => .Some(.Whole), 1 => .Some(.Equal), 2 => .Some(.Onsets), 3 => .Some(.Random), _ => .None }
+}
+
+/// 0 for none, then the twelve majors, minors and single notes.
+fn home_number(h: Option<Home>) -> u32 {
+    let .Some(k) = h else { return 0 }
+    (1 + k.root + 12 * (match k.mode { .Major => 0u64, .Minor => 1, .Note => 2 })).to_u32()
+}
+
+fn home_from(n: u32) -> Option<Option<Home>> {
+    if n == 0 { return .Some(.None) }
+    if n > 36 { return .None }
+    let k = (n - 1).to_u64()
+    .Some(.Some(Home { root: k % 12, mode: if k < 12 { .Major } else if k < 24 { .Minor } else { .Note } }))
 }

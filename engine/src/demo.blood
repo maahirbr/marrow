@@ -64,7 +64,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
     let pool = marrow.Pool.new(marrow.Cache.new())
     for path in args.slice(4, args.len()) {
         let wav = audio.decode_wav(std.sys.Fs.read(path)?) ?? audio.Buffer { sample_rate: 0, samples: [] }
-        if wav.sample_rate == 48000 { pool.add(path, marrow.FileKey.of(path, 0, 0), wav.samples) }
+        if wav.sample_rate == 48000 { pool.add(path.split("/")[path.split("/").len() - 1].replace(".wav", ""), marrow.FileKey.of(path, 0, 0), wav.samples) }
     }
     let s = marrow.Session.new(pool)
     s.new_sounds(seed)
@@ -73,7 +73,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
     let bank = s.bank()
     std.sys.Stdio.write_out("${s.pool.samples.len()} samples, ${bank.slots[0].hits.len()} hits, phrase built in ${audio.fmt_fixed((std.sys.Clock.now() - t).to_f32() / 1.0e6, 1)} ms\n")?
     // The first five takes are the sequencer alone.
-    let plain = marrow.Params { bpm: BPM, tihai: false, morph: -1.0, ghost: false }
+    let plain = marrow.Params { bpm: BPM, fill: false, morph: -1.0, ghost: false }
 
     let straight = Out { l: [], r: [] }
     let e = marrow.Engine.new(48000.0)
@@ -83,9 +83,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
     std.sys.Stdio.write_out("rendering used ${audio.fmt_fixed((100.0 * took / (8.0 * 240.0 / BPM)).to_f32(), 2)}% of one core\n")?
     save(straight, "$dir/1-straight.wav")?
 
-    let tihai = Out { l: [], r: [] }
-    render(mut tihai, mut marrow.Engine.new(48000.0), bank, bank, 9, marrow.Params { tihai: true, ..plain })
-    save(tihai, "$dir/2-tihai.wav")?
+    let fill = Out { l: [], r: [] }
+    render(mut fill, mut marrow.Engine.new(48000.0), bank, bank, 9, marrow.Params { fill: true, ..plain })
+    save(fill, "$dir/2-fill.wav")?
 
     // Two bars plain, then two bars with each effect on every hit that isn't low.
     let fx = Out { l: [], r: [] }
@@ -147,15 +147,15 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
     std.sys.Stdio.write_out("exports took ${audio.fmt_fixed((std.sys.Clock.now() - t).to_f32() / 1.0e6, 0)} ms\n")?
 
     // Three presses of New Phrase on the same sounds, with the pitch knob well up.
-    let raag = Out { l: [], r: [] }
+    let scale = Out { l: [], r: [] }
     let e = marrow.Engine.new(48000.0)
     let old = s.bank()
     for i in 0..3u64 {
         s.new_phrase(seed * 100 + i)
         let b = s.bank()
         e.adopt(b, old)
-        render(mut raag, mut e, b, old, 4, marrow.Params { tihai: true, spread: 0.8, size: 0.6, ..plain })
+        render(mut scale, mut e, b, old, 4, marrow.Params { fill: true, spread: 0.8, size: 0.6, ..plain })
         old = b
     }
-    save(raag, "$dir/5-raag-phrases.wav")?
+    save(scale, "$dir/5-scale-phrases.wav")?
 }

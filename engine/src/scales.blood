@@ -1,9 +1,9 @@
-/// Tunings: major, minor, 17 raags and any Scala .scl file, and moving a detected pitch onto one.
+/// Tunings: the built-in scales and any Scala .scl file, and moving a detected pitch onto one.
 namespace marrow
 
 pub struct BadScale { why: str }
 
-/// Notes as cents above Sa: sorted, inside one period, the first always 0.
+/// Notes as cents above the root: sorted, inside one period, the first always 0.
 @derive(std.Json)
 pub struct Scale {
     name: str
@@ -12,42 +12,55 @@ pub struct Scale {
     period: f64
 }
 
-/// Only the notes each raag sings, from `~/Code/sound-design/site/data/shruti.js`. The .scl files beside it
-/// list all twelve notes, so they can't be used for this.
-const RAAGS: [(str, str); 17] = [
-    ("Yaman", "1/1 9/8 5/4 45/32 3/2 5/3 15/8"),
-    ("Bhairav", "1/1 256/243 5/4 4/3 3/2 128/81 15/8"),
-    ("Miyan ki Todi", "1/1 256/243 32/27 45/32 3/2 128/81 15/8"),
-    ("Darbari Kanada", "1/1 9/8 32/27 4/3 3/2 128/81 16/9"),
-    ("Kafi", "1/1 9/8 6/5 4/3 3/2 5/3 16/9"),
-    ("Bhimpalasi", "1/1 9/8 6/5 4/3 3/2 5/3 16/9"),
-    ("Bhupali", "1/1 9/8 5/4 3/2 5/3"),
-    ("Tilak Kamod", "1/1 9/8 5/4 4/3 3/2 5/3 15/8"),
-    ("Des", "1/1 9/8 5/4 4/3 3/2 5/3 16/9 15/8"),
-    ("Khamaj", "1/1 9/8 5/4 4/3 3/2 5/3 16/9 15/8"),
-    ("Bhairavi", "1/1 16/15 6/5 4/3 3/2 8/5 16/9"),
-    ("Bageshri", "1/1 9/8 6/5 4/3 3/2 5/3 16/9"),
-    ("Malkauns", "1/1 6/5 4/3 8/5 16/9"),
-    ("Marwa", "1/1 16/15 5/4 64/45 5/3 15/8"),
-    ("Jog", "1/1 6/5 5/4 4/3 3/2 16/9"),
-    ("Puriya Dhanashree", "1/1 16/15 5/4 45/32 3/2 8/5 15/8"),
-    ("Hindustani 12 (all notes)", "1/1 16/15 9/8 6/5 5/4 4/3 45/32 3/2 8/5 5/3 9/5 15/8"),
+/// Semitones above the root, all in equal temperament like the samples and the DAW around them. Projects store a
+/// scale's place in this list: never reorder, only append.
+const SCALES: [(str, str); 19] = [
+    ("Major", "0 2 4 5 7 9 11"),
+    ("Minor", "0 2 3 5 7 8 10"),
+    ("Dorian", "0 2 3 5 7 9 10"),
+    ("Phrygian", "0 1 3 5 7 8 10"),
+    ("Lydian", "0 2 4 6 7 9 11"),
+    ("Mixolydian", "0 2 4 5 7 9 10"),
+    ("Locrian", "0 1 3 5 6 8 10"),
+    ("Harmonic Minor", "0 2 3 5 7 8 11"),
+    ("Melodic Minor", "0 2 3 5 7 9 11"),
+    ("Harmonic Major", "0 2 4 5 7 8 11"),
+    ("Major Pentatonic", "0 2 4 7 9"),
+    ("Minor Pentatonic", "0 3 5 7 10"),
+    ("Blues", "0 3 5 6 7 10"),
+    ("Phrygian Dominant", "0 1 4 5 7 8 10"),
+    ("Double Harmonic", "0 1 4 5 7 8 11"),
+    ("Hungarian Minor", "0 2 3 6 7 8 11"),
+    ("Whole Tone", "0 2 4 6 8 10"),
+    ("Diminished", "0 2 3 5 6 8 9 11"),
+    ("Chromatic", "0 1 2 3 4 5 6 7 8 9 10 11"),
 ]
 
 pub const SCALE_COUNT: u64 = 19
 /// The scale number of a .scl file the user loaded.
 pub const OWN: u64 = 19
 
-/// 0 major, 1 minor, 2 to 18 the raags. Anything else is major.
+/// Anything past the list is major.
 pub fn Scale.builtin(id: u64) -> Scale {
-    if id == 1 { return Scale { name: "Minor", cents: [0.0, 200.0, 300.0, 500.0, 700.0, 800.0, 1000.0], period: 1200.0 } }
-    if id >= 2 && id < SCALE_COUNT {
-        let (name, notes) = RAAGS[id - 2]
-        let cents: Vec<f64> = []
-        for n in notes.split(" ") { cents.push(pitch_cents(n) ?? 0.0) }
-        return Scale { name: name.clone(), cents, period: 1200.0 }
+    let (name, notes) = SCALES[if id < SCALE_COUNT { id } else { 0 }]
+    let cents: Vec<f64> = []
+    for n in notes.split(" ") { cents.push(100.0 * (std.num.parse_u64(n) ?? 0).to_f64()) }
+    Scale { name: name.clone(), cents, period: 1200.0 }
+}
+
+/// The scale's own chord: root, third and fifth, or what it has closest to them. Sounds that stay on it agree with
+/// each other whatever plays together. `bass` leaves out the third.
+pub fn Scale.chord(s: Scale, bass: bool) -> Scale {
+    let out = Scale { name: s.name.clone(), cents: [0.0], period: s.period }
+    if !bass {
+        for want in [300.0f64, 400.0] {
+            if s.near(want) is .Some(i) && i > 0 && out.cents.len() == 1 { out.cents.push(s.cents[i]) }
+        }
     }
-    Scale { name: "Major", cents: [0.0, 200.0, 400.0, 500.0, 700.0, 900.0, 1100.0], period: 1200.0 }
+    let top = s.near(701.955)
+    for want in [600.0f64, 800.0, 500.0] { if top.is_none() { top = s.near(want) } }
+    if top is .Some(i) && s.cents[i] > out.cents[out.cents.len() - 1] { out.cents.push(s.cents[i]) }
+    out
 }
 
 /// Whether a scale from outside keeps the promises above.
@@ -122,13 +135,13 @@ fn Scale.near(s: Scale, target: f64) -> Option<u64> {
     best
 }
 
-/// The note `hz` should land on, and how many cents away it is. `gravity` 0 to 1 pulls towards Sa, and
-/// towards Pa, or Ma in a scale without Pa.
-fn Scale.target(s: Scale, hz: f64, sa: f64, gravity: f64) -> (u64, f64) requires hz > 0.0 && sa > 0.0 {
-    let at = fold(1200.0 * std.f64.log2(hz / sa), s.period)
-    let pa = s.near(701.955)
-    let pillar = if pa.is_some() { pa } else { s.near(498.045) }
-    let strength = if pa.is_some() { 110.0 } else { 65.0 }
+/// The note `hz` should land on, and how many cents away it is. `gravity` 0 to 1 pulls towards the root, and
+/// towards the fifth, or the fourth in a scale without one.
+fn Scale.target(s: Scale, hz: f64, tonic: f64, gravity: f64) -> (u64, f64) requires hz > 0.0 && tonic > 0.0 {
+    let at = fold(1200.0 * std.f64.log2(hz / tonic), s.period)
+    let fifth = s.near(701.955)
+    let pillar = if fifth.is_some() { fifth } else { s.near(498.045) }
+    let strength = if fifth.is_some() { 110.0 } else { 65.0 }
     let best: f64 = 1.0e18
     let shift: f64 = 0.0
     let note: u64 = 0
@@ -148,13 +161,13 @@ fn Scale.target(s: Scale, hz: f64, sa: f64, gravity: f64) -> (u64, f64) requires
 }
 
 /// The playback ratio that puts `hz` on a note of the scale.
-pub fn Scale.snap(s: Scale, hz: f64, sa: f64, gravity: f64) -> f64 requires hz > 0.0 && sa > 0.0 {
-    std.f64.exp2(s.target(hz, sa, gravity).1 / 1200.0)
+pub fn Scale.snap(s: Scale, hz: f64, tonic: f64, gravity: f64) -> f64 requires hz > 0.0 && tonic > 0.0 {
+    std.f64.exp2(s.target(hz, tonic, gravity).1 / 1200.0)
 }
 
 /// Snaps `hz`, then moves it `steps` notes up or down the scale. Returns cents, not a ratio.
-pub fn Scale.walk(s: Scale, hz: f64, sa: f64, gravity: f64, steps: i64) -> f64 requires hz > 0.0 && sa > 0.0 {
-    let (note, shift) = s.target(hz, sa, gravity)
+pub fn Scale.walk(s: Scale, hz: f64, tonic: f64, gravity: f64, steps: i64) -> f64 requires hz > 0.0 && tonic > 0.0 {
+    let (note, shift) = s.target(hz, tonic, gravity)
     let n = s.cents.len().to_i64()
     let to = note.to_i64() + steps
     let turns = if to >= 0 { to / n } else { -((n - 1 - to) / n) }

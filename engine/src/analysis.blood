@@ -55,6 +55,8 @@ pub struct Analysis {
     mode: SliceMode
     /// Frames where hits start.
     onsets: Vec<u32>
+    /// The key of a melody or chord loop, by ear.
+    home: Option<Home>
 }
 
 /// The tables the analysis needs, made once and used for every sample.
@@ -117,9 +119,10 @@ pub fn Analyzer.analyze(a: Analyzer, stereo: [f32]) -> Option<Analysis> {
     let env = follow(x)
     let (from, to) = active(env)
     let mode = pick_mode(x, env[from..to], onsets)
+    let home: Option<Home> = if onsets.len() >= 2 || to - from >= 1500 { a.home(x) } else { .None }
     if mode is .Whole | .Random || onsets.len() < 2 {
         let desc = a.describe(x)
-        return .Some(Analysis { desc, role: role_of(desc), mode, onsets })
+        return .Some(Analysis { desc, role: role_of(desc), mode, onsets, home })
     }
     // Describe up to eight hits spread over the loop. The commonest role wins, and the loudest hit with
     // that role stands for the file.
@@ -136,7 +139,7 @@ pub fn Analyzer.analyze(a: Analyzer, stereo: [f32]) -> Option<Analysis> {
     }
     if seen.is_empty() {
         let desc = a.describe(x)
-        return .Some(Analysis { desc, role: role_of(desc), mode, onsets })
+        return .Some(Analysis { desc, role: role_of(desc), mode, onsets, home })
     }
     // A loop that holds notes for at least half its time is a melody or chords, and its notes speak for it. Time and
     // not hits, because a wobbling note is cut into many scraps too short to read.
@@ -159,7 +162,7 @@ pub fn Analyzer.analyze(a: Analyzer, stereo: [f32]) -> Option<Analysis> {
         }
     }
     let role = seen[best].1
-    // One bell or tabla stroke over and over is percussion. Three different notes are a tune.
+    // One bell or conga stroke over and over is percussion. Three different notes are a tune.
     if role is .PitchedHit {
         let notes: Vec<f64> = []
         for o in seen {
@@ -171,7 +174,7 @@ pub fn Analyzer.analyze(a: Analyzer, stereo: [f32]) -> Option<Analysis> {
         }
         if notes.len() >= 3 { role = .Tone }
     }
-    .Some(Analysis { desc: seen[best].0, role, mode, onsets })
+    .Some(Analysis { desc: seen[best].0, role, mode, onsets, home })
 }
 
 /// The pitch to tune one slice from, 0 for none. A slice of a riff has its own note, whatever the rest of the
@@ -639,24 +642,8 @@ fn Analyzer.strongest_note(a: Analyzer, x: [f32], high: u64, mut d: Descriptor) 
     let n: u64 = 8192
     while n * 2 > x.len() - from { n = n / 2 }
     if n < 2048 { return }
-    let one = a.power_at(x[from..(from + n)])
-    let two = a.power_at(x[(from + n)..(from + n * 2)])
-    let first = partials(one, n)
-    let second = partials(two, n)
-    let total: f64 = 0.0
-    for p in one { total += p }
+    let (still, held, total) = a.still(x[from..(from + n * 2)], n)
     if total <= 0.0 { return }
-    let held: f64 = 0.0
-    let still: Vec<(f64, f64)> = []
-    for p in first {
-        for q in second {
-            if cents_apart(p.0, q.0) < 25.0 && q.1 > 0.01 * p.1 {
-                held += p.1
-                still.push((p.0, std.f64.sqrt(p.1)))
-                break
-            }
-        }
-    }
     let share = held / total
     if still.is_empty() || share < STILL { return }
     // Each partial may be the 1st to 6th harmonic of the note. The note whose harmonics are strongest wins.
@@ -679,6 +666,28 @@ fn Analyzer.strongest_note(a: Analyzer, x: [f32], high: u64, mut d: Descriptor) 
     d.spread_cents = 0.0
     d.drift_cents = 0.0
     d.pitched = true
+}
+
+/// The partials of two windows of `n` samples that are in both, strongest first, with their loudness. Then the power in
+/// them and in everything.
+pub fn Analyzer.still(a: Analyzer, x: [f32], n: u64) -> (Vec<(f64, f64)>, f64, f64) {
+    let one = a.power_at(x[0..n])
+    let second = partials(a.power_at(x[n..(n * 2)]), n)
+    let total: f64 = 0.0
+    for p in one { total += p }
+    let held: f64 = 0.0
+    let still: Vec<(f64, f64)> = []
+    if total <= 0.0 { return (still, held, total) }
+    for p in partials(one, n) {
+        for q in second {
+            if cents_apart(p.0, q.0) < 25.0 && q.1 > 0.01 * p.1 {
+                held += p.1
+                still.push((p.0, std.f64.sqrt(p.1)))
+                break
+            }
+        }
+    }
+    (still, held, total)
 }
 
 fn cents_apart(a: f64, b: f64) -> f64 { (1200.0 * std.f64.log2(a / b)).abs() }

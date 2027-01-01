@@ -115,6 +115,8 @@ int main(int argc, char **argv)
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        /* Someone may be using the Mac meanwhile, and WebKit would take their held button for ours. */
+        method_setImplementation(class_getClassMethod(NSEvent.class, @selector(pressedMouseButtons)), (IMP)one_button);
         NSString *tmp = scratch(), *folder = make_folder(tmp, 60);
         setenv("MARROW_EXPORTS", [tmp stringByAppendingPathComponent:@"out"].fileSystemRepresentation, 1);
         mw_core *c = mw_create(NULL, NULL);
@@ -153,11 +155,11 @@ int main(int argc, char **argv)
         CHECK(!g_play, "stop");
         click(@"ghost");
         CHECK(mw_get(c, MW_GHOST) == 0, "ghost off");
-        click(@"tihai");
-        CHECK(mw_get(c, MW_TIHAI) == 0, "tihai off");
-        click(@"tihai");
+        click(@"fill");
+        CHECK(mw_get(c, MW_FILL) == 0, "fill off");
+        click(@"fill");
         click(@"ghost");
-        CHECK(mw_get(c, MW_TIHAI) == 1 && mw_get(c, MW_GHOST) == 1, "both on again");
+        CHECK(mw_get(c, MW_FILL) == 1 && mw_get(c, MW_GHOST) == 1, "both on again");
         click(@"row3");
         mw_wait(c, 5);
         CHECK([slots(c)[0][@"layers"][3][@"held"] boolValue], "a click holds a layer");
@@ -187,6 +189,70 @@ int main(int argc, char **argv)
         click_with(@"keep2", NSEventModifierFlagOption);
         mw_wait(c, 5);
         CHECK(slots(c)[2] == NSNull.null, "option-click empties");
+
+        /* Steps and notes by hand. */
+        bool (^has)(int, int) = ^bool(int layer, int step) {
+            for (NSArray *h in slots(c)[0][@"layers"][layer][@"hits"]) if ([h[0] intValue] == step && [h[1] doubleValue] <= mw_get(c, MW_DENSITY) && [h[2] doubleValue] >= mw_get(c, MW_BREAK)) return true;
+            return false;
+        };
+        for (int k = 0; k < 2; k++) {
+            const bool there = has(4, 6);
+            click(@"cell4_6");
+            mw_wait(c, 5);
+            CHECK(has(4, 6) != there, "a click turns a step %s", there ? "off" : "on");
+            spin(0.1);
+        }
+        js(@"view.slots[0].layers[7].hits = []; render(); 1");
+        drag(@"cell7_2", 4 * 9.4, 0, 0);
+        mw_wait(c, 5);
+        for (int st = 2; st < 7; st++) CHECK(has(7, st), "a stroke paints step %d", st);
+        spin(0.1);
+        click(@"steps");
+        for (int k = 1; k < 3; k++) {
+            NSArray *(^of)(void) = ^{ for (NSArray *h in slots(c)[0][@"layers"][7][@"hits"]) if ([h[0] intValue] == 3) return h; return @[]; };
+            const int was = [of()[3] intValue];
+            click(@"cellfx7_3");
+            mw_wait(c, 5);
+            CHECK([of()[3] intValue] == (was + 1) % 8, "a click gives a step the next effect: %d", [of()[3] intValue]);
+            spin(0.1);
+        }
+        click(@"steps");
+        NSString *note = js(@"(() => { const b = boxes.find(b => b.note && boxes.findLast(o => b.x + b.w / 2 >= o.x && b.x + b.w / 2 < o.x + o.w && b.y + b.h / 2 >= o.y && b.y + b.h / 2 < o.y + o.h) === b); return b ? b.id : ''; })()");
+        const int note_layer = [[note substringFromIndex:note.length ? 4 : 0] intValue], note_step = [[note componentsSeparatedByString:@"_"].lastObject intValue];
+        const double top = [js(@"(TOP + 11) * scale") doubleValue];
+        drag(note, 0, top - at(note).y, 0);
+        mw_wait(c, 5);
+        bool home_note = false;
+        for (NSArray *h in slots(c)[0][@"layers"][note_layer][@"hits"])
+            if ([h[0] intValue] == note_step) home_note = fabs(remainder(12 * log2([h[7] doubleValue] / 16.351597831), 12) - remainder(mw_get(c, MW_ROOT), 12)) < 0.05;
+        CHECK(home_note, "a note dragged to the top line is the home note: %s", note.UTF8String);
+        spin(0.1);
+        js(@"hot = 'row9'; render(); 1");
+        click(@"drop9");
+        mw_wait(c, 5);
+        CHECK([slots(c)[0][@"layers"][9][@"off"] boolValue] && [slots(c)[0][@"layers"][9][@"hits"] count] == 0, "a sample is taken out");
+        spin(0.1);
+
+        /* Clearing, and back. */
+        before = live(c);
+        click(@"clear");
+        mw_wait(c, 5);
+        spin(0.1);
+        CHECK([slots(c)[0][@"layers"] count] == 0 && [js(@"view.samples") intValue] == 0 && !mw_extra(c, MWFolder) && at(@"choose").x > 0, "clear empties everything");
+        click(@"undo");
+        mw_wait(c, 5);
+        spin(0.1);
+        CHECK([live(c) isEqualToString:before] && [js(@"view.samples") intValue] == 60 && mw_extra(c, MWFolder), "and undo brings it back");
+
+        /* Help: every control has words, and they fit on the window. */
+        click(@"help");
+        CHECK([js(@"help") boolValue], "help is on");
+        NSString *mute = js(@"[...new Set(boxes.filter(b => !about(b)).map(b => b.id))].join(' ')");
+        CHECK(mute.length == 0, "no help for %s", mute.UTF8String);
+        NSString *wild = js(@"(() => { const out = [], n = notched; let r; notched = (x, y, w, h, c) => { r = [x, y, w, h]; n(x, y, w, h, c); };"
+                             "for (const b of [...boxes]) { hot = b.id; render(); if (r[0] < 0 || r[1] < 0 || r[0] + r[2] > W || r[1] + r[3] > H) out.push(b.id); } notched = n; hot = null; render(); return out.join(' '); })()");
+        CHECK(wild.length == 0, "help falls off the window for %s", wild.UTF8String);
+        click(@"help");
 
         /* Knobs. */
         g_begins = g_ends = g_values = 0;
@@ -219,12 +285,12 @@ int main(int argc, char **argv)
         CHECK(host.keys == 2, "then the host has the keys again");
 
         /* Menus. */
-        NSMenu *raags = [w menuFor:MW_SCALE], *sa = [w menuFor:MW_SA];
-        CHECK(raags.numberOfItems == 21 && sa.numberOfItems == 12, "menus: %ld %ld", (long)raags.numberOfItems, (long)sa.numberOfItems);
-        [raags performActionForItemAtIndex:3];
-        [sa performActionForItemAtIndex:7];
+        NSMenu *scales = [w menuFor:MW_SCALE], *tonic = [w menuFor:MW_ROOT];
+        CHECK(scales.numberOfItems == 21 && tonic.numberOfItems == 12, "menus: %ld %ld", (long)scales.numberOfItems, (long)tonic.numberOfItems);
+        [scales performActionForItemAtIndex:3];
+        [tonic performActionForItemAtIndex:7];
         mw_wait(c, 5);
-        CHECK([slots(c)[0][@"scale"] isEqualToString:[raags itemAtIndex:3].title] && [slots(c)[0][@"root"] intValue] == 7, "a picked raag and Sa are used");
+        CHECK([slots(c)[0][@"scale"] isEqualToString:[scales itemAtIndex:3].title] && [slots(c)[0][@"root"] intValue] == 7, "a picked scale and the root are used");
 
         /* Exports. The button is up here, so no drag starts and no file is left behind. */
         for (NSString *id in @[ @"xwav", @"xstems", @"xmidi" ]) {
@@ -241,8 +307,8 @@ int main(int argc, char **argv)
         }
 
         /* The same with the button held: a drag starts, with files that stay only if they were dropped somewhere. */
-        Method button = class_getClassMethod(NSEvent.class, @selector(pressedMouseButtons)), begin = class_getInstanceMethod(NSView.class, @selector(beginDraggingSessionWithItems:event:source:));
-        const IMP was = method_setImplementation(button, (IMP)one_button), drag_was = method_setImplementation(begin, (IMP)fake_drag);
+        Method begin = class_getInstanceMethod(NSView.class, @selector(beginDraggingSessionWithItems:event:source:));
+        const IMP drag_was = method_setImplementation(begin, (IMP)fake_drag);
         for (int k = 0; k < 2; k++) {
             g_items = nil, g_button = 1;
             mouse(NSEventTypeLeftMouseDown, at(@"xstems"), 0, 1);
@@ -254,7 +320,7 @@ int main(int argc, char **argv)
             for (NSURL *u in urls) CHECK([NSFileManager.defaultManager fileExistsAtPath:u.path] == (k == 1), "kept only when dropped");
             spin(0.1);
         }
-        method_setImplementation(button, was), method_setImplementation(begin, drag_was);
+        method_setImplementation(begin, drag_was);
 
         /* Dropping in. */
         NSString *more = make_folder(tmp, 12);
@@ -292,11 +358,14 @@ int main(int argc, char **argv)
         CHECK(g_edits > 5, "the host hears of every change");
         [g_web setFrameSize:size];
         spin(0.3);
-        if (argc > 1) {
+        /* One picture as it is, and one with help on. */
+        for (int k = 0; k < 2 && argc > 1; k++) {
+            NSString *to = k ? [@(argv[1]).stringByDeletingPathExtension stringByAppendingString:@"-help.png"] : @(argv[1]);
+            if (k) js(@"help = true; hot = 'knob4'; render(); 1");
             __block bool done = false;
             [g_web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *i, NSError *e) {
                 (void)e;
-                [[[NSBitmapImageRep imageRepWithData:i.TIFFRepresentation] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[1]) atomically:YES];
+                [[[NSBitmapImageRep imageRepWithData:i.TIFFRepresentation] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:to atomically:YES];
                 done = true;
             }];
             until(5, ^bool { return done; });
