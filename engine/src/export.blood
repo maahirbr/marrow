@@ -114,6 +114,7 @@ pub fn midi(ph: Phrase, names: Vec<str>, p: Params, bars: u64, bpm: f64) -> Vec<
 /// Every note one layer plays, in order, each ending by the time the next begins, as its voice does.
 fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
     let out: Vec<Note> = []
+    if ph.trims[layer.to_u64()].mute { return out }
     let end = p.loop_bars.to_u64() * STEPS * TICKS
     for bar in 0..p.loop_bars {
         for st in 0..STEPS {

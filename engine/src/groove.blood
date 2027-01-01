@@ -119,6 +119,8 @@ pub struct Trim {
     right: f32 = 1.0
     ratio: f32 = 1.0
     size: f32 = 1.0
+    /// Not heard: muted, or another sample has a solo.
+    mute: bool = false
 }
 
 pub fn Pick.trim(k: Pick) -> Trim {
@@ -126,13 +128,20 @@ pub fn Pick.trim(k: Pick) -> Trim {
     let pan = k.pan.to_f32() / 100.0
     Trim {
         left: g * std.num.min(1.0, 1.0 - pan), right: g * std.num.min(1.0, 1.0 + pan)
-        ratio: std.f64.exp2(k.shift.to_f64() / 12.0).to_f32(), size: k.size.to_f32() / 100.0
+        ratio: std.f64.exp2(k.shift.to_f64() / 12.0).to_f32(), size: k.size.to_f32() / 100.0, mute: k.mix == MUTED
     }
 }
 
+/// The last one is the chimera's, and the ghost goes with it: a solo silences both.
 pub fn Recipe.trims(r: Recipe) -> [Trim; 25] {
     let out: [Trim; 25] = [Trim {}; 25]
-    for i in 0..std.num.min(r.picks.len(), LAYERS) { out[i] = r.picks[i].trim() }
+    let solo = false
+    for k in r.picks { if k.mix == SOLO && !k.off { solo = true } }
+    for i in 0..std.num.min(r.picks.len(), LAYERS) {
+        out[i] = r.picks[i].trim()
+        if solo && r.picks[i].mix != SOLO { out[i].mute = true }
+    }
+    out[LAYERS].mute = solo
     out
 }
 

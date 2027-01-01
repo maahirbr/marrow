@@ -18,6 +18,8 @@ pub const CHIMERA: u32 = 24
 const MAX_CUT: u64 = 288000
 /// How far a hit runs on by chance: 2 s.
 const TAKE: u64 = 96000
+const MUTED: u64 = 1
+const SOLO: u64 = 2
 
 @derive(Copy, Eq)
 pub enum Fx { None, Reverse, Stutter, Freeze, Comb, Delay, Buzz, TapeStop }
@@ -38,6 +40,8 @@ pub struct Pick {
     shift: i64 = 0
     pan: i64 = 0
     size: i64 = 100
+    /// 0 as usual, `MUTED`, or `SOLO`: then only the samples with a solo are heard.
+    mix: u64 = 0
     /// Some of its hits play on past their slice. Not in phrases from before there was such a thing.
     takes: bool = false
 }
@@ -774,6 +778,13 @@ pub fn Session.set_trim(mut s: Session, layer: u64, what: u64, v: i64, more: boo
     true
 }
 
+/// Mutes or solos one layer, or neither. Like holding, it is no step in the history: it is for listening.
+pub fn Session.set_mix(mut s: Session, layer: u64, mix: u64) -> bool {
+    if layer >= s.now.picks.len() || mix > SOLO { return false }
+    s.now.picks[layer].mix = mix
+    true
+}
+
 /// Another sample for one layer, on the same rhythm.
 pub fn Session.reroll(mut s: Session, layer: u64, seed: u64) -> bool {
     if layer >= s.now.picks.len() || s.open_count() == 0 { return false }
@@ -782,7 +793,7 @@ pub fn Session.reroll(mut s: Session, layer: u64, seed: u64) -> bool {
     for k in s.now.picks { taken.push(k.sample) }
     let r = s.now.clone()
     let was = r.picks[layer]
-    r.picks[layer] = Pick { sample: cast_one(s.pool, layer, taken, mut dice), rhythm: was.rhythm, colour: next_seed(mut dice), held: was.held, takes: true }
+    r.picks[layer] = Pick { sample: cast_one(s.pool, layer, taken, mut dice), rhythm: was.rhythm, colour: next_seed(mut dice), held: was.held, takes: true, mix: if was.mix == SOLO { SOLO } else { 0 } }
     s.change(r)
     true
 }
@@ -870,7 +881,11 @@ fn Session.let_go(mut s: Session) {
 pub fn Session.hold(mut s: Session, layer: u64, on: bool) { if layer < s.now.picks.len() { s.now.picks[layer].held = on } }
 
 fn Session.step_to(mut s: Session, move r: Recipe) {
-    for i in 0..std.num.min(r.picks.len(), s.now.picks.len()) { r.picks[i].held = s.now.picks[i].held }
+    for i in 0..std.num.min(r.picks.len(), s.now.picks.len()) {
+        r.picks[i].held = s.now.picks[i].held
+        // For a sample that stays. One that comes back is as it was left.
+        if r.opened == s.now.opened && r.picks[i].sample == s.now.picks[i].sample { r.picks[i].mix = s.now.picks[i].mix }
+    }
     s.now = r
 }
 
@@ -1052,7 +1067,7 @@ const OLD_SCALES: [u64; 20] = [0, 1, 4, 14, 15, 1, 2, 2, 10, 0, 5, 5, 3, 2, 11, 
 fn usable(r: Recipe, files: u64) -> bool {
     if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 || r.groove >= GROOVES { return false }
     for k in r.picks {
-        if k.sample >= files { return false }
+        if k.sample >= files || k.mix > SOLO { return false }
         for (v, range) in [(k.level, TRIM_RANGE[0]), (k.shift, TRIM_RANGE[1]), (k.pan, TRIM_RANGE[2]), (k.size, TRIM_RANGE[3])] { if v < range.0 || v > range.1 { return false } }
     }
     for e in r.edits { if e.layer >= LAYERS || e.step >= STEPS || e.fx < -1 || e.fx > 7 || e.note < -1 || e.note > 1024 || e.len < 0 || e.len > 32 { return false } }

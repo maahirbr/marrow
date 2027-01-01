@@ -262,3 +262,66 @@ test "a keep that is opened while it plays goes on without waiting for the bar l
     let t = play(mut e, b, Params { slot: 0, density: 1.0, ..EXACT }, 60000, 512)
     assert peak(t.l, 36000 - 512, 42000 - 512) > 0.1 && peak(t.l, 12000 - 512, 15000 - 512) > 0.1
 }
+
+test "mute and solo choose who is heard, and undo leaves them alone" {
+    let s = session(1)
+    let stamp = s.finish().stamp
+    assert s.set_mix(3, MUTED) && !s.set_mix(3, 3) && s.past.is_empty() && s.finish().stamp == stamp
+    assert s.now.trims()[3].mute && !s.now.trims()[4].mute && !s.now.trims()[LAYERS].mute
+    s.set_mix(5, SOLO)
+    for i in 0..LAYERS { assert s.now.trims()[i].mute == (i != 5) }
+    assert s.now.trims()[LAYERS].mute
+    // One that was taken out doesn't silence the rest.
+    s.drop_layer(5)
+    assert s.now.trims()[3].mute && !s.now.trims()[4].mute
+    assert s.undo() && s.now.picks[5].mix == SOLO
+    s.set_mix(3, 0)
+    s.new_phrase(4)
+    assert s.undo() && s.now.picks[3].mix == 0
+    // Another sound goes on with the solo. New sounds start over, and undo brings back the samples as they were left.
+    s.reroll(5, 3)
+    assert s.now.picks[5].mix == SOLO
+    let t = session(1)
+    t.set_mix(3, MUTED)
+    let was = t.now.picks[3].sample
+    let seed: u64 = 20
+    while t.now.picks[3].sample == was {
+        t.new_sounds(seed)
+        seed += 1
+    }
+    assert t.now.picks[3].mix == 0
+    while t.now.picks[3].sample != was { assert t.undo() }
+    assert t.now.picks[3].mix == MUTED
+}
+
+test "a mute stops what rings, keeps new hits out, and is in the export too" {
+    let b = one([Hit { long: 16.0, short: 16.0, ..hit(0, 24000) }, Hit { layer: 1, ..hit(8, 2400) }], flat())
+    let e = Engine.new(48000.0)
+    play(mut e, b, EXACT, 4800, 512)
+    b.slots[0].trims[0].mute = true
+    let t = play(mut e, b, EXACT, 91200, 512)
+    assert peak(t.l, 480, 18000) < 0.0001 && peak(t.l, 48000 - 4800, 50000 - 4800) > 0.1
+    let q = for_export(EXACT, 1, 120.0)
+    assert notes_of(b.slots[0], 0, q).is_empty() && notes_of(b.slots[0], 1, q).len() == 1
+}
+
+test "a solo silences the ghost" {
+    let s = session(2)
+    let b = s.bank()
+    for h in mut b.slots[0].hits { h.density = 2.0 }
+    let knobs = Params { ghost: true, ghost_level: 1.0, morph: 0.0, fill: false, density: 0.0, ..EXACT }
+    for i in 0..LAYERS { b.slots[0].trims[i].mute = true }
+    assert peak(play(mut Engine.new(48000.0), b, knobs, 96000, 512).l, 0, 96000) > 0.001
+    b.slots[0].trims[LAYERS].mute = true
+    assert peak(play(mut Engine.new(48000.0), b, knobs, 96000, 512).l, 0, 96000) < 0.0001
+}
+
+test "morph doesn't turn a solo down" {
+    let b = one([hit(0, 2400)], flat())
+    b.slots[0].chimera = [Hit { layer: CHIMERA, density: 0.0, ..hit(8, 2400) }]
+    let full = Params { morph: 1.0, ..EXACT }
+    let mixed = peak(play(mut Engine.new(48000.0), b, full, 2400, 512).l, 0, 2400)
+    b.slots[0].trims[LAYERS].mute = true
+    let alone = play(mut Engine.new(48000.0), b, full, 60000, 512).l
+    assert peak(alone, 0, 2400) > 2.0 * mixed && peak(alone, 47000, 60000) < 0.0001
+}

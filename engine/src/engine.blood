@@ -291,6 +291,7 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
             if !e.voices[k].on { continue }
             let v = e.voices[k]
             let from_old = v.old
+            if !from_old && bank.slots[v.slot].trims[v.layer.to_u64()].mute { stop(mut v, 0.005 * e.sr) }
             if from_old { e.play(mut v, old.slots[v.slot], n) } else { e.play(mut v, bank.slots[v.slot], n) }
             e.voices[k] = v
         }
@@ -330,7 +331,7 @@ fn Engine.haunt(mut e: Engine, bank: Bank, old: Bank, n: u64, play: bool, now: P
         e.ghost_fade = 1.0
         e.ghost_slot = slot
     }
-    let on = play && p.ghost && p.stem is .All | .Texture
+    let on = play && p.ghost && !bank.slots[slot].trims[LAYERS].mute && p.stem is .All | .Texture
     let target: f32 = if on { audio.clamp_f32(p.ghost_level, 0.0, 1.0) } else { 0.0 }
     let glide = (1.0 - std.f64.exp(-1.0 / (0.05 * e.sr))).to_f32()
     let fall = (1.0 / (0.01 * e.sr)).to_f32()
@@ -394,6 +395,8 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
     let want = slot_in(bank, p.slot)
     let now = floor_i64(e.done)
     if want != e.slot && p.at_once {
+        // What rings belongs to the copy now, so a mute reaches it.
+        if bank.slots[e.slot].stamp == bank.slots[want].stamp { for v in mut e.voices { if v.on && !v.old && v.slot == e.slot { v.slot = want } } }
         e.slot = want
         e.slot_before = want
         e.slot_from = std.num.min(e.slot_from, now - 1)
@@ -423,8 +426,8 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
         let drift = e.drifts[wrap(s, 8).to_u64()]
         let swing = e.swings[wrap(s, 8).to_u64()]
         let (answering, landing) = turnaround(bank.slots[slot], bar, st, p)
-        // Nothing steps back for a chimera that isn't there.
-        let q = if bank.slots[slot].chimera.is_empty() { Params { morph: 0.0, ..p } } else { p }
+        // Nothing steps back for a chimera that isn't there, or isn't heard.
+        let q = if bank.slots[slot].chimera.is_empty() || bank.slots[slot].trims[LAYERS].mute { Params { morph: 0.0, ..p } } else { p }
         if !answering {
             for i in bank.slots[slot].first[st]..bank.slots[slot].first[st + 1] {
                 let h = bank.slots[slot].hits[i]
@@ -493,7 +496,7 @@ fn lands(fill: Vec<Hit>, layer: u32) -> bool {
 /// Starts the hit if it is due. If it is still to come, returns the frames until then.
 fn Engine.maybe_start(mut e: Engine, ph: Phrase, h: Hit, slot: u64, time: f64, due: f64, rate: f64, p: Params) -> u64 {
     if time > due { return std.f64.ceil((time - due) / rate).to_u64() }
-    if time > e.done { e.start(ph.as_set(h), slot, rate, p) }
+    if time > e.done && !ph.trims[h.layer.to_u64()].mute { e.start(ph.as_set(h), slot, rate, p) }
     std.u64.MAX
 }
 

@@ -20,7 +20,7 @@
  * Everything is drawn at 900 x 608 and scaled to the window. */
 const W = 900, H = 608;
 const DENSITY = 0, BREAK = 1, SIZE = 2, PITCH = 3, MORPH = 4, DRIFT = 5, GHOST_LEVEL = 6, LEVEL = 7, GHOST = 8, FILL = 9, SLOT = 10, SCALE = 11, ROOT = 12, SWING = 13, GROOVE = 14, TRIPLETS = 6;
-const NEW_PHRASE = 0, NEW_SOUNDS = 1, UNDO = 2, REDO = 3, HOLD = 5, KEEP = 6, FORGET = 7, EDIT = 8, DROP = 9, CLEAR = 10, REROLL = 12, TRIM = 13;
+const NEW_PHRASE = 0, NEW_SOUNDS = 1, UNDO = 2, REDO = 3, HOLD = 5, KEEP = 6, FORGET = 7, EDIT = 8, DROP = 9, CLEAR = 10, REROLL = 12, TRIM = 13, MIX = 15, MUTED = 1, SOLO = 2;
 const FX = ['', 'r', 's', 'f', 'c', 'd', 'b', 't'], FX_NAMES = ['no effect', 'reverse', 'stutter', 'freeze', 'comb', 'delay', 'buzz', 'tape stop'];
 const NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -178,6 +178,8 @@ const HELP = {
   cellfx: ['Step effect', 'Click to change this hit\u2019s effect, shift-click to go back.'],
   row: ['Sample', 'Click a name to set this sample\u2019s volume, pitch, pan and length.'],
   lock: ['Lock', 'New phrase and New sounds leave a locked sample alone.'],
+  mute: ['Mute', 'Silences this sample. Click again to hear it.'],
+  solo: ['Solo', 'Plays only this sample, without the pad and the blend. Solo more to hear them together. Click again to end it.'],
   dice: ['Another sound', 'Swaps only this sample. The rhythm stays.'],
   drop: ['Remove', 'Takes this sample out of the phrase. Its name stays here, so you can put it back.'],
   back: ['Put back', 'This sample is out of the phrase. Click to put it back as it was.'],
@@ -266,10 +268,13 @@ function die(x, y, color) {
   ctx.strokeStyle = color; ctx.lineWidth = 1.1; ctx.strokeRect(x + 0.5, y + 0.5, 9, 9);
   ctx.fillStyle = color; [[2, 2], [6, 2], [4, 4], [2, 6], [6, 6]].forEach(([a, b]) => ctx.fillRect(x + a, y + b, 1.9, 1.9));
 }
+/* Whether a sample can't be heard: muted, or another one has a solo. */
+const alone = ph => ph.layers.some(L => L.mix === SOLO && !L.off);
+const silent = (ph, L) => L.mix === MUTED || (L.mix !== SOLO && alone(ph));
 /* A phrase as a small picture: its notes above, its drums below. */
 function thumb(ph, k, x, y, w, h, color) {
   ctx.fillStyle = color;
-  ph.layers.forEach(L => L.hits.forEach(q => {
+  ph.layers.forEach(L => !silent(ph, L) && L.hits.forEach(q => {
     if (!lit(q, k[0], k[1])) return;
     const px = x + q[0] / 16 * w, f = q[8];
     if (!f) ctx.fillRect(px, y + h - 3, w / 16 - 1.2, 2.4); else ctx.fillRect(px, y + (h - 8) * (1 - rise(ph, f)), w / 16 * 1.5, 2);
@@ -319,7 +324,7 @@ function trims(ph) {
 }
 
 function drawRow(ph, r, y, rh, now, focus) {
-  const { L, i } = r, over = focus === i, picked = sel === i, x = LIST_X + 16;
+  const { L, i } = r, over = focus === i, picked = sel === i, x = LIST_X + 16, mute = silent(ph, L);
   if (L.off) {
     const s = fit(L.name, F.body, 108), on = hot === 'back' + i;
     text(s, x, y + 10.5, F.body, on ? P.boneMid : P.ash);
@@ -330,9 +335,16 @@ function drawRow(ph, r, y, rh, now, focus) {
   if (picked) { ctx.fillStyle = P.pinkSoft; ctx.fillRect(x - 4, y - 1.5, STEP_X - x - 1, Math.min(rh - 1, 16)); }
   padlock(LIST_X, y + 1, L.held, L.held ? P.red : over ? P.ash : P.dim);
   const font = L.held || picked ? F.bold : F.body;
-  text(fit(L.name, font, over ? 112 : 152), x, y + 10.5, font, L.lost ? P.pinkDim : L.held || over || picked ? P.bone : r.own.length ? P.boneMid : P.ash);
+  text(fit(L.name, font, over || L.mix ? 84 : 152), x, y + 10.5, font, L.lost ? P.pinkDim : mute ? P.ash : L.held || over || picked ? P.bone : r.own.length ? P.boneMid : P.ash);
   box('row' + i, LIST_X + 12, y - 2, STEP_X - LIST_X - 14, rh, { on: () => { sel = picked ? -1 : i; }, tip: L.name + '.' + (L.key ? ` In ${L.key}.` : '') + (L.lost ? ' The file has moved.' : '') });
   box('lock' + i, LIST_X - 4, y - 2, 16, rh, { on: () => { post({ t: 'do', what: HOLD, a: i, b: L.held ? 0 : 1 }); step(2); } });
+  [['mute', 'm', MUTED, P.bone], ['solo', 's', SOLO, P.red]].forEach(([name, letter, mix, c], k) => {
+    const on = L.mix === mix, cx = STEP_X - 69 + k * 16;
+    if (!on && !over) return;
+    if (on) { ctx.fillStyle = c; ctx.fillRect(cx - 6, y + 0.5, 12, 12); }
+    text(letter, cx, y + 10, F.monoB, on ? P.bg : hot === name + i ? P.red : P.ash, 'center');
+    box(name + i, cx - 8, y - 2, 16, rh, { on: () => setMix(i, on ? 0 : mix) });
+  });
   if (over) {
     if (!L.held && view.samples) { die(STEP_X - 36, y + 1.5, hot === 'dice' + i ? P.red : P.ash); box('dice' + i, STEP_X - 41, y - 2, 20, rh, { on: () => post({ t: 'do', what: REROLL, a: i, b: 0 }) }); }
     text('×', STEP_X - 12, y + 10.5, F.bold, hot === 'drop' + i ? P.red : P.ash, 'center');
@@ -341,8 +353,8 @@ function drawRow(ph, r, y, rh, now, focus) {
   for (let s = 0; s < 16; s++) {
     if (!used(ph, s)) continue;
     const h = r.hits.find(h => h[0] === s), mine = r.own.find(h => h[0] === s), cx = STEP_X + s * CELL, id = (fxView ? 'cellfx' : 'cell') + i + '_' + s;
-    if (fxView && h && h[3]) text(FX[h[3]], cx + 3.7, y + 10, F.monoB, s === now ? P.bone : P.red, 'center');
-    else { ctx.fillStyle = !h ? (hot === id ? P.pinkDim : P.dim) : s === now || h[3] ? P.red : L.held ? P.bone : P.boneMid; ctx.fillRect(cx, y + (fxView && h ? 5 : 2), 7.4, fxView && h ? 4 : 9); }
+    if (fxView && h && h[3]) text(FX[h[3]], cx + 3.7, y + 10, F.monoB, mute ? P.pinkDim : s === now ? P.bone : P.red, 'center');
+    else { ctx.fillStyle = !h ? (hot === id ? P.pinkDim : P.dim) : mute ? P.pinkDim : s === now || h[3] ? P.red : L.held ? P.bone : P.boneMid; ctx.fillRect(cx, y + (fxView && h ? 5 : 2), 7.4, fxView && h ? 4 : 9); }
     box(id, cx - 1, y - 2, CELL, rh, { cell: [i, s, mine], tip: fxView ? (mine ? 'Now: ' + FX_NAMES[mine[3]] + '.' : 'No hit here.') : '' });
   }
 }
@@ -358,11 +370,11 @@ function tail(r, h, x, y, color) {
   box(id, from, y - 6, Math.max(6, end + 6 - from), 12, { len: [r.i, h[0], x, h], cursor: 'ew-resize', tip: r.name + '.' });
 }
 function drawPhrase(ph) {
-  const now = nowStep(ph), every = rows(ph), made = every.pop(), on = r => r.own.length || r.L.held || r.L.off || r.i === sel;
+  const now = nowStep(ph), every = rows(ph), made = every.pop(), on = r => r.own.length || r.L.held || r.L.off || r.L.mix || r.i === sel, solo = alone(ph);
   const show = every.filter(r => all || on(r)), quiet = every.filter(r => !on(r)).length, rh = Math.min(19, LIST_H / (show.length + 2));
-  const at = hot && hot.match(/^(row|lock|dice|drop|cell|cellfx|note|dot)(\d+)/), focus = at ? Number(at[2]) : sel;
+  const at = hot && hot.match(/^(row|lock|mute|solo|dice|drop|cell|cellfx|note|dot)(\d+)/), focus = at ? Number(at[2]) : sel;
 
-  if (S.p[GHOST]) { ctx.fillStyle = dither(P.ghostDit, 0.08 + 0.4 * S.p[GHOST_LEVEL], 2); ctx.fillRect(LOOM_X, TOP + 6, LOOM_W, PITCH_H - 12); }
+  if (S.p[GHOST] && !solo) { ctx.fillStyle = dither(P.ghostDit, 0.08 + 0.4 * S.p[GHOST_LEVEL], 2); ctx.fillRect(LOOM_X, TOP + 6, LOOM_W, PITCH_H - 12); }
   /* Under everything else in the plot, so only help mode sees them. */
   box('grid', LOOM_X - 34, TOP, LOOM_W + 34, PITCH_H, {});
   box('drums', LOOM_X, STRIP, LOOM_W, STRIP_H, {});
@@ -390,8 +402,8 @@ function drawPhrase(ph) {
   show.forEach((r, n) => drawRow(ph, r, TOP + n * rh, rh, now, focus));
   const by = TOP + show.length * rh;
   ctx.beginPath(); ctx.arc(LIST_X + 4, by + 7, 2.5, 0, Math.PI * 2); ctx.fillStyle = P.pink; ctx.fill();
-  text('blend of two', LIST_X + 16, by + 10.5, F.bold, P.pink);
-  for (let s = 0; s < 16; s++) if (used(ph, s)) { ctx.fillStyle = made.hits.some(h => h[0] === s) ? dither(P.pink, 0.72, 1) : P.dim; ctx.fillRect(STEP_X + s * CELL, by + 2, 7.4, 9); }
+  text('blend of two', LIST_X + 16, by + 10.5, F.bold, solo ? P.pinkDim : P.pink);
+  for (let s = 0; s < 16; s++) if (used(ph, s)) { ctx.fillStyle = made.hits.some(h => h[0] === s) ? dither(solo ? P.pinkDim : P.pink, 0.72, 1) : P.dim; ctx.fillRect(STEP_X + s * CELL, by + 2, 7.4, 9); }
   const names = ph.parents.map(k => ph.layers[k] ? ph.layers[k].name : '').join(' and ');
   box('blend', LIST_X - 4, by - 2, STEP_X + 16 * CELL - LIST_X + 4, rh, { tip: ph.chimera.length ? 'Now: ' + names + '.' : '' });
   if (quiet || all) {
@@ -399,7 +411,7 @@ function drawPhrase(ph) {
     box('more', LIST_X, by + rh - 2, 150, Math.min(17, rh), { on: () => { all = !all; } });
   }
 
-  const color = (r, h) => h[0] === now || h[3] ? P.red : focus === r.i || r.L.held ? P.bone : focus >= 0 ? P.pinkDim : P.boneMid;
+  const color = (r, h) => silent(ph, r.L) ? P.pinkDim : h[0] === now || h[3] ? P.red : solo || focus === r.i || r.L.held ? P.bone : focus >= 0 ? P.pinkDim : P.boneMid;
   const drums = every.filter(r => r.hits.some(h => !hz(h))), sr = Math.min(12, STRIP_H / Math.max(1, drums.length)), wide = ph.groove === TRIPLETS ? STEP_W * 4 / 3 : STEP_W;
   drums.forEach((r, d) => {
     const y = STRIP + d * sr, th = Math.min(6.5, sr - 2), mine = r.hits.filter(h => !hz(h));
@@ -417,15 +429,15 @@ function drawPhrase(ph) {
     tail(r, h, x, y, c);
     /* The start is solid and the tail thin, so notes that ring over each other can still be told apart. */
     ctx.fillStyle = c; ctx.fillRect(x, y - 3.2, 9, 6.5);
-    if (h[3]) text(FX[h[3]], x, y - 6, F.monoB, P.red);
+    if (h[3]) text(FX[h[3]], x, y - 6, F.monoB, silent(ph, r.L) ? P.pinkDim : P.red);
     if (r.own.includes(h)) box(id, x - 2, y - 6, 11, 12, { note: [r.i, h[0], h, ph], cursor: 'ns-resize', tip: r.name + '.' });
   }));
   made.hits.forEach(h => {
     if (!hz(h)) return;
     const x = stepX(ph, h[0]) + 1, y = noteY(ph, hz(h)), w = Math.min(LOOM_R - x, Math.max(9, len(h) * STEP_W - 3));
     ctx.fillStyle = P.bg; ctx.fillRect(x, y - 4.5, w, 9);
-    ctx.fillStyle = dither(P.pink, 0.65, 1.5); ctx.fillRect(x, y - 4.5, w, 9);
-    ctx.strokeStyle = P.pink; ctx.lineWidth = 0.85; ctx.strokeRect(x + 0.5, y - 4, w - 1, 8);
+    ctx.fillStyle = dither(solo ? P.pinkDim : P.pink, 0.65, 1.5); ctx.fillRect(x, y - 4.5, w, 9);
+    ctx.strokeStyle = solo ? P.pinkDim : P.pink; ctx.lineWidth = 0.85; ctx.strokeRect(x + 0.5, y - 4, w - 1, 8);
   });
 
   const w = tab('fill', LOOM_R, LINE_Y, 'fill', { active: S.p[FILL] > 0, pink: true, right: true, on: () => toggle(FILL) });
@@ -585,6 +597,11 @@ function setTrim(layer, k, v, more) {
   toLive();
   view.slots[0].layers[layer].trim[k] = v;
   post({ t: 'do', what: TRIM, a: layer + (more ? 32 : 0), b: k + 4 * (v + 512) });
+}
+function setMix(layer, mix) {
+  toLive();
+  view.slots[0].layers[layer].mix = mix;
+  post({ t: 'do', what: MIX, a: layer, b: mix });
 }
 /* The first cell of a stroke decides whether the stroke adds or takes away. */
 function paint(b, e) {

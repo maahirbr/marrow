@@ -276,6 +276,26 @@ int main(int argc, char **argv)
         CHECK([live(c) isEqualToString:before], "and put back as it was");
         spin(0.1);
 
+        /* Mute and solo. */
+        int (^mix)(int) = ^(int layer) { return [slots(c)[0][@"layers"][layer][@"mix"] intValue]; };
+        js(@"hot = 'row9'; render(); 1");
+        click(@"mute9");
+        mw_wait(c, 5);
+        CHECK(mix(9) == 1, "m mutes a sample");
+        spin(0.1);
+        js(@"hot = 'row9'; render(); 1");
+        click(@"solo9");
+        mw_wait(c, 5);
+        CHECK(mix(9) == 2, "s solos it instead");
+        spin(0.1);
+        js(@"hot = null; render(); 1");
+        CHECK(at(@"solo9").x > 0 && at(@"mute9").x < 0, "a solo stays in sight");
+        CHECK([js(@"[silent(view.slots[0], view.slots[0].layers[9]), silent(view.slots[0], view.slots[0].layers[3])].join()") isEqualToString:@"false,true"], "the others are drawn as silent");
+        click(@"solo9");
+        mw_wait(c, 5);
+        CHECK([live(c) isEqualToString:before], "and a second click ends it");
+        spin(0.1);
+
         /* One sample's settings, a longer hit, another sound. */
         click(@"row9");
         CHECK([js(@"sel") intValue] == 9 && at(@"trim3").x > 0, "a click on a name shows its settings");
