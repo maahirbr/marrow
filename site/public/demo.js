@@ -8,11 +8,16 @@ function showPhrase() {
   marrow.tick({ ...s, seen: true, pos: -1, msg: '', pal: S.pal || 0 });
 }
 Object.defineProperty(window, 'webkit', { value: { messageHandlers: { marrow: { postMessage(m) {
+  if (m.t === 'pal' && parent !== window) parent.look(m.v);
   if (m.t === 'do' && (m.what === NEW_PHRASE || m.what === NEW_SOUNDS)) { phraseAt++; showPhrase(); }
 } } } } });
+/* The page's own colour switch. */
+window.look = i => { S.pal = i; render(); };
 addEventListener('load', () => {
   help = true;
   showPhrase();
+  if (parent !== window && parent.looks) S.pal = parent.looks.at;
+  render();
   canvas.style.touchAction = 'pan-x pan-y';
 });
 /* The wheel scrolls the page, not a knob. */

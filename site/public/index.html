@@ -4,24 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Marrow, a sample chopper that plays in key</title>
-<meta name="description" content="A free plugin and app for Mac that turns a folder of your samples into phrases in the key of your song. For non-commercial use.">
+<meta name="description" content="A free plugin and app for Mac that turns a folder of your samples into phrases in the key of your song.">
 <meta property="og:title" content="Marrow">
-<meta property="og:description" content="Turns a folder of your samples into phrases that play in key. Free, for non-commercial use.">
+<meta property="og:description" content="Turns a folder of your samples into phrases that play in key. Free, and made for fun.">
 <meta property="og:image" content="https://marrow.kagaz.page/card.png">
 <meta property="og:url" content="https://marrow.kagaz.page/">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#faf6f3">
 <link rel="icon" href="icon.png">
 <link rel="stylesheet" href="page.css">
+<script src="page.js" defer></script>
 </head>
 <body>
 <main>
+  <nav>
+    <b>Marrow</b>
+    <a class="tab" href="#install">install</a>
+    <a class="tab" href="#first">first phrase</a>
+    <a class="tab" href="https://github.com/maahirbr/marrow">github</a>
+    <div class="looks" role="group" aria-label="Colours">
+      <button type="button" aria-pressed="true" title="Porcelain + Blush"></button>
+      <button type="button" aria-pressed="false" title="Light Bone"></button>
+      <button type="button" aria-pressed="false" title="Dark Marrow"></button>
+    </div>
+  </nav>
+
   <header>
     <h1>Marrow turns a folder of your samples into phrases that play in key.</h1>
     <p>Drop in drums, loops, chords and one-shots. Marrow chops them, tunes them to your song and plays them as a new rhythm. Press New phrase until you like one, then drag it into your project.</p>
     <div class="get">
       <a class="stamp" href="Marrow-1.0.0-mac.zip" download>Download for Mac</a>
-      <p>Free, for non-commercial use only. Version 1.0.0 for Apple silicon (M1 or newer) and macOS 15 or newer. VST3, CLAP and an app in one 3&nbsp;MB zip.</p>
+      <p>Free. Version 1.0.0 for Apple silicon (M1 or newer) and macOS 15 or newer. VST3, CLAP and an app in one 3&nbsp;MB zip.</p>
     </div>
   </header>
 
@@ -31,37 +44,47 @@
   </section>
 
   <section class="how">
-    <div>
+    <div id="install">
       <h2>Install it</h2>
-      <ol>
+      <div class="slots">
+        <input type="radio" name="host" id="vst3" checked><label for="vst3">VST3<small>Ableton, FL Studio, Cubase</small></label>
+        <input type="radio" name="host" id="clap"><label for="clap">CLAP<small>Bitwig, Reaper</small></label>
+        <input type="radio" name="host" id="app"><label for="app">App<small>without a DAW</small></label>
+      </div>
+      <ol class="vst3">
         <li>Download the zip, open it, and quit your DAW.</li>
-        <li>In Finder, press <kbd>Cmd</kbd> <kbd>Shift</kbd> <kbd>G</kbd>, paste the folder and press Return.
-          <dl>
-            <dt>Ableton Live, FL Studio, Cubase</dt><dd><code>~/Library/Audio/Plug-Ins/VST3</code></dd>
-            <dt>Bitwig, Reaper</dt><dd><code>~/Library/Audio/Plug-Ins/CLAP</code></dd>
-          </dl>
-        </li>
-        <li>Drag <code>Marrow.vst3</code> or <code>Marrow.clap</code> into it. You only need one.</li>
-        <li>Open your DAW, scan for plugins again if Marrow isn't listed, and put it on an instrument track.</li>
+        <li>In Finder, press <kbd>Cmd Shift G</kbd>, paste <code>~/Library/Audio/Plug-Ins/VST3</code> and press Return.</li>
+        <li>Drag <code>Marrow.vst3</code> into that folder.</li>
+        <li>Open your DAW and put Marrow on an instrument track. If it isn't listed, scan for plugins again.</li>
       </ol>
-      <p>No DAW? Move <code>Marrow.app</code> to Applications and open it.</p>
+      <ol class="clap">
+        <li>Download the zip, open it, and quit your DAW.</li>
+        <li>In Finder, press <kbd>Cmd Shift G</kbd>, paste <code>~/Library/Audio/Plug-Ins/CLAP</code> and press Return.</li>
+        <li>Drag <code>Marrow.clap</code> into that folder.</li>
+        <li>Open your DAW and put Marrow on an instrument track. If it isn't listed, scan for plugins again.</li>
+      </ol>
+      <ol class="app">
+        <li>Download the zip and open it.</li>
+        <li>Drag <code>Marrow.app</code> into Applications.</li>
+        <li>Open it.</li>
+      </ol>
     </div>
-    <div>
-      <h2>Make something</h2>
+    <div id="first">
+      <h2>Make a first phrase</h2>
       <ol>
         <li>Drop a folder of samples on the window.</li>
         <li>Set the key and scale of your song.</li>
-        <li>Press play in your DAW.</li>
+        <li>Press play in your DAW, or in the app.</li>
         <li>Press New phrase for other steps, New sounds for other samples, and Keep when you like one.</li>
         <li>Drag wav, stems or midi from the window into your project.</li>
       </ol>
-      <p>The ? button in Marrow explains every control, the same way as above.</p>
+      <p>The ? button in Marrow explains every control, as in the window above.</p>
     </div>
   </section>
 
   <section class="why">
     <h2>Made for fun</h2>
-    <p>I made Marrow for fun and to experiment. It is free and only for non-commercial use, so please don't sell it.</p>
+    <p>I made Marrow for fun and to experiment, not to make money or to sell it as my intellectual property. It is free, and what you make with it is yours.</p>
     <p>It comes as it is, with no promises. It hasn't been tried in every DAW, so save your project before you load it. Marrow works offline, sends nothing anywhere and never changes your samples.</p>
   </section>
 

@@ -25,7 +25,7 @@ core_tests() {
     return $ok
 }
 
-ID="Developer ID Application: Maahir Bharat Ram (TZ2L7GL263)" # never ad hoc, so macOS keeps its permissions between builds
+ID="${MARROW_SIGN:-Developer ID Application: Maahir Bharat Ram (TZ2L7GL263)}" # never ad hoc, so macOS keeps its permissions between builds
 sign() { codesign --force --options runtime --timestamp --sign "$ID" "$1" && codesign --verify --strict "$1"; }
 UI=(shell/shared/marrow_window.m -framework Cocoa -framework WebKit -framework UniformTypeIdentifiers)
 page() { (cd ui && xxd -i -n ui_index_html index.html >../build/ui_html.h); }
