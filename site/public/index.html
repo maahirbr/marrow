@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marrow, a sample chopper that plays in key</title>
+<meta name="description" content="A free plugin and app for Mac that turns a folder of your samples into phrases in the key of your song. For non-commercial use.">
+<meta property="og:title" content="Marrow">
+<meta property="og:description" content="Turns a folder of your samples into phrases that play in key. Free, for non-commercial use.">
+<meta property="og:image" content="https://marrow.kagaz.page/card.png">
+<meta property="og:url" content="https://marrow.kagaz.page/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#faf6f3">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Marrow turns a folder of your samples into phrases that play in key.</h1>
+    <p>Drop in drums, loops, chords and one-shots. Marrow chops them, tunes them to your song and plays them as a new rhythm. Press New phrase until you like one, then drag it into your project.</p>
+    <div class="get">
+      <a class="stamp" href="Marrow-1.0.0-mac.zip" download>Download for Mac</a>
+      <p>Free, for non-commercial use only. Version 1.0.0 for Apple silicon (M1 or newer) and macOS 15 or newer. VST3, CLAP and an app in one 3&nbsp;MB zip.</p>
+    </div>
+  </header>
+
+  <section aria-label="Marrow's window">
+    <div class="window"><iframe src="window.html" title="Marrow's window. Point at a control to read what it does."></iframe></div>
+    <p class="note"><span class="mouse">Point at anything in the window to see what it does.</span><span class="finger">Swipe the window sideways and tap anything to see what it does.</span> It makes no sound here, but New phrase works.</p>
+  </section>
+
+  <section class="how">
+    <div>
+      <h2>Install it</h2>
+      <ol>
+        <li>Download the zip, open it, and quit your DAW.</li>
+        <li>In Finder, press <kbd>Cmd</kbd> <kbd>Shift</kbd> <kbd>G</kbd>, paste the folder and press Return.
+          <dl>
+            <dt>Ableton Live, FL Studio, Cubase</dt><dd><code>~/Library/Audio/Plug-Ins/VST3</code></dd>
+            <dt>Bitwig, Reaper</dt><dd><code>~/Library/Audio/Plug-Ins/CLAP</code></dd>
+          </dl>
+        </li>
+        <li>Drag <code>Marrow.vst3</code> or <code>Marrow.clap</code> into it. You only need one.</li>
+        <li>Open your DAW, scan for plugins again if Marrow isn't listed, and put it on an instrument track.</li>
+      </ol>
+      <p>No DAW? Move <code>Marrow.app</code> to Applications and open it.</p>
+    </div>
+    <div>
+      <h2>Make something</h2>
+      <ol>
+        <li>Drop a folder of samples on the window.</li>
+        <li>Set the key and scale of your song.</li>
+        <li>Press play in your DAW.</li>
+        <li>Press New phrase for other steps, New sounds for other samples, and Keep when you like one.</li>
+        <li>Drag wav, stems or midi from the window into your project.</li>
+      </ol>
+      <p>The ? button in Marrow explains every control, the same way as above.</p>
+    </div>
+  </section>
+
+  <section class="why">
+    <h2>Made for fun</h2>
+    <p>I made Marrow for fun and to experiment. It is free and only for non-commercial use, so please don't sell it.</p>
+    <p>It comes as it is, with no promises. It hasn't been tried in every DAW, so save your project before you load it. Marrow works offline, sends nothing anywhere and never changes your samples.</p>
+  </section>
+
+  <footer><a href="https://kagaz.page">kagaz.page</a><span>VST is a registered trademark of Steinberg Media Technologies GmbH.</span></footer>
+</main>
+</body>
+</html>

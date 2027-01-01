@@ -8,3 +8,6 @@ build/
 *.o
 *.wav
 .blood/
+site/public/*.zip
+site/public/window.*
+site/.vercel/

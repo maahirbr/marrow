@@ -1,0 +1,47 @@
+/* Marrow's own look: the porcelain palette and the two faces of its window. Red marks what to press, as in the window.
+ * Everything sits on the window's 900 wide drawing: 20 in from its edge, and its right half starts at 398. */
+:root { --bg: #faf6f3; --bone: #181113; --mid: #4e4246; --red: #d11d30;
+  --sans: "Helvetica Neue", -apple-system, Helvetica, Arial, sans-serif; --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --u: calc(min(100vw, 1180px) / 900); --in: calc(20 * var(--u)); }
+* { box-sizing: border-box; }
+html { background: var(--bg); color: var(--bone); -webkit-text-size-adjust: 100%; }
+body { margin: 0; font: 500 17px/1.5 var(--sans); }
+main { width: min(100%, 1180px); margin: 0 auto; }
+h1, h2, p, ol, dl, dd { margin: 0; }
+header { padding: 72px var(--in) 40px; display: grid; grid-template-columns: calc(378 * var(--u)) 1fr; row-gap: 32px; }
+h1 { grid-column: 1 / -1; max-width: 17em; font: 700 clamp(34px, 5vw, 60px)/1.05 var(--sans); text-wrap: balance; }
+header > p { max-width: 25em; padding-right: 24px; }
+.get p { margin-top: 16px; max-width: 32em; font-size: 15px; color: var(--mid); }
+.stamp { display: inline-block; padding: 16px 32px 16px 26px; border-left: 6px solid var(--red); background: var(--bone); color: var(--bg); font-weight: 600; font-size: 19px; line-height: 1.2; text-decoration: none;
+  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%); }
+.stamp:hover, .stamp:focus-visible { background: var(--red); outline: none; }
+.window { overflow-x: auto; }
+iframe { display: block; width: 100%; min-width: 760px; aspect-ratio: 900 / 608; border: 0; }
+.note { padding: 12px var(--in) 0; color: var(--mid); font-size: 15px; }
+.finger { display: none; }
+@media (hover: none) { .mouse { display: none; } .finger { display: inline; } }
+h2 { font: 700 26px/1.15 var(--sans); margin-bottom: 16px; }
+.how { display: grid; grid-template-columns: calc(378 * var(--u)) 1fr; padding: 88px var(--in) 0; }
+.how > div { max-width: 32em; }
+.how > div:first-child { padding-right: 40px; }
+ol { padding-left: 1.4em; }
+li { margin-bottom: 10px; padding-left: 4px; }
+li::marker { font: 600 15px var(--mono); color: var(--mid); }
+dt { margin-top: 10px; font-size: 15px; color: var(--mid); }
+code, kbd { font: 600 14px var(--mono); }
+code { overflow-wrap: anywhere; }
+.how p { margin-top: 20px; }
+.why { padding: 72px var(--in) 0; }
+.why p { max-width: 38em; margin-bottom: 12px; }
+footer { display: flex; flex-wrap: wrap; gap: 8px 32px; padding: 72px var(--in) 40px; font-size: 13px; color: var(--mid); }
+a { color: inherit; }
+footer a:hover { color: var(--red); }
+a:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; }
+@media (max-width: 760px) {
+  :root { --in: 20px; }
+  header, .how { grid-template-columns: 1fr; }
+  header { padding-top: 40px; row-gap: 24px; }
+  header > p, .how > div:first-child { padding-right: 0; }
+  .how { padding-top: 56px; row-gap: 48px; }
+  .why { padding-top: 56px; }
+}

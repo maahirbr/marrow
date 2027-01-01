@@ -3,6 +3,11 @@ MARROW 1.0.0
 Marrow chops a folder of your own samples and makes phrases from them, in the key of your song.
 It works offline and sends nothing anywhere.
 
+It was made for fun and to experiment. It is free and only for non-commercial use, so please don't
+sell it. It comes as it is, with no promises, so save your project before you load it.
+
+https://marrow.kagaz.page
+
 
 WHAT YOU NEED
 
