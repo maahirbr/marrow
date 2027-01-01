@@ -54,6 +54,7 @@ void mw_do(mw_core *c, int what, uint64_t a, uint64_t b);
 /* A keep remembers the knobs it was kept with, all but Level. Going to a slot brings its own, and going back to the live
  * phrase brings back those. The engine changes to them on the bar line, with the phrase. Any thread, and it never waits. */
 void mw_go(mw_core *c, int slot);
+void mw_hear(mw_core *c, int layer);       /* plays one of the phrase's samples once, by itself, while nothing plays */
 bool mw_edit_live(mw_core *c);             /* when a keep is playing, makes a copy of it the live phrase, knobs and all */
 int mw_slot_knobs(mw_core *c, int slot, double out[16]); /* density first, then break. 0 when it has none of its own */
 NSString *mw_home(void);                   /* the folder for Marrow's own files */

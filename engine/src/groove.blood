@@ -145,13 +145,30 @@ pub fn Recipe.trims(r: Recipe) -> [Trim; 25] {
     out
 }
 
+/// Puts on the hits what was set by hand and needs no new sounds.
+pub fn Phrase.touch(mut ph: Phrase, r: Recipe) {
+    for h in mut ph.hits {
+        h.gain = 1.0
+        h.odds = -1.0
+        for e in r.edits {
+            if e.layer != h.layer.to_u64() || e.step != h.step { continue }
+            if e.vol != 0 { h.gain = std.f64.exp(0.11512925464970229 * e.vol.to_f64()).to_f32() }
+            if e.odds >= 0 { h.odds = e.odds.to_f32() / 100.0 }
+        }
+    }
+}
+
+/// How often a hit plays, 0 to 1.
+@budget(max_heap_allocs: 0)
+pub fn Hit.often(h: Hit) -> f32 { if h.odds >= 0.0 { h.odds } else { h.chance } }
+
 /// A hit with its sample's own volume, pitch, pan and length on it. What was set for the one hit by hand wins.
 @budget(max_heap_allocs: 0)
 pub fn Phrase.as_set(ph: Phrase, h: Hit) -> Hit {
     let t = ph.trims[h.layer.to_u64()]
     let out = h
-    out.left = h.left * t.left
-    out.right = h.right * t.right
+    out.left = h.left * t.left * h.gain
+    out.right = h.right * t.right * h.gain
     if !h.pinned { for i in 0..SPREADS { out.ratios[i] = h.ratios[i] * t.ratio } }
     if !h.sized {
         out.short = h.short * t.size

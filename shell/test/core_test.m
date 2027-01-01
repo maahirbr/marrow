@@ -220,6 +220,19 @@ int main(void)
         mw_wait(two, 10);
         for (int i = 0; i < 12; i++) mw_process(two, ul, ur, 256, &slow);
         CHECK(mw_now(two).slot == 0 && mw_get(two, MW_SLOT) == 0, "and its copy takes over at once");
+
+        /* One sample by itself, with the song stopped. */
+        const mw_clock stopped = {.bpm = 120};
+        for (int i = 0; i < 1000; i++) mw_process(two, ul, ur, 256, &stopped);
+        double by_itself[2] = {0};
+        for (int k = 0; k < 2; k++) {
+            if (k) mw_hear(two, 1);
+            for (int i = 0; i < 20; i++) {
+                mw_process(two, ul, ur, 256, &stopped);
+                for (int j = 0; j < 256; j++) by_itself[k] = fmax(by_itself[k], fabs(ul[j]));
+            }
+        }
+        CHECK(by_itself[0] < 0.0001 && by_itself[1] > 0.01, "a sample is heard by itself (%.4f, %.4f)", by_itself[0], by_itself[1]);
         mw_destroy(two);
 
         /* Exports. */

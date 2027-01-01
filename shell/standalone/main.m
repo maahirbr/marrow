@@ -12,6 +12,7 @@ enum { RATE = 48000, TAIL = 8 /* seconds the device runs on after a stop, for wh
 @property (nonatomic) BOOL edited, running;
 @property (nonatomic, copy) NSArray<NSString *> *early; /* asked for before the engine was there */
 - (void)play:(BOOL)on;
+- (void)play:(BOOL)on wake:(BOOL)wake;
 @end
 
 static mw_core *g_core;
@@ -69,15 +70,18 @@ static void on_tempo(void *ctx, double bpm)
     ME.edited = YES;
 }
 static void on_resize(void *ctx, int w, int h) { (void)ctx, (void)w, (void)h; }
+static void on_wake(void *ctx) { if (!atomic_load(&g_play)) [ME play:NO wake:YES]; }
 static mw_transport on_transport(void *ctx) { (void)ctx; return (mw_transport){.app = true, .play = atomic_load(&g_play), .bpm = atomic_load(&g_bpm)}; }
 
 @implementation MRRW01App
 
-- (void)play:(BOOL)on
+- (void)play:(BOOL)on { [self play:on wake:NO]; }
+/* `wake` opens the sound output for a while without playing. */
+- (void)play:(BOOL)on wake:(BOOL)wake
 {
     [_rest invalidate];
     _rest = nil;
-    if (on && !_running) {
+    if ((on || wake) && !_running) {
         if (!open_device() || AudioOutputUnitStart(g_unit) != noErr) {
             NSAlert *a = [[NSAlert alloc] init];
             a.messageText = @"Marrow can't open the sound output.";
@@ -132,7 +136,7 @@ static mw_transport on_transport(void *ctx) { (void)ctx; return (mw_transport){.
     _window.contentMaxSize = NSMakeSize(2 * MW_WIDTH, 2 * MW_HEIGHT);
     [_window center];
     if (!getenv("MARROW_HOME")) _window.frameAutosaveName = @"Marrow";
-    const mw_window_cb cb = {(__bridge void *)self, on_param, on_play, on_tempo, on_resize, on_edited, on_transport};
+    const mw_window_cb cb = {(__bridge void *)self, on_param, on_play, on_tempo, on_resize, on_edited, on_transport, on_wake};
     _view = mw_window_create(g_core, &cb, _window.contentView.bounds.size);
     NSView *v = mw_window_view(_view);
     v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;

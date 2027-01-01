@@ -26,6 +26,8 @@ pub struct Params {
     slot: u64 = 0
     /// Or right now: the keep that plays was just made the live phrase.
     at_once: bool = false
+    /// While stopped: plays layer `hear` - 1 once, by itself. 0 is none. For one block.
+    hear: u64 = 0
     playing: bool = true
     /// Used when the host gives no tempo.
     bpm: f64 = 124.0
@@ -65,6 +67,8 @@ struct Voice {
     /// Reads the bank that is on its way out.
     old: bool = false
     slot: u64 = 0
+    /// Played by itself, so a mute doesn't matter.
+    alone: bool = false
     layer: u32 = 0
     family: Family = .Low
     fx: Fx = .None
@@ -252,7 +256,7 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
     if play {
         // Hosts round their position, so only a real jump counts as one.
         if !e.running || (start - e.clock).abs() > 0.05 {
-            if e.running { e.hush() }
+            e.hush()
             // Rounding can also put the start a hair past a hit that should sound.
             if t.synced { e.done = start - 0.01 }
             e.slot = slot_in(bank, p.slot)
@@ -267,6 +271,7 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
         e.hush()
     }
     e.running = play
+    if !play && p.hear > 0 { e.audition(bank, p.hear - 1, rate, p) }
     let target = if std.f32.is_finite(p.gain) { audio.clamp_f32(p.gain, 0.0, 2.0) } else { 1.0 }
     let glide = (1.0 - std.f64.exp(-1.0 / (0.02 * e.sr))).to_f32()
     let echo = audio.clamp_f32((3.0 / rate).to_f32(), 16.0, (e.tape_cap - 8).to_f32())
@@ -291,7 +296,7 @@ pub fn Engine.render(mut e: Engine, bank: Bank, old: Bank, mut l: [f32], mut r: 
             if !e.voices[k].on { continue }
             let v = e.voices[k]
             let from_old = v.old
-            if !from_old && bank.slots[v.slot].trims[v.layer.to_u64()].mute { stop(mut v, 0.005 * e.sr) }
+            if !from_old && !v.alone && bank.slots[v.slot].trims[v.layer.to_u64()].mute { stop(mut v, 0.005 * e.sr) }
             if from_old { e.play(mut v, old.slots[v.slot], n) } else { e.play(mut v, bank.slots[v.slot], n) }
             e.voices[k] = v
         }
@@ -372,6 +377,28 @@ fn read_loop(x: [f32], pos: f64) -> (f32, f32) {
 }
 
 fn Engine.hush(mut e: Engine) { for v in mut e.voices { if v.on { stop(mut v, 0.005 * e.sr) } } }
+
+/// One whole sound of a layer, as the phrase has it but without its effect.
+fn Engine.audition(mut e: Engine, bank: Bank, layer: u64, rate: f64, p: Params) {
+    let slot = slot_in(bank, p.slot)
+    let found: Option<Hit> = .None
+    for h in bank.slots[slot].hits {
+        if h.layer.to_u64() != layer { continue }
+        // One that is heard, if there is one.
+        if found is .None || h.density <= p.density {
+            found = .Some(h)
+            if h.density <= p.density { break }
+        }
+    }
+    let .Some(h) = found else { return }
+    e.hush()
+    let x = bank.slots[slot].as_set(Hit { gain: 1.0, ..h })
+    x.fx = .None
+    x.short = 1000000.0
+    x.long = x.short
+    e.start(x, slot, rate, Params { morph: 0.0, ..p })
+    for v in mut e.voices { if v.on && v.fall == 0.0 { v.alone = true } }
+}
 
 fn slot_in(b: Bank, want: u64) -> u64 { if want < 5 && b.filled[want] { want } else { 0 } }
 
@@ -476,7 +503,7 @@ fn plays(ph: Phrase, h: Hit, i: u64, bar: i64, landing: bool, p: Params) -> bool
     if landing && lands(ph.fill, h.layer) { return false }
     let turn = wrap(bar, if p.loop_bars > 0 { p.loop_bars } else { 1000000 })
     let dice = audio.hash_event_seed(ph.seed, turn.to_u32(), (if made { i + 100000 } else { i }).to_u32())
-    audio.rng_u01(mut dice) < h.chance
+    audio.rng_u01(mut dice) < h.often()
 }
 
 /// How long a hit is asked to last, in steps.

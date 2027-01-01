@@ -22,6 +22,7 @@ typedef struct {
     void (*resize)(void *ctx, int w, int h);
     void (*edited)(void *ctx); /* the project changed in a way no param shows */
     mw_transport (*transport)(void *ctx);
+    void (*wake)(void *ctx); /* there is something to hear though nothing plays */
 } mw_window_cb;
 
 @interface MRRW01Window : NSObject

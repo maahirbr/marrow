@@ -150,7 +150,7 @@ test "another sample for one layer leaves the others alone" {
     let s = Session.new(loops())
     s.new_sounds(4)
     let was = s.now.clone()
-    assert s.reroll(6, 77)
+    assert s.reroll(6, 77, true)
     for i in 0..LAYERS { if i == 6 { assert s.now.picks[i].rhythm == was.picks[i].rhythm && s.now.picks[i].colour != was.picks[i].colour } else { assert s.now.picks[i] == was.picks[i] } }
     assert s.undo() && s.now.picks.eq(was.picks)
 }
@@ -279,7 +279,7 @@ test "mute and solo choose who is heard, and undo leaves them alone" {
     s.new_phrase(4)
     assert s.undo() && s.now.picks[3].mix == 0
     // Another sound goes on with the solo. New sounds start over, and undo brings back the samples as they were left.
-    s.reroll(5, 3)
+    s.reroll(5, 3, false)
     assert s.now.picks[5].mix == SOLO
     let t = session(1)
     t.set_mix(3, MUTED)
@@ -324,4 +324,90 @@ test "morph doesn't turn a solo down" {
     b.slots[0].trims[LAYERS].mute = true
     let alone = play(mut Engine.new(48000.0), b, full, 60000, 512).l
     assert peak(alone, 0, 2400) > 2.0 * mixed && peak(alone, 47000, 60000) < 0.0001
+}
+
+test "one hit's volume and chance need no new sounds" {
+    let s = session(4)
+    s.refresh()
+    let was = s.live.clone()
+    let h = was.hits[was.hits.len() / 2]
+    let l = h.layer.to_u64()
+    assert s.edit(l, h.step, 5, 58, false) && s.edit(l, h.step, 6, 25, true)
+    assert !s.edit(l, h.step, 5, 80, false) && !s.edit(l, h.step, 6, 110, false)
+    s.refresh()
+    assert s.live.stamp == was.stamp && s.live.hits.len() == was.hits.len()
+    let .Some(x) = at_step(s.live, l, h.step) else { assert false }
+    assert x.often() == 0.25 && (s.live.as_set(x).left - 0.50119 * was.as_set(h).left).abs() < 0.0001
+    let .Some(y) = at_step(build(s.now, s.pool), l, h.step) else { assert false }
+    assert y.gain == x.gain && y.odds == x.odds
+    // They stay with the hit through another change, and back again.
+    assert s.edit(l, h.step, 2, 1, false) && s.now.edits[s.now.edits.len() - 1].vol == -6
+    assert s.edit(l, h.step, 5, 64, false) && s.edit(l, h.step, 6, 127, false)
+    let .Some(z) = at_step(build(s.now, s.pool), l, h.step) else { assert false }
+    assert z.gain == 1.0 && z.often() == h.chance
+    let t = Session.new(loops())
+    s.edit(l, h.step, 6, 40, false)
+    assert t.restore(s.save()) && t.next_saved() && t.now.edits.eq(s.now.edits)
+}
+
+test "a hit plays as often as its chance says" {
+    let b = one([hit(0, 2400)], flat())
+    for (odds, low, high) in [(0.0f32, 0u64, 0u64), (0.3, 15, 45), (1.0, 100, 100)] {
+        b.slots[0].hits[0].odds = odds
+        let n: u64 = 0
+        for bar in 0..100i64 { if plays(b.slots[0], b.slots[0].hits[0], 0, bar, false, EXACT) { n += 1 } }
+        assert n >= low && n <= high
+    }
+}
+
+test "a sample can be heard by itself while nothing plays" {
+    let b = one([Hit { fx: .Delay, ..hit(4, 2400) }, Hit { layer: 1, ..hit(8, 2400) }], flat())
+    b.slots[0].trims[0].mute = true
+    let e = Engine.new(48000.0)
+    let stopped = Params { playing: false, ..EXACT }
+    let t = play(mut e, b, Params { hear: 1, ..stopped }, 512, 512)
+    assert peak(t.l, 100, 512) > 0.1
+    let after = play(mut e, b, stopped, 48000, 512)
+    assert peak(after.l, 0, 1000) > 0.1 && peak(after.l, 3000, 48000) < 0.0001
+    // A layer that isn't there, and a phrase that plays, change nothing.
+    assert peak(play(mut e, b, Params { hear: 9, ..stopped }, 4800, 512).l, 0, 4800) < 0.0001
+    assert peak(play(mut Engine.new(48000.0), b, Params { hear: 1, ..EXACT }, 4800, 512).l, 0, 4800) < 0.0001
+}
+
+test "another sound like this one is like it" {
+    let p = Pool.new(Cache.new())
+    for i in 0..12u64 {
+        p.add("hat $i", FileKey.of("h$i", 1, 1), make(.Hat, 0.0, 60.0 + 5.0 * i.to_f64()))
+        p.add("snare $i", FileKey.of("s$i", 1, 1), make(.Snare, 0.0, 220.0 + 10.0 * i.to_f64()))
+    }
+    let like: u64 = 0
+    for seed in 0..40u64 {
+        let s = seed
+        let to = cast_near(p, 1, 0, [0], mut s)
+        assert to != 0 && p.samples[to].role.family() == p.samples[0].role.family()
+        if to % 2 == 0 { like += 1 }
+    }
+    assert like == 40
+}
+
+test "a hit's volume leaves the order of the changes alone, and a reset leaves nothing behind" {
+    let s = session(4)
+    assert s.edit(3, 5, 1, 0, false) && s.edit(7, 9, 1, 0, false)
+    let stamp = s.now.stamp(s.pool)
+    let was = s.now.edits.clone()
+    assert s.edit(3, 5, 5, 58, false) && s.now.stamp(s.pool) == stamp
+    assert s.edit(3, 5, 5, 64, false) && s.now.edits.eq(was)
+    assert s.edit(4, 2, 6, 30, false) && s.now.stamp(s.pool) == stamp && s.edit(4, 2, 6, 127, false) && s.now.edits.eq(was)
+}
+
+test "the dice on a sample that was never found go by its layer" {
+    let s = session(4)
+    s.pool.samples[s.now.picks[0].sample].heard = false
+    s.pool.samples[s.now.picks[0].sample].role = .Noise
+    for seed in 0..10u64 {
+        let t = s.now.clone()
+        s.reroll(0, seed, false)
+        assert s.pool.samples[s.now.picks[0].sample].role.family() is .Low || s.now.picks[0].sample == t.picks[0].sample
+        s.now = t
+    }
 }

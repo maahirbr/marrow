@@ -60,7 +60,16 @@ pub struct Edit {
     note: i64
     /// How many steps it lasts, or 0 for the length it has.
     len: i64 = 0
+    /// Its volume in decibels on top of its sample's, and how often it plays in per cent, or -1 for the chance it has.
+    /// Neither needs new sounds, see `Phrase.touch`.
+    vol: i64 = 0
+    odds: i64 = -1
 }
+
+/// Only a volume or a chance, which `build` doesn't have to know about.
+fn Edit.light(e: Edit) -> bool { e.plain() && (e.vol != 0 || e.odds >= 0) }
+
+fn Edit.plain(e: Edit) -> bool { e.on && !e.sure && e.fx == -1 && e.note == -1 && e.len == 0 }
 
 @derive(std.Json)
 pub struct Recipe {
@@ -109,6 +118,9 @@ pub struct Hit {
     /// Its note, or its length, was set by hand.
     pinned: bool = false
     sized: bool = false
+    /// Set by hand for this one: how much louder, and how often it plays in place of `chance`, or -1.
+    gain: f32 = 1.0
+    odds: f32 = -1.0
 }
 
 pub struct Phrase {
@@ -172,7 +184,7 @@ fn Recipe.stamp(r: Recipe, p: Pool) -> u64 {
         h = std.hash.wymix(h ^ (if k.sample < p.samples.len() { p.samples[k.sample].pcm.len() } else { 0 }), 0x9e3779b97f4a7c15)
     }
     for x in [r.fill, r.scale, r.root, r.groove] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
-    for e in r.edits { for x in [e.layer, e.step, if e.on { 1 } else { 0 }, if e.sure { 1 } else { 0 }, (e.fx + 1).to_u64(), (e.note + 1).to_u64(), e.len.to_u64()] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } }
+    for e in r.edits { if !e.light() { for x in [e.layer, e.step, if e.on { 1 } else { 0 }, if e.sure { 1 } else { 0 }, (e.fx + 1).to_u64(), (e.note + 1).to_u64(), e.len.to_u64()] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } } }
     let t = r.tuning()
     for c in t.cents { h = std.hash.wymix(h ^ std.f64.to_bits(c), 0x9e3779b97f4a7c15) }
     std.num.max(1, std.hash.wymix(h ^ std.f64.to_bits(t.period), 0x9e3779b97f4a7c15))
@@ -424,7 +436,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
         let steps = if r.groove == 0 { rhythm(family, l, k.rhythm) } else { groove_rhythm(r.groove, jobs[l], family, l, k.rhythm) }
         let drawn = steps.len()
         // A changed effect or note needs a hit to change, which another groove may not have here. Old projects count on more.
-        for e in r.edits { if e.layer == l && e.on && (e.sure || r.groove == 0) && e.step < STEPS && on_grid(r.groove, e.step) { add_step(mut steps, e.step) } }
+        for e in r.edits { if e.layer == l && e.on && !e.light() && (e.sure || r.groove == 0) && e.step < STEPS && on_grid(r.groove, e.step) { add_step(mut steps, e.step) } }
         // Layers join one after another, then each one fills in.
         let joins = l.to_f32() / LAYERS.to_f32() * 0.9
         let first = true
@@ -521,6 +533,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
     out.first[STEPS] = out.hits.len()
     out.seed = r.fill
     add_fill(mut out, r, p, scale, tonic, voices)
+    out.touch(r)
     out
 }
 
@@ -785,15 +798,35 @@ pub fn Session.set_mix(mut s: Session, layer: u64, mix: u64) -> bool {
     true
 }
 
-/// Another sample for one layer, on the same rhythm.
-pub fn Session.reroll(mut s: Session, layer: u64, seed: u64) -> bool {
+fn octaves(p: f32, q: f32) -> f32 { (std.f32.log2(std.num.max(p, 1.0)) - std.f32.log2(std.num.max(q, 1.0))).abs() }
+
+/// How unlike two samples sound: brightness, length, noise, weight and pitch, each so that 1 is easy to hear.
+fn unlike(a: Sample, b: Sample) -> f32 {
+    let (x, y) = (a.info.desc, b.info.desc)
+    let d = octaves(x.centroid_hz, y.centroid_hz) + 0.7 * octaves(x.active_ms, y.active_ms) + 0.5 * octaves(x.decay_ms, y.decay_ms) + 0.4 * octaves(x.attack_ms, y.attack_ms)
+    d += 3.0 * (x.flatness - y.flatness).abs() + 2.0 * (x.sub - y.sub).abs() + (x.low_mid - y.low_mid).abs()
+    if x.pitched && y.pitched { d += 0.5 * octaves(x.hz, y.hz) }
+    if a.role != b.role { d + 2.0 } else { d }
+}
+
+/// One of the samples that sound most like the one layer `layer` has, from its family and not in the phrase yet.
+fn cast_near(p: Pool, layer: u64, now: u64, taken: Vec<u64>, mut s: u64) -> u64 {
+    let near: Vec<(f32, u64)> = []
+    for i in p.cast(p.samples[now].role.family()) { if !taken.contains(i) { near.push((unlike(p.samples[now], p.samples[i]), i)) } }
+    if near.is_empty() { return cast_one(p, layer, taken, mut s) }
+    near.sort_by() { a, b => order(a.0.to_f64(), b.0.to_f64()) }
+    near[below(mut s, std.num.min(near.len(), std.num.clamp(near.len() / 10, 4, 12)))].1
+}
+
+/// Another sample for one layer, on the same rhythm: one that sounds like it, or `any` of its kind.
+pub fn Session.reroll(mut s: Session, layer: u64, seed: u64, any: bool) -> bool {
     if layer >= s.now.picks.len() || s.open_count() == 0 { return false }
     let dice = seed
     let taken: Vec<u64> = []
     for k in s.now.picks { taken.push(k.sample) }
     let r = s.now.clone()
     let was = r.picks[layer]
-    r.picks[layer] = Pick { sample: cast_one(s.pool, layer, taken, mut dice), rhythm: was.rhythm, colour: next_seed(mut dice), held: was.held, takes: true, mix: if was.mix == SOLO { SOLO } else { 0 } }
+    r.picks[layer] = Pick { sample: if any || !s.pool.samples[was.sample].heard { cast_one(s.pool, layer, taken, mut dice) } else { cast_near(s.pool, layer, was.sample, taken, mut dice) }, rhythm: was.rhythm, colour: next_seed(mut dice), held: was.held, takes: true, mix: if was.mix == SOLO { SOLO } else { 0 } }
     s.change(r)
     true
 }
@@ -812,25 +845,39 @@ pub fn Session.open_keep(mut s: Session, slot: u64) -> bool {
 }
 
 /// Changes one step by hand. `op`: 0 no hit, 1 a hit, 2 effect number `v`, 3 note `v` of the scale, 4 a length of `v`
-/// steps, 0 for the one it had.
+/// steps, 0 for the one it had, 5 a volume of `v` - 64 decibels, 6 a chance of `v` per cent, 127 for the one it had.
 /// `more` goes on with the change before it, so a stroke over ten steps is one step for undo.
 pub fn Session.edit(mut s: Session, layer: u64, step: u64, op: u64, v: u64, more: bool) -> bool {
-    if layer >= s.now.picks.len() || step >= STEPS || op > 4 || (op == 2 && v > 7) || (op == 3 && v >= 1024) || (op == 4 && v > 32) { return false }
+    if layer >= s.now.picks.len() || step >= STEPS || op > 6 || (op == 2 && v > 7) || (op == 3 && v >= 1024) || (op == 4 && v > 32) || (op == 5 && (v < 28 || v > 76)) || (op == 6 && v > 100 && v != 127) { return false }
     let r = s.now.clone()
     let e = Edit { layer, step, on: op != 0, sure: op == 1, fx: -1, note: -1 }
     let rest: Vec<Edit> = []
+    let place: Option<u64> = .None
     for x in r.edits {
         if x.layer != layer || x.step != step { rest.push(x) } else if op >= 2 {
+            place = .Some(rest.len())
             e.fx = x.fx
             e.note = x.note
             e.len = x.len
+            e.vol = x.vol
+            e.odds = x.odds
             e.sure = x.sure
         }
     }
     if op == 2 { e.fx = v.to_i64() }
     if op == 3 { e.note = v.to_i64() }
     if op == 4 { e.len = v.to_i64() }
-    rest.push(e)
+    if op == 5 { e.vol = v.to_i64() - 64 }
+    if op == 6 { e.odds = if v == 127 { -1 } else { v.to_i64() } }
+    // The order counts for how a phrase is built, so a volume or a chance leaves it alone.
+    if op < 5 || !e.plain() || e.light() { rest.push(e) }
+    if op >= 5 && rest.len() > s.now.edits.len() - (if place is .Some(_) { 1 } else { 0 }) && place is .Some(at) {
+        for i in at..(rest.len() - 1) {
+            let x = rest[i]
+            rest[i] = rest[rest.len() - 1]
+            rest[rest.len() - 1] = x
+        }
+    }
     r.edits = rest
     if more { s.now = r } else { s.change(r) }
     true
@@ -927,6 +974,7 @@ pub fn Session.forget(mut s: Session, slot: u64) { if slot < 4 { s.keeps[slot] =
 pub fn Session.refresh(mut s: Session) {
     if s.live.stamp == s.now.stamp(s.pool) {
         s.live.trims = s.now.trims()
+        s.live.touch(s.now)
         return
     }
     let ph = build(s.now, s.pool)
@@ -1070,7 +1118,7 @@ fn usable(r: Recipe, files: u64) -> bool {
         if k.sample >= files || k.mix > SOLO { return false }
         for (v, range) in [(k.level, TRIM_RANGE[0]), (k.shift, TRIM_RANGE[1]), (k.pan, TRIM_RANGE[2]), (k.size, TRIM_RANGE[3])] { if v < range.0 || v > range.1 { return false } }
     }
-    for e in r.edits { if e.layer >= LAYERS || e.step >= STEPS || e.fx < -1 || e.fx > 7 || e.note < -1 || e.note > 1024 || e.len < 0 || e.len > 32 { return false } }
+    for e in r.edits { if e.layer >= LAYERS || e.step >= STEPS || e.fx < -1 || e.fx > 7 || e.note < -1 || e.note > 1024 || e.len < 0 || e.len > 32 || e.vol < -36 || e.vol > 12 || e.odds < -1 || e.odds > 100 { return false } }
     if r.own is .Some(t) { t.sound() } else { true }
 }
 

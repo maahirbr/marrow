@@ -311,6 +311,7 @@ static uint32_t tail(const clap_plugin_t *c) { return (uint32_t)(8 * P(c)->rate)
 static void win_param(void *ctx, char kind, int id, double v) { tell(ctx, kind, id, v); }
 static void win_play(void *ctx, bool on) { atomic_store(&((plugin *)ctx)->play, on); }
 static void win_tempo(void *ctx, double bpm) { (void)ctx, (void)bpm; } /* the host's */
+static void win_wake(void *ctx) { ((plugin *)ctx)->host->request_process(((plugin *)ctx)->host); }
 static void win_edited(void *ctx)
 {
     plugin *p = ctx;
@@ -366,7 +367,7 @@ static bool gui_create(const clap_plugin_t *c, const char *api, bool floating)
     if (p->window) return true;
     @autoreleasepool {
         size_known(p);
-        const mw_window_cb cb = {p, win_param, win_play, win_tempo, win_resize, win_edited, win_transport};
+        const mw_window_cb cb = {p, win_param, win_play, win_tempo, win_resize, win_edited, win_transport, win_wake};
         p->window = mw_window_create(p->core, &cb, NSMakeSize(p->w, p->h));
     }
     return p->window != nil;

@@ -15,6 +15,8 @@ static void on_param(void *c, char kind, int id, double v) { (void)c, (void)id, 
 static void on_play(void *c, bool on) { (void)c; g_play = on; }
 static void on_tempo(void *c, double v) { (void)c; g_bpm = v; }
 static void on_resize(void *c, int w, int h) { (void)c; g_w = w, g_h = h; }
+static int g_wakes;
+static void on_wake(void *ctx) { (void)ctx; g_wakes++; }
 static void on_edited(void *c) { (void)c; g_edits++; }
 static bool g_app = true;
 static mw_transport on_transport(void *c) { (void)c; return (mw_transport){.app = g_app, .play = g_play, .bpm = g_bpm}; }
@@ -120,7 +122,7 @@ int main(int argc, char **argv)
         NSString *tmp = scratch(), *folder = make_folder(tmp, 60);
         setenv("MARROW_EXPORTS", [tmp stringByAppendingPathComponent:@"out"].fileSystemRepresentation, 1);
         mw_core *c = mw_create(NULL, NULL);
-        const mw_window_cb cb = {NULL, on_param, on_play, on_tempo, on_resize, on_edited, on_transport};
+        const mw_window_cb cb = {NULL, on_param, on_play, on_tempo, on_resize, on_edited, on_transport, on_wake};
         const NSSize size = {MW_WIDTH, MW_HEIGHT};
         MRRW01Window *w = mw_window_create(c, &cb, size);
         g_web = (WKWebView *)mw_window_view(w);
@@ -296,9 +298,30 @@ int main(int argc, char **argv)
         CHECK([live(c) isEqualToString:before], "and a second click ends it");
         spin(0.1);
 
+        /* One hit's volume and chance. */
+        NSString *head = js(@"(() => { const b = boxes.find(b => /^(hit|note)\\d/.test(b.id) && boxes.findLast(o => b.x + b.w / 2 >= o.x && b.x + b.w / 2 < o.x + o.w && b.y + b.h / 2 >= o.y && b.y + b.h / 2 < o.y + o.h) === b); return b ? b.id : ''; })()");
+        NSArray<NSString *> *where = [[head stringByTrimmingCharactersInSet:NSCharacterSet.letterCharacterSet] componentsSeparatedByString:@"_"];
+        NSArray *(^the_hit)(void) = ^{ for (NSArray *h in slots(c)[0][@"layers"][where[0].intValue][@"hits"]) if ([h[0] intValue] == where.lastObject.intValue) return h; return @[]; };
+        click(head);
+        CHECK(at(@"hitvol").x > 0 && at(@"hitodds").x > 0, "a click on %s shows its settings", head.UTF8String);
+        js(@"edit(pin[0], pin[1], 6, 100, false); render(); 1");
+        drag(@"hitvol", 0, 18, 0);
+        drag(@"hitodds", 0, 60, 0);
+        mw_wait(c, 5);
+        CHECK(lround([the_hit()[13] doubleValue]) == -6 && lround([the_hit()[6] doubleValue] * 100) == 50, "and they are dragged: %.1f dB, %.2f", [the_hit()[13] doubleValue], [the_hit()[6] doubleValue]);
+        spin(0.1);
+        const NSPoint hp = at(@"hitodds");
+        for (int i = 1; i < 3; i++) mouse(NSEventTypeLeftMouseDown, hp, 0, i), mouse(NSEventTypeLeftMouseUp, hp, 0, i);
+        mw_wait(c, 5);
+        CHECK([the_hit()[14] intValue] == 0, "a double click gives it the chance it had");
+        spin(0.1);
+        click(@"shut");
+        CHECK(at(@"hitvol").x < 0, "and they close");
+
         /* One sample's settings, a longer hit, another sound. */
         click(@"row9");
         CHECK([js(@"sel") intValue] == 9 && at(@"trim3").x > 0, "a click on a name shows its settings");
+        CHECK(g_wakes == 1, "and sounds the sample while nothing plays: %d", g_wakes);
         drag(@"trim0", 0, 18, 0);
         drag(@"trim1", 0, -60, 0);
         mw_wait(c, 5);

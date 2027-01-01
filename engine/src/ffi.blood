@@ -24,7 +24,8 @@ pub struct Knobs {
     swing: f32
     /// Go to `slot` now, not on the bar line.
     at_once: u32
-    _pad: u32 = 0
+    /// While stopped: play this layer, from 1, once by itself. 0 is none.
+    hear: u32
     bpm: f64
     beats: f64
 }
@@ -42,7 +43,7 @@ pub struct Heard {
 fn Knobs.params(k: Knobs) -> Params {
     Params {
         density: k.density, gap: k.gap, size: k.size, spread: k.spread, morph: k.morph, drift: k.drift, swing: k.swing
-        ghost_level: k.ghost_level, gain: k.gain, ghost: k.ghost != 0, fill: k.fill != 0, slot: k.slot.to_u64(), at_once: k.at_once != 0
+        ghost_level: k.ghost_level, gain: k.gain, ghost: k.ghost != 0, fill: k.fill != 0, slot: k.slot.to_u64(), at_once: k.at_once != 0, hear: k.hear.to_u64()
         playing: k.playing != 0, bpm: k.bpm
     }
 }
@@ -162,7 +163,8 @@ fn give(s: str, mut out: [u8]) -> u64 {
 /// 0 new phrase (a seed). 1 new sounds (a seed). 2 undo. 3 redo. 4 scale (its number, the root). 5 hold (layer, on or off).
 /// 6 keep (slot 0 to 3; 0 the live phrase, 1 to 4 a copy of that keep). 7 forget a keep.
 /// 8 change a step (layer, or layer + 32 to go on with the last change; step + 16 * op + 128 * value, see `Session.edit`).
-/// 9 drop a layer (1 brings it back). 10 clear. 11 make a keep the live phrase (slot 0 to 3). 12 another sample (layer, a seed).
+/// 9 drop a layer (1 brings it back). 10 clear. 11 make a keep the live phrase (slot 0 to 3). 12 another sample (layer, or layer + 32
+/// for any of its kind and not one like it; a seed).
 /// 13 set something for one sample (layer, or layer + 32 as above; what + 4 * (value + 512), see `Session.set_trim`). 14 groove.
 /// 15 mute or solo (layer; 0 neither, 1 mute, 2 solo).
 /// In 4, a scale of 31 or a root of 15 stays as it is.
@@ -205,7 +207,7 @@ fn give(s: str, mut out: [u8]) -> u64 {
                 true
             }
             11 => x.open_keep(a)
-            12 => x.reroll(a, b)
+            12 => x.reroll(a % 32, b, a >= 32)
             13 => b < 4096 && x.set_trim(a % 32, b % 4, (b / 4).to_i64() - 512, a >= 32)
             14 => x.set_groove(a)
             15 => x.set_mix(a, b)
@@ -279,11 +281,13 @@ fn give(s: str, mut out: [u8]) -> u64 {
 // ---- What the window draws ----
 
 /// One hit: step, density, gap, effect, short, long, chance, then the note it plays at each of the five pitch settings
-/// in hertz, 0 for a sound with no pitch, then how long its sound lasts in seconds.
+/// in hertz, 0 for a sound with no pitch, then how long its sound lasts in seconds, and what was set for it: decibels, and 1 when its chance was.
 fn Hit.numbers(h: Hit) -> Vec<f32> {
-    let out: Vec<f32> = [h.step.to_f32(), h.density, h.gap, fx_number(h.fx), h.short, h.long, h.chance]
+    let out: Vec<f32> = [h.step.to_f32(), h.density, h.gap, fx_number(h.fx), h.short, h.long, h.often()]
     for r in h.ratios { out.push(h.hz * r) }
     out.push(h.frames.to_f32() / 48000.0 / h.ratios[0])
+    out.push(20.0 * std.f32.log10(h.gain))
+    out.push(if h.odds >= 0.0 { 1.0 } else { 0.0 })
     out
 }
 

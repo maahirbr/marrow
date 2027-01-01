@@ -48,6 +48,7 @@ struct mw_core {
     knob_set kept[5];         /* of the live phrase while a keep's are in use, and of the four keeps */
     _Atomic int using;        /* whose knobs `param` has: 0 for the live phrase */
     _Atomic bool going, again; /* someone is changing `using`; the slot changed since */
+    _Atomic uint64_t hear;     /* a layer to play by itself, from 1, + 32 * when it was asked for, or 0 */
     _Atomic uint64_t opening;  /* slot + 8 * a number: this keep plays on until the live phrase is its copy */
 
     /* The phrase swap: the protocol of spikes/dsp/native/swap_stress.c, with handles in place of pointers. */
@@ -655,6 +656,9 @@ void mw_go(mw_core *c, int slot)
     settle_knobs(c);
 }
 
+static uint64_t now_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
+void mw_hear(mw_core *c, int layer) { if (layer >= 0 && layer < 24) atomic_store(&c->hear, now_ms() * 32 + (uint64_t)layer + 1); }
+
 bool mw_edit_live(mw_core *c)
 {
     static _Atomic uint64_t count;
@@ -873,6 +877,9 @@ void mw_process(mw_core *c, float *l, float *r, uint32_t frames, const mw_clock 
         if (want || opening) c->rt.hold = want ? 0 : opening;
         else if (c->rt.hold && atomic_load(&c->active) == c->rt.cur) c->rt.hold = 0, k.at_once = true;
         k.slot = (uint32_t)(c->rt.hold ? c->rt.hold : want);
+        /* A host may have been asleep: nothing sounds long after the click. */
+        const uint64_t hear = atomic_exchange(&c->hear, 0);
+        if (hear && now_ms() - hear / 32 < 2000) k.hear = hear % 32;
         k.playing = clock->playing;
         k.synced = clock->synced;
         k.bpm = clock->bpm;

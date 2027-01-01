@@ -197,6 +197,9 @@ static NSString *seen_path(void) { return [mw_home() stringByAppendingPathCompon
         if (_waiting || id < MW_WAV || id > MW_MIDI) return;
         _waiting = YES;
         mw_export(_core, id, (int)fmin(16, fmax(1, v)), _cb.transport(_cb.ctx).bpm);
+    } else if ([t isEqualToString:@"hear"]) {
+        mw_hear(_core, (int)number(m[@"a"]));
+        _cb.wake(_cb.ctx);
     } else if ([t isEqualToString:@"pal"]) {
         mw_set_extra(_core, @"palette", @((int)v));
         _cb.edited(_cb.ctx);
