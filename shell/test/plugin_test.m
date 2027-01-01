@@ -246,9 +246,14 @@ int main(int argc, char **argv)
         midi(0, 0x91, 43, 90);
         block(q, x, y, 64, -1);
         CHECK(value(q, 10) == 0, "Live from a MIDI note");
-        note(0, 42, true), note(30, 42, false);
-        block(q, x, y, 64, -1);
-        CHECK(value(q, 9) == 0, "Tihai is on only while held");
+        for (int was = 0; was < 2; was++) {
+            param(0, 9, was), note(1, 42, true);
+            block(q, x, y, 64, -1);
+            const double held = value(q, 9);
+            note(30, 42, false);
+            block(q, x, y, 64, -1);
+            CHECK(held == 1 && value(q, 9) == was, "Tihai is on while held, then as it was: %.0f %.0f", held, value(q, 9));
+        }
         param(0, 11, 3), param(0, 12, 7);
         block(q, x, y, 64, -1);
         main_thread(q);

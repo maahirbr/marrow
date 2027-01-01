@@ -594,7 +594,8 @@ fn no_keeps() -> Vec<Option<Keep>> {
 
 fn Session.change(mut s: Session, move r: Recipe) {
     if s.past.len() == HISTORY { s.past = s.past.slice(1, HISTORY) }
-    s.past.push(s.now.clone())
+    // Nothing is not worth going back to.
+    if !s.now.picks.is_empty() { s.past.push(s.now.clone()) }
     s.future = []
     s.now = r
 }
@@ -791,6 +792,16 @@ fn placed(r: Recipe, at: Vec<u64>) -> Recipe {
 pub fn Session.next_saved(mut s: Session) -> bool {
     if s.saved.is_empty() { return false }
     s.now = s.saved[s.saved.len() - 1].1.clone()
+    true
+}
+
+/// After files that were missing have turned up: queues the live recipe and the keeps to be built again, the way
+/// `restore` does. The history stays.
+pub fn Session.mend(mut s: Session) -> bool {
+    if !s.pool.found { return false }
+    s.pool.found = false
+    s.saved = [(4u64, s.now.clone())]
+    for i in 0..4u64 { if s.keeps[i] is .Some(k) { s.saved.push((i, k.recipe.clone())) } }
     true
 }
 

@@ -45,8 +45,8 @@ void mw_tune(mw_core *c);
 void mw_text(const mw_core *c, int id, double v, char *out, size_t cap);
 void mw_do(mw_core *c, int what, uint64_t a, uint64_t b);
 void mw_open(mw_core *c, NSArray<NSString *> *paths); /* folders, sound files or one .scl */
-void mw_export(mw_core *c, int kind, int bars);
-/* The files of the last export that finished, or nil while one is running or if it failed. */
+void mw_export(mw_core *c, int kind, int bars, double bpm);
+/* The files of the last export that finished, or nil while one is running or if it failed. They last until the next. */
 NSArray<NSString *> *mw_exported(mw_core *c, bool *busy);
 bool mw_wait(mw_core *c, double seconds); /* blocks until what was asked for can be heard. Any thread but the worker */
 NSData *mw_save(mw_core *c);              /* waits for the worker, 5 s at most */

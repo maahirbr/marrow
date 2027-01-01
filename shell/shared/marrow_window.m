@@ -178,7 +178,7 @@ static NSString *exports(void)
     } else if ([t isEqualToString:@"x"]) {
         if (_waiting || id < MW_WAV || id > MW_MIDI) return;
         _waiting = YES;
-        mw_export(_core, id, (int)fmin(16, fmax(1, v)));
+        mw_export(_core, id, (int)fmin(16, fmax(1, v)), _cb.transport(_cb.ctx).bpm);
     } else if ([t isEqualToString:@"pal"]) {
         mw_set_extra(_core, @"palette", @((int)v));
         _cb.edited(_cb.ctx);

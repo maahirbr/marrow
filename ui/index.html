@@ -323,8 +323,8 @@ function render() {
     tab('ghost', LOOM_R, 50, 'ghost bed', { active: S.p[GHOST] > 0, pink: true, right: true, on: () => toggle(GHOST), tip: 'A soft bed made from the notes in the phrase' });
     drawPhrase(ph);
   } else {
-    text(scanning ? 'Listening to your samples' : 'Drop a folder of samples here', LIST_X, 262, F.lead, P.bone);
-    if (!scanning) stamp('choose', LIST_X + Math.ceil(width('Choose a folder', F.stamp)) + 28, 296, 'Choose a folder', true, { on: () => post({ t: 'folder' }) });
+    text(scanning ? 'Listening to your samples' : view && view.samples ? 'Press New sounds' : 'Drop a folder of samples here', LIST_X, 262, F.lead, P.bone);
+    if (!scanning && !(view && view.samples)) stamp('choose', LIST_X + Math.ceil(width('Choose a folder', F.stamp)) + 28, 296, 'Choose a folder', true, { on: () => post({ t: 'folder' }) });
   }
 
   [['Density', P.bone], ['Break', P.pink], ['Size', P.bone], ['Pitch', P.red], ['Morph', P.pink]].forEach(([l, c], i) => knob(i, 52 + i * 82, KNOB_Y, 23, l, c));

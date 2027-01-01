@@ -81,9 +81,11 @@ pub struct Pool {
     samples: Vec<Sample>
     cache: Cache
     analyzer: Analyzer
+    /// A lost sample's file has turned up since `Session.mend` last looked.
+    found: bool
 }
 
-pub fn Pool.new(move cache: Cache) -> Pool { Pool { samples: [], cache, analyzer: Analyzer.new() } }
+pub fn Pool.new(move cache: Cache) -> Pool { Pool { samples: [], cache, analyzer: Analyzer.new(), found: false } }
 
 /// Adds a decoded file and returns its number, or `.None` if it holds no usable sound.
 pub fn Pool.add(mut p: Pool, name: str, key: FileKey, move pcm: Vec<f32>) -> Option<u64> {
@@ -95,8 +97,21 @@ pub fn Pool.add(mut p: Pool, name: str, key: FileKey, move pcm: Vec<f32>) -> Opt
             fresh
         }
     }
-    p.samples.push(Sample { name: name.clone(), path: "", key, pcm, info, heard: true, open: true, lost: false })
-    .Some(p.samples.len() - 1)
+    .Some(p.place(Sample { name: name.clone(), path: "", key, pcm, info, heard: true, open: true, lost: false }))
+}
+
+/// Adds a sample. One that was lost and now has the same name and size somewhere else is the same file, moved: it
+/// keeps its number, so phrases find it again.
+fn Pool.place(mut p: Pool, move x: Sample) -> u64 {
+    for i in 0..p.samples.len() {
+        if p.samples[i].lost && p.samples[i].name == x.name && p.samples[i].key.size == x.key.size {
+            p.samples[i] = x
+            p.found = true
+            return i
+        }
+    }
+    p.samples.push(x)
+    p.samples.len() - 1
 }
 
 /// The number of a file that is already here or in the cache, so it needn't be decoded.
@@ -104,13 +119,13 @@ pub fn Pool.know(mut p: Pool, name: str, path: str, key: FileKey) -> Option<u64>
     for i in 0..p.samples.len() {
         if p.samples[i].key == key {
             p.samples[i].open = true
+            if p.samples[i].lost { p.found = true }
             p.samples[i].lost = false
             return .Some(i)
         }
     }
     let .Some(info) = p.cache.get(key, std.u64.MAX) else { return .None }
-    p.samples.push(Sample { name: name.clone(), path: path.clone(), key, pcm: [], info, heard: true, open: true, lost: false })
-    .Some(p.samples.len() - 1)
+    .Some(p.place(Sample { name: name.clone(), path: path.clone(), key, pcm: [], info, heard: true, open: true, lost: false }))
 }
 
 /// Gives sample `i` its sound. An empty `pcm` means the file is gone.

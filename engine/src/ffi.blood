@@ -54,7 +54,7 @@ fn Knobs.params(k: Knobs) -> Params {
 
 /// Fills `l` and `r`. `old` is the bank that `bank` took over from, or 0. Set `adopt` on the first call with a new
 /// bank, and only while `fading` is 0. Returns 1, or 0 when nothing was written.
-@export("marrow_render") pub fn render(engine: u64, bank: u64, old: u64, adopt: u32, k: Knobs, mut l: [f32], mut r: [f32], mut heard: Heard) -> u32 {
+@export("marrow_render") @budget(max_heap_allocs: 0) pub fn render(engine: u64, bank: u64, old: u64, adopt: u32, k: Knobs, mut l: [f32], mut r: [f32], mut heard: Heard) -> u32 {
     if l.len() != r.len() { return 0 }
     // Taken and put back by hand: a value reached through `try_box_lease`'s pattern is copied, sounds and all.
     let e = std.hot.box_take<Engine>(engine)
@@ -212,6 +212,9 @@ fn give(s: str, mut out: [u8]) -> u64 {
     let t = text(saved)
     if (std.hot.with_box_mut<Session, bool>(s) { x => x.restore(t) }) { 1 } else { 0 }
 }
+
+/// 1 when lost files have turned up. Then go on as after `marrow_restore`.
+@export("marrow_mend") pub fn mend(s: u64) -> u32 { if (std.hot.with_box_mut<Session, bool>(s) { x => x.mend() }) { 1 } else { 0 } }
 
 @export("marrow_next_saved") pub fn next_saved(s: u64) -> u32 { if (std.hot.with_box_mut<Session, bool>(s) { x => x.next_saved() }) { 1 } else { 0 } }
 

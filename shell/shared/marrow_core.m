@@ -20,7 +20,7 @@ const mw_param MW_TABLE[MW_PARAMS] = {
     [MW_SCALE] = {"scale", "Raag", 19, 14, true},
     [MW_SA] = {"sa", "Sa", 11, 2, true},
 };
-enum { OWN_SCALE = 19, SCALES = 19, FIRST_LOOK = 48 };
+enum { OWN_SCALE = 19, SCALES = 19, FIRST_LOOK = 48, LONG_LOOK = 2000 };
 NSString *const MWFolder = @"folder";
 
 /* Jobs above marrow_do's. */
@@ -70,6 +70,8 @@ struct mw_core {
     uint64_t scan; /* counts folders, so a scan of an earlier one stops */
     CFMutableArrayRef files;
     bool fresh;    /* the open folder still owes its first new sounds */
+    bool gone;     /* a phrase misses a file */
+    CFStringRef export_dir; /* the last export's */
     bool stale;    /* the live phrase has to be built */
     int analysed;  /* since the cache was saved */
 };
@@ -150,7 +152,10 @@ static void fill_missing(mw_core *c)
             NSString *at = len <= sizeof path ? [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding] : nil;
             uint64_t mtime = 0, size = 0;
             NSData *pcm = at.length && mw_stat(at, &mtime, &size) ? mw_decode(at) : nil;
-            if (!pcm) say(c, [NSString stringWithFormat:@"can't read %@", at.lastPathComponent ?: @"a sample"]);
+            if (!pcm) {
+                c->gone = true;
+                say(c, [NSString stringWithFormat:@"can't read %@", at.lastPathComponent ?: @"a sample"]);
+            }
             marrow_fill(c->s, (uint64_t)i, mtime, size, pcm.bytes, pcm.length / sizeof(float));
             if (marrow_rt_last_trap_code()) return; /* it would be asked for for ever */
         }
@@ -193,6 +198,17 @@ static void follow_scale(mw_core *c)
     mw_set(c, MW_SCALE, at / 16);
     mw_set(c, MW_SA, at % 16);
     if (c->changed) c->changed(c->ctx);
+}
+
+/* Builds what a saved project, or files that came back, left to be built. */
+static void build_saved(mw_core *c)
+{
+    while (marrow_next_saved(c->s)) {
+        fill_missing(c);
+        marrow_settle(c->s);
+        if (marrow_rt_last_trap_code()) break;
+    }
+    c->stale = true;
 }
 
 static uint64_t dice(void) { return ((uint64_t)arc4random() << 20) ^ arc4random(); }
@@ -263,10 +279,15 @@ static void job_scan(mw_core *c, uint64_t scan)
         }
     } while (files.count && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < until);
     const bool done = files.count == 0;
-    if (c->fresh && (done || atomic_load(&c->scanned) >= FIRST_LOOK)) {
-        c->fresh = false;
+    /* Someone who opens a folder while files are missing may be bringing them back: then their phrase returns instead
+     * of a new one. */
+    if (done && marrow_mend(c->s)) {
+        c->fresh = c->gone = false;
+        build_saved(c);
+    }
+    if (c->fresh && (done || atomic_load(&c->scanned) >= (c->gone ? LONG_LOOK : FIRST_LOOK))) {
+        c->fresh = c->gone = false;
         if (marrow_do(c->s, MW_NEW_SOUNDS, dice(), 0)) {
-            marrow_do(c->s, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_SA));
             mw_set(c, MW_SLOT, 0);
             c->stale = true;
         } else {
@@ -290,12 +311,8 @@ static void job_load(mw_core *c, NSData *session)
         say(c, @"the saved project is damaged");
         return;
     }
-    while (marrow_next_saved(c->s)) {
-        fill_missing(c);
-        marrow_settle(c->s);
-        if (marrow_rt_last_trap_code()) break;
-    }
-    c->stale = true;
+    build_saved(c);
+    follow_scale(c);
 }
 
 static marrow_Knobs knobs(const mw_core *c)
@@ -309,13 +326,23 @@ static marrow_Knobs knobs(const mw_core *c)
 #undef K
 }
 
-static void job_export(mw_core *c, int kind, int bars)
+static void forget_export(mw_core *c)
 {
+    if (!c->export_dir) return;
+    [NSFileManager.defaultManager removeItemAtPath:(__bridge NSString *)c->export_dir error:nil];
+    CFRelease(c->export_dir);
+    c->export_dir = NULL;
+}
+
+static void job_export(mw_core *c, int kind, int bars, double bpm)
+{
+    forget_export(c);
     NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"marrow-export/%@", NSUUID.UUID.UUIDString]];
     NSMutableArray *paths = nil;
+    c->export_dir = CFBridgingRetain(dir);
     if ([[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
         marrow_Knobs k = knobs(c);
-        k.bpm = atomic_load(&c->bpm);
+        k.bpm = bpm;
         char scale[128], sa[8];
         mw_text(c, MW_SCALE, mw_get(c, MW_SCALE), scale, sizeof scale);
         mw_text(c, MW_SA, mw_get(c, MW_SA), sa, sizeof sa);
@@ -344,6 +371,7 @@ static void *work(void *arg)
     marrow_rt_thread_enter();
     @autoreleasepool {
         c->s = marrow_new(BYTES(utf8(cache_path())));
+        marrow_do(c->s, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_SA)); /* the two always agree */
         show(c);
     }
     int done = 0; /* jobs taken whose result can't be heard yet */
@@ -351,7 +379,7 @@ static void *work(void *arg)
         @autoreleasepool {
             NSMutableArray<MRRW01Job *> *jobs = (__bridge NSMutableArray *)c->jobs;
             pthread_mutex_lock(&c->lock);
-            if (!c->stale) {
+            if (!c->stale && !c->fresh) { /* a folder is only heard with its first phrase */
                 c->unheard -= done;
                 done = 0;
                 if (c->unheard == 0) pthread_cond_broadcast(&c->idle);
@@ -381,9 +409,10 @@ static void *work(void *arg)
                 job_scan(c, j.a);
             } else if (what == JOB_EXPORT) {
                 if (c->stale) rebuild(c);
-                job_export(c, (int)j.a, (int)j.b);
+                job_export(c, (int)j.a, (int)j.b, [j.thing doubleValue]);
             } else {
                 done++;
+                if (what == MW_KEEP && c->stale) fill_missing(c); /* it keeps what was asked for, not what was built */
                 if (what == JOB_OPEN) job_open(c, j.thing, j.a != 0);
                 else if (what == JOB_LOAD) job_load(c, j.thing);
                 else if (marrow_do(c->s, (uint32_t)what, j.a, j.b)) {
@@ -400,7 +429,10 @@ static void *work(void *arg)
             if (c->stale && !more) rebuild(c);
         }
     }
-    @autoreleasepool { save_cache(c); }
+    @autoreleasepool {
+        save_cache(c);
+        forget_export(c);
+    }
     marrow_free(c->s);
     marrow_rt_thread_leave();
     return NULL;
@@ -514,12 +546,12 @@ void mw_do(mw_core *c, int what, uint64_t a, uint64_t b)
 
 void mw_open(mw_core *c, NSArray<NSString *> *paths) { if (paths.count) push(c, JOB_OPEN, 0, 0, [paths copy]); }
 
-void mw_export(mw_core *c, int kind, int bars)
+void mw_export(mw_core *c, int kind, int bars, double bpm)
 {
     pthread_mutex_lock(&c->lock);
     c->exporting = true;
     pthread_mutex_unlock(&c->lock);
-    push(c, JOB_EXPORT, (uint64_t)kind, (uint64_t)bars, nil);
+    push(c, JOB_EXPORT, (uint64_t)kind, (uint64_t)bars, @(bpm));
 }
 
 NSArray<NSString *> *mw_exported(mw_core *c, bool *busy)
@@ -569,6 +601,7 @@ bool mw_load(mw_core *c, NSData *data)
     [(__bridge NSMutableDictionary *)c->extra setDictionary:extra];
     pthread_mutex_unlock(&c->lock);
     if ([session isKindOfClass:NSString.class]) push(c, JOB_LOAD, 0, 0, utf8(session));
+    else mw_tune(c);
     NSArray *folder = extra[MWFolder];
     bool paths = [folder isKindOfClass:NSArray.class] && folder.count;
     if (paths) for (id p in folder) paths = paths && [p isKindOfClass:NSString.class];
@@ -656,6 +689,7 @@ void mw_process(mw_core *c, float *l, float *r, uint32_t frames, const mw_clock 
                 c->rt.old = 0;
                 atomic_store(&c->pinned[c->rt.ix ^ 1], 0);
             }
+            atomic_store_explicit(&c->failed, false, memory_order_relaxed);
             atomic_store_explicit(&c->slot, (int)heard.slot, memory_order_relaxed);
             atomic_store_explicit(&c->position, clock->playing ? heard.position : -1, memory_order_relaxed);
             return;

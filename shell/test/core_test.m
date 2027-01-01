@@ -89,7 +89,7 @@ static double level(NSData *d)
     for (NSUInteger i = 0; i < d.length / 4; i++) e += x[i] * x[i];
     return sqrt(e / MAX(1, d.length / 4));
 }
-static bool scanned(mw_core *c) { return mw_now(c).to_scan == 0 && mw_wait(c, 10) && layers(c, 0).count == 24; }
+static bool scanned(mw_core *c) { return mw_wait(c, 10) && mw_now(c).to_scan == 0 && layers(c, 0).count == 24; }
 static _Atomic int g_changed;
 static void on_changed(void *ctx) { (void)ctx; atomic_fetch_add(&g_changed, 1); }
 
@@ -184,8 +184,9 @@ int main(void)
 
         /* Exports. */
         mw_set(c, MW_SLOT, 0);
+        NSString *gone_dir = nil;
         for (int kind = MW_WAV; kind <= MW_MIDI; kind++) {
-            mw_export(c, kind, 2);
+            mw_export(c, kind, 2, 124);
             __block bool busy = true;
             __block NSArray<NSString *> *paths = nil;
             until(10, ^bool { paths = mw_exported(c, &busy); return !busy; });
@@ -194,7 +195,8 @@ int main(void)
                 NSData *d = kind == MW_MIDI ? [NSData dataWithContentsOfFile:at] : mw_decode(at);
                 CHECK(kind == MW_MIDI ? d.length > 100 && !memcmp(d.bytes, "MThd", 4) : labs((long)d.length / 8 - 185806) < 2, "%s holds %lu bytes", at.lastPathComponent.UTF8String, d.length);
             }
-            [fm removeItemAtPath:paths.firstObject.stringByDeletingLastPathComponent error:nil];
+            if (gone_dir) CHECK(![fm fileExistsAtPath:gone_dir], "the export before is cleared away");
+            gone_dir = paths.firstObject.stringByDeletingLastPathComponent;
         }
 
         /* A scale file, a smaller folder with a held layer, undo across it, and files that vanish. */
@@ -218,10 +220,67 @@ int main(void)
         [fm removeItemAtPath:folder error:nil];
         mw_do(c, MW_UNDO, 0, 0);
         CHECK(mw_wait(c, 10) && [mw_message(c) hasPrefix:@"can't read"], "a vanished file says so");
-        CHECK(level(render(c, 48000, 2, 512)) >= 0 && !mw_now(c).failed, "and the rest plays on");
+        int lost = 0;
+        for (NSDictionary *l in layers(c, 0)) lost += [l[@"lost"] boolValue];
+        CHECK(lost >= 10 && !mw_now(c).failed, "%d layers are marked as lost", lost);
         mw_set(c, MW_SLOT, 3);
         CHECK(level(render(c, 48000, 2, 512)) > 0.01, "a keep has its own copy of its sounds");
         mw_destroy(c);
+
+        /* Until a folder's first phrase is there, the project isn't ready to be saved. */
+        NSString *few = make_folder(tmp, 40);
+        mw_core *f = mw_create(NULL, NULL);
+        mw_open(f, @[ few ]);
+        until(20, ^bool { const mw_status s = mw_now(f); return !s.busy && s.to_scan == 0; });
+        NSData *first = mw_save(f);
+        CHECK(layers(f, 0).count == 24 && [[[NSString alloc] initWithData:first encoding:NSUTF8StringEncoding] containsString:@"rhythm"], "ready means the phrase is there");
+        const int scale = (int)mw_get(f, MW_SCALE);
+        mw_do(f, MW_UNDO, 0, 0), mw_wait(f, 5);
+        CHECK(layers(f, 0).count == 24 && mw_get(f, MW_SCALE) == scale, "nothing to undo to, and the raag stays");
+
+        /* Keep right behind New Sounds keeps all of them. */
+        for (int i = 0; i < 6; i++) mw_do(f, MW_NEW_SOUNDS, 0, 0);
+        mw_do(f, MW_KEEP, 0, 0);
+        mw_wait(f, 10);
+        mw_set(f, MW_SLOT, 1);
+        NSData *kept = render(f, 48000, 4, 512);
+        mw_set(f, MW_SLOT, 0);
+        CHECK(level(kept) > 0.01 && [kept isEqual:render(f, 48000, 4, 512)], "a keep is what was asked for");
+
+        /* A project whose folder is away, then back somewhere else. */
+        mw_set(f, MW_SLOT, 1);
+        NSData *project = mw_save(f);
+        NSString *elsewhere = [tmp stringByAppendingPathComponent:@"elsewhere"];
+        for (int cold = 0; cold < 2; cold++) {
+            [fm moveItemAtPath:few toPath:elsewhere error:nil];
+            if (cold) [fm removeItemAtPath:[tmp stringByAppendingPathComponent:@"home/analysis.cache"] error:nil];
+            mw_core *h = mw_create(NULL, NULL);
+            mw_load(h, project), mw_wait(h, 10);
+            CHECK(level(render(h, 48000, 4, 512)) < 0.001, "without its files it is silent");
+            mw_open(h, @[ cold ? elsewhere : few ]);
+            if (!cold) {
+                mw_wait(h, 5);
+                [fm moveItemAtPath:elsewhere toPath:few error:nil];
+                mw_open(h, @[ few ]);
+            }
+            CHECK(until(20, ^bool { return scanned(h); }), "the folder is read");
+            CHECK([render(h, 48000, 4, 512) isEqual:kept], "its keep is back (%s)", cold ? "elsewhere" : "the same place");
+            mw_set(h, MW_SLOT, 0);
+            CHECK([render(h, 48000, 4, 512) isEqual:kept], "and so is its phrase");
+            mw_destroy(h);
+        }
+        mw_destroy(f);
+
+        /* An empty project keeps its raag. */
+        mw_core *o = mw_create(NULL, NULL);
+        mw_set(o, MW_SCALE, 7), mw_set(o, MW_SA, 9), mw_tune(o);
+        NSData *blank = mw_save(o);
+        mw_destroy(o);
+        o = mw_create(NULL, NULL);
+        mw_load(o, blank), mw_open(o, @[ elsewhere ]);
+        until(20, ^bool { return scanned(o); });
+        CHECK(mw_get(o, MW_SCALE) == 7 && mw_get(o, MW_SA) == 9 && [view(o)[@"slots"][0][@"root"] intValue] == 9, "a raag picked before any samples is used");
+        mw_destroy(o);
 
         /* Closing in the middle of a scan. */
         mw_core *g = mw_create(NULL, NULL);

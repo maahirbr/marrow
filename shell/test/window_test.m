@@ -234,6 +234,7 @@ int main(int argc, char **argv)
             __block bool busy = true;
             CHECK(until(20, ^bool { files = mw_exported(c, &busy); return !busy; }) && files.count == ([id isEqualToString:@"xstems"] ? 3 : 1), "%s: %lu files", id.UTF8String, files.count);
             CHECK(until(2, ^bool { return [js(@"message") containsString:@"drag"]; }), "it says to keep hold");
+            CHECK([files[0] containsString:@" 92bpm "], "at the tempo on screen: %s", [files[0] lastPathComponent].UTF8String);
             CHECK([w settle:files].count == files.count, "the files are copied to their place");
             CHECK([w settle:files].count == 0, "and never over another file");
             js(@"message = ''; 1");

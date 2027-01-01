@@ -26,6 +26,8 @@ typedef struct {
     /* The transport, for the window. */
     _Atomic bool play, host_plays;
     _Atomic double bpm;
+    bool tihai_held;  /* by a note */
+    double tihai_was; /* before it */
     MRRW01Window *window;
     uint32_t w, h;
 } plugin;
@@ -76,7 +78,12 @@ static void press(plugin *p, int key, bool down, uint32_t time, const clap_outpu
     double v = 0;
     if (key < NOTE_KEEP || key >= NOTES_END || (!down && key != NOTE_TIHAI)) return;
     if (key < NOTE_KEEP + 4) v = key - NOTE_KEEP + 1;
-    if (key == NOTE_TIHAI) id = MW_TIHAI, v = down; /* on for as long as it's held */
+    if (key == NOTE_TIHAI) { /* on for as long as it's held, then as it was */
+        if (down == p->tihai_held) return;
+        p->tihai_held = down;
+        if (down) p->tihai_was = mw_get(p->core, MW_TIHAI);
+        id = MW_TIHAI, v = down ? 1 : p->tihai_was;
+    }
     if (key == NOTE_PHRASE) ask(p, WANT_PHRASE);
     if (key == NOTE_SOUNDS) ask(p, WANT_SOUNDS);
     if (mw_get(p->core, id) == v) return;
