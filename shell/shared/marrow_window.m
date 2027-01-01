@@ -3,7 +3,8 @@
  *   b, v, e {id, v}       a param's gesture
  *   do {what, a, b}       mw_do
  *   play {v}, bpm {v}     our own transport
- *   menu {id, x, y}       the scale, root or groove menu, under the word that was pressed
+ *   menu {id, x, y}       the scale, root, groove or bar menu, under the word that was pressed
+ *   patterns {x, y}       the menu of saved patterns
  *   folder                choose samples
  *   x {id, v}             an export was pressed: id is MW_WAV.., v the bars
  *   pal {v}               the palette
@@ -12,6 +13,7 @@
  *   Z {w, h}              the grip was dragged
  * Class names carry a prefix of their own because every plugin in a host shares one Objective-C namespace. */
 #import "marrow_window.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <WebKit/WebKit.h>
 #include "ui_html.h"
 
@@ -184,13 +186,15 @@ static NSString *seen_path(void) { return [mw_home() stringByAppendingPathCompon
         [self param:(char)[t characterAtIndex:0] id:id value:v];
     } else if ([t isEqualToString:@"do"]) {
         const double what = number(m[@"what"]), a = number(m[@"a"]), b = number(m[@"b"]);
-        if (what >= 0 && what < MW_DOS && what != MW_DO_SCALE && what != MW_DO_GROOVE && what != MW_OPEN_KEEP && a >= 0 && a < 64 && b >= 0 && b < (what == MW_EDIT ? 1 << 18 : 4096)) [self act:(int)what a:(uint64_t)a b:(uint64_t)b];
+        if (what >= 0 && what < MW_DOS && what != MW_DO_SCALE && what != MW_DO_GROOVE && what != MW_DO_METER && what != MW_DO_RAW && what != MW_OPEN_KEEP && a >= 0 && a < 64 && b >= 0 && b < (what == MW_EDIT ? 1 << 19 : 4096)) [self act:(int)what a:(uint64_t)a b:(uint64_t)b];
     } else if ([t isEqualToString:@"play"]) {
         _cb.play(_cb.ctx, v > 0.5);
     } else if ([t isEqualToString:@"bpm"]) {
         _cb.tempo(_cb.ctx, fmin(300, fmax(20, v)));
     } else if ([t isEqualToString:@"menu"]) {
         [self menu:id at:NSMakePoint(number(m[@"x"]), number(m[@"y"]))];
+    } else if ([t isEqualToString:@"patterns"]) {
+        [self show:[self patternMenu] at:NSMakePoint(number(m[@"x"]), number(m[@"y"]))];
     } else if ([t isEqualToString:@"folder"]) {
         [self choose:NO];
     } else if ([t isEqualToString:@"x"]) {
@@ -245,9 +249,9 @@ static NSString *seen_path(void) { return [mw_home() stringByAppendingPathCompon
     }
     return menu;
 }
-- (void)menu:(int)id at:(NSPoint)p
+- (void)menu:(int)id at:(NSPoint)p { [self show:[self menuFor:id] at:p]; }
+- (void)show:(NSMenu *)menu at:(NSPoint)p
 {
-    NSMenu *menu = [self menuFor:id];
     if (!_web.isFlipped) p.y = _web.bounds.size.height - p.y;
     [menu popUpMenuPositioningItem:nil atLocation:p inView:_web];
     [self letGo];
@@ -259,6 +263,68 @@ static NSString *seen_path(void) { return [mw_home() stringByAppendingPathCompon
     for (const char *k = "bve"; *k; k++) [self param:*k id:id value:it.tag % 100];
 }
 - (void)loadScale:(id)sender { (void)sender; [self choose:YES]; }
+
+- (NSMenu *)patternMenu
+{
+    NSMenu *menu = [[NSMenu alloc] init];
+    menu.autoenablesItems = NO;
+    [menu addItemWithTitle:@"Save this pattern…" action:@selector(savePattern:) keyEquivalent:@""].target = self;
+    [menu addItem:NSMenuItem.separatorItem];
+    NSArray *files = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:mw_patterns() error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    for (NSString *f in files) {
+        if (![f.pathExtension isEqualToString:MWPattern]) continue;
+        NSMenuItem *it = [menu addItemWithTitle:f.stringByDeletingPathExtension action:@selector(usePattern:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = [mw_patterns() stringByAppendingPathComponent:f];
+    }
+    if (menu.numberOfItems > 2) [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"Open a pattern file…" action:@selector(openPattern:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Show in Finder" action:@selector(showPatterns:) keyEquivalent:@""].target = self;
+    return menu;
+}
+- (void)usePattern:(NSMenuItem *)it { [self use:it.representedObject]; }
+- (void)use:(NSString *)path
+{
+    if (!_core) return;
+    [self editLive];
+    if (mw_use_pattern(_core, path)) _cb.edited(_cb.ctx);
+    else _message = @"that isn't a Marrow pattern";
+}
+static void make_patterns(void) { [NSFileManager.defaultManager createDirectoryAtPath:mw_patterns() withIntermediateDirectories:YES attributes:nil error:nil]; }
+- (void)showPatterns:(id)sender
+{
+    (void)sender;
+    make_patterns();
+    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:mw_patterns()]];
+}
+/* The system's own panels: they ask before one file replaces another, and can reach any folder. */
+- (void)savePattern:(id)sender
+{
+    (void)sender;
+    make_patterns();
+    NSSavePanel *sp = [NSSavePanel savePanel];
+    sp.directoryURL = [NSURL fileURLWithPath:mw_patterns()];
+    sp.allowedContentTypes = @[ [UTType typeWithFilenameExtension:MWPattern] ];
+    sp.nameFieldStringValue = @"My pattern";
+    sp.message = @"Saves the rhythm without the samples";
+    __weak MRRW01Window *me = self;
+    [self ask:sp then:^{ if (me.core && sp.URL) mw_save_pattern(me.core, sp.URL.path); }];
+}
+- (void)openPattern:(id)sender
+{
+    (void)sender;
+    NSOpenPanel *op = [NSOpenPanel openPanel];
+    op.allowedContentTypes = @[ [UTType typeWithFilenameExtension:MWPattern] ];
+    op.message = @"Choose a Marrow pattern";
+    __weak MRRW01Window *me = self;
+    [self ask:op then:^{ if (op.URL) [me use:op.URL.path]; }];
+}
+- (void)ask:(NSSavePanel *)panel then:(void (^)(void))go
+{
+    void (^done)(NSModalResponse) = ^(NSModalResponse r) { if (r == NSModalResponseOK) go(); };
+    if (_web.window) [panel beginSheetModalForWindow:_web.window completionHandler:done];
+    else done([panel runModal]);
+}
 
 - (void)choose:(BOOL)scale
 {

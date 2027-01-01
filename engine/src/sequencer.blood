@@ -9,6 +9,29 @@ namespace marrow
 
 pub const LAYERS: u64 = 24
 pub const STEPS: u64 = 16
+/// The bars there are, in steps. Projects store the steps and knobs the place in this list, so only append.
+pub const BARS: [u64; 6] = [16, 12, 20, 14, 18, 22]
+/// Its place in the list, or the list's length when it isn't there.
+pub fn bar_place(bar: u64) -> u64 {
+    for i in 0..BARS.len() { if BARS[i] == bar { return i } }
+    BARS.len()
+}
+
+/// The longest.
+pub const MOST_STEPS: u64 = 24
+
+/// The step of a 4/4 bar that step `st` of another bar behaves like. This is what gives a bar its beats: 3/4 stops early,
+/// 5/4 begins again, 7/8 is 2+2+3 eighths, 9/8 is 2+2+2+3 and 11/8 is 2+2+3+2+2.
+@budget(max_heap_allocs: 0)
+pub fn like(bar: u64, st: u64) -> u64 {
+    match bar {
+        14 => if st >= 12 { st - 2 } else { st }
+        18 => if st >= 16 { st - 2 } else { st }
+        20 => if st >= 12 { st - 12 } else { st }
+        22 => if st >= 14 { st - 6 } else if st >= 12 { st - 2 } else { st }
+        _ => st
+    }
+}
 /// Bars before the phrase comes round. With the fill on, the last of them leads into the first.
 pub const CYCLE: i64 = 4
 pub const SPREADS: u64 = 5
@@ -86,6 +109,12 @@ pub struct Recipe {
     /// What a random groove is made from: a seed, 0 for none yet, and how weird it is, 0 to 100.
     beat: u64 = 0
     weird: u64 = 50
+    /// How many steps a bar has, one of `BARS`.
+    bar: u64 = 16
+    /// Every sound at its own pitch, moved to no key.
+    raw: bool = false
+    /// From a saved pattern: the steps of each layer in the order they join. An empty list is drawn by chance as usual.
+    rhythms: Vec<Vec<u64>> = []
     /// Which opened keep it goes back to, 0 for none. Only undo asks.
     opened: u64 = 0
 }
@@ -124,16 +153,20 @@ pub struct Hit {
     /// Set by hand for this one: how much louder, and how often it plays in place of `chance`, or -1.
     gain: f32 = 1.0
     odds: f32 = -1.0
+    /// What would move it into the key, when it plays at its own pitch. Only the pad asks.
+    into_key: f32 = 1.0
 }
 
 pub struct Phrase {
     /// Phrases with the same stamp sound the same. 0 is unknown.
     stamp: u64
+    /// Steps in a bar.
+    bar: u64
     hits: Vec<Hit>
     /// Hits of step s are `hits[first[s]..first[s + 1]]`.
     first: Vec<u64>
     /// Played in the last bar of the cycle in place of everything from `fill_from` on. The last stroke is
-    /// Beat one: step 0 of the next cycle, stored here as step 16.
+    /// Beat one: step 0 of the next cycle, stored here as the step after the last.
     fill: Vec<Hit>
     fill_from: u64
     /// The hits of the layer made by blending two others.
@@ -147,7 +180,7 @@ pub struct Phrase {
     /// Swing moves the off-beats too.
     eighths: bool
     /// How late each step is before any swing, in steps.
-    push: [f32; 16]
+    push: [f32; 24]
     /// What is set for each sample, used as its hits start. Not part of the stamp: a new one needs no new sounds.
     trims: [Trim; 25]
     /// The bed: a stereo loop at 48 kHz, `GHOST_FRAMES` long or empty.
@@ -155,7 +188,7 @@ pub struct Phrase {
 }
 
 pub fn Phrase.empty() -> Phrase {
-    Phrase { stamp: 0, hits: [], first: Vec.filled(STEPS + 1, 0), fill: [], fill_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], triplets: false, eighths: false, push: [0.0; 16], trims: [Trim {}; 25], ghost: [] }
+    Phrase { stamp: 0, bar: STEPS, hits: [], first: Vec.filled(STEPS + 1, 0), fill: [], fill_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], triplets: false, eighths: false, push: [0.0; 24], trims: [Trim {}; 25], ghost: [] }
 }
 
 fn below(mut s: u64, n: u64) -> u64 { std.num.min((audio.rng_u01(mut s).to_f64() * n.to_f64()).to_u64(), n - 1) }
@@ -190,6 +223,11 @@ fn Recipe.stamp(r: Recipe, p: Pool) -> u64 {
         // A lost sample leaves its layer out.
         h = std.hash.wymix(h ^ (if k.sample < p.samples.len() { p.samples[k.sample].pcm.len() } else { 0 }), 0x9e3779b97f4a7c15)
     }
+    for x in [r.bar, if r.raw { 1 } else { 0 }] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
+    for list in r.rhythms {
+        h = std.hash.wymix(h ^ (list.len() + 100), 0x9e3779b97f4a7c15)
+        for x in list { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
+    }
     for x in [r.fill, r.scale, r.root, r.groove] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
     if r.groove == RANDOM { for x in [r.beat, r.weird] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } }
     for e in r.edits { if !e.light() { for x in [e.layer, e.step, if e.on { 1 } else { 0 }, if e.sure { 1 } else { 0 }, (e.fx + 1).to_u64(), (e.note + 1).to_u64(), e.len.to_u64()] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } } }
@@ -216,7 +254,8 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
     let some = false
     for x in p.samples { if x.open { some = true } }
     if !some { return r.clone() }
-    let out = Recipe { picks: [], fill: r.fill, scale: r.scale, root: r.root, own: r.own.clone(), edits: r.edits.clone(), groove: r.groove, beat: r.beat, weird: r.weird, opened: r.opened }
+    let out = r.clone()
+    out.picks = []
     if r.picks.is_empty() { out.fill = next_seed(mut s) }
     let taken: Vec<u64> = []
     for k in r.picks { if k.held { taken.push(k.sample) } }
@@ -236,7 +275,11 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
 /// New rhythms, slices and notes in every layer that isn't held. Samples stay, and so do changes by hand to held layers.
 pub fn Recipe.new_phrase(r: Recipe, seed: u64) -> Recipe {
     let s = seed
-    let out = Recipe { picks: [], fill: next_seed(mut s), scale: r.scale, root: r.root, own: r.own.clone(), groove: r.groove, beat: r.beat, weird: r.weird, opened: r.opened }
+    let out = r.clone()
+    out.picks = []
+    out.edits = []
+    out.fill = next_seed(mut s)
+    for i in 0..out.rhythms.len() { if i < r.picks.len() && !r.picks[i].held { out.rhythms[i] = [] } }
     for k in r.picks {
         out.picks.push(if k.held { k } else { Pick { rhythm: next_seed(mut s), colour: next_seed(mut s), takes: true, ..k } })
     }
@@ -247,7 +290,7 @@ pub fn Recipe.new_phrase(r: Recipe, seed: u64) -> Recipe {
 // ---- Rhythm ----
 
 /// Steps in the order they join as Density rises.
-fn rhythm(family: Family, layer: u64, seed: u64) -> Vec<u64> {
+fn rhythm(family: Family, layer: u64, seed: u64, bar: u64) -> Vec<u64> {
     let s = seed
     let most: u64 = match family { .Low => 6, .Percussive => 10, .Tonal => 7, .Texture => 3 }
     let out: Vec<u64> = []
@@ -259,28 +302,28 @@ fn rhythm(family: Family, layer: u64, seed: u64) -> Vec<u64> {
         let k = 3 + below(mut s, 6)
         let turn = if family is .Low { 0 } else { below(mut s, 4) }
         let spots: Vec<u64> = []
-        for i in 0..k { spots.push((i * STEPS / k + turn) % STEPS) }
+        for i in 0..k { spots.push((i * bar / k + turn) % bar) }
         while !spots.is_empty() { add_step(mut out, take(mut spots, below(mut s, spots.len()))) }
     } else if style == 1 {
         // Bunched: a run of neighbours, answered half a bar later.
         let start = below(mut s, 4) * 2
         let run = 2 + below(mut s, 3)
-        for i in 0..run { add_step(mut out, (start + i) % STEPS) }
-        for i in 0..run { if unit(mut s) < 0.6 { add_step(mut out, (start + 8 + i) % STEPS) } }
+        for i in 0..run { add_step(mut out, (start + i) % bar) }
+        for i in 0..run { if unit(mut s) < 0.6 { add_step(mut out, (start + bar / 2 + i) % bar) } }
     }
     // Scattered, and whatever the other two leave room for: each step has a pull that suits the family.
     while out.len() < most {
         let total: f64 = 0.0
-        for i in 0..STEPS { if !out.contains(i) { total += pull(family, i) } }
+        for i in 0..bar { if !out.contains(i) { total += pull(family, like(bar, i)) } }
         let left = unit(mut s).to_f64() * total
-        let pick = STEPS
-        for i in 0..STEPS {
+        let pick = bar
+        for i in 0..bar {
             if out.contains(i) { continue }
             pick = i
-            left -= pull(family, i)
+            left -= pull(family, like(bar, i))
             if left < 0.0 { break }
         }
-        if pick == STEPS { break }
+        if pick == bar { break }
         out.push(pick)
     }
     while out.len() > most { out.pop() ?? 0 }
@@ -411,17 +454,26 @@ fn pick_fx(f: Family, mut s: u64) -> Fx {
 }
 
 /// The Break setting that silences a step. The silence grows from `from` as the knob turns.
-fn gap_of(st: u64, from: u64) -> f32 {
-    let into = (st + STEPS - from) % STEPS
+fn gap_of(st: u64, from: u64, bar: u64) -> f32 {
+    let into = (st + bar - from) % bar
     if into < 8 { (into.to_f32() + 0.5) / 8.0 } else { 2.0 }
+}
+
+/// The steps of one layer before any change by hand, in the order they join. `jobs` are the recipe's `parts`.
+fn Recipe.steps(r: Recipe, beat: Beat, jobs: Vec<Part>, family: Family, l: u64) -> Vec<u64> {
+    if l < r.rhythms.len() && !r.rhythms[l].is_empty() { return r.rhythms[l].clone() }
+    if r.groove == 0 { rhythm(family, l, r.picks[l].rhythm, r.bar) } else { beat.rhythm(jobs[l], family, l, r.picks[l].rhythm) }
 }
 
 /// Runs on the worker. Layers whose sample is missing are left out. `Studio.dress` adds the chimera and ghost.
 pub fn build(r: Recipe, p: Pool) -> Phrase {
     let out = Phrase.empty()
     out.stamp = r.stamp(p)
-    let beat = Beat.of(r.groove, r.beat, r.weird)
-    out.triplets = r.groove == TRIPLETS
+    let beat = Beat.of(r.groove, r.beat, r.weird, r.bar)
+    out.bar = r.bar
+    out.first = Vec.filled(r.bar + 1, 0)
+    out.fill_from = r.bar
+    out.triplets = in_threes(r.groove, r.bar)
     out.eighths = swings_eighths(r.groove)
     out.push = beat.push
     out.trims = r.trims()
@@ -444,10 +496,10 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
         let mine = choose(p, k.sample, if family is .Texture { 2 } else { 4 }, scale, r.root, mut s, mut out.pcm)
         if mine.is_empty() { continue }
         let (pan_l, pan_r) = audio.equal_power_pan(if family is .Low { 0.0 } else { 1.2 * (unit(mut s) - 0.5) })
-        let steps = if r.groove == 0 { rhythm(family, l, k.rhythm) } else { beat.rhythm(jobs[l], family, l, k.rhythm) }
+        let steps = r.steps(beat, jobs, family, l)
         let drawn = steps.len()
         // A changed effect or note needs a hit to change, which another groove may not have here. Old projects count on more.
-        for e in r.edits { if e.layer == l && e.on && !e.light() && (e.sure || r.groove == 0) && e.step < STEPS && on_grid(r.groove, e.step) { add_step(mut steps, e.step) } }
+        for e in r.edits { if e.layer == l && e.on && !e.light() && (e.sure || r.groove == 0) && e.step < r.bar && on_grid(r.groove, r.bar, e.step) { add_step(mut steps, e.step) } }
         // Layers join one after another, then each one fills in.
         let joins = l.to_f32() / LAYERS.to_f32() * 0.9
         let first = true
@@ -469,7 +521,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
             let which = if i < drawn { below(mut s, mine.len()) } else { below(mut extra, mine.len()) }
             let (c, tuned, slice) = mine[which]
             let d = if i < drawn { next_seed(mut s) } else { extra }
-            let accent: f32 = if st % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut d) }
+            let accent: f32 = if like(r.bar, st) % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut d) }
             let g = level(family) * accent
             let (short, long) = lengths(family)
             let stretch = 0.7 + 0.6 * unit(mut d)
@@ -485,13 +537,14 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
                 family
                 at: c.at
                 frames: c.frames
-                ratios: ratios(tuned, scale, r.root, role, reach, pin)
+                ratios: if r.raw && pin < 0 { [1.0; 5] } else { ratios(tuned, scale, r.root, role, reach, pin) }
+                into_key: if r.raw && pin < 0 { ratios(tuned, scale, r.root, role, reach, pin)[0] } else { 1.0 }
                 left: g * pan_l
                 right: g * pan_r
                 density: if anchor { 0.0 } else { joins + (1.0 - joins) * (i.to_f32() + 0.8 * unit(mut d)) / std.num.max(drawn, i + 1).to_f32() }
-                gap: if anchor { 2.0 } else { gap_of(st, gap_at) }
+                gap: if anchor { 2.0 } else { gap_of(st, gap_at, r.bar) }
                 chance: if anchor { 1.0 } else { 0.6 + 0.4 * unit(mut d) }
-                late: if st % 4 == 0 { 0.1 * unit(mut d) } else { 0.4 * unit(mut d) }
+                late: if like(r.bar, st) % 4 == 0 { 0.1 * unit(mut d) } else { 0.4 * unit(mut d) }
                 short: short * stretch
                 long: long * stretch
                 fade: match family { .Tonal => 0.02, .Texture => 0.06, _ => 0.004 }
@@ -537,11 +590,11 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
             first = false
         }
     }
-    for st in 0..STEPS {
+    for st in 0..r.bar {
         out.first[st] = out.hits.len()
         for h in all { if h.step == st { out.hits.push(h) } }
     }
-    out.first[STEPS] = out.hits.len()
+    out.first[r.bar] = out.hits.len()
     out.seed = r.fill
     add_fill(mut out, r, p, scale, tonic, voices)
     out.touch(r)
@@ -561,12 +614,20 @@ fn figure(n: u64) -> ([u64; 3], u64, u64) {
     }
 }
 
+/// Steps from its first stroke to its last, said three times.
+fn reach_of(n: u64) -> u64 {
+    let (strokes, count, apart) = figure(n)
+    2 * apart + strokes[count - 1]
+}
+
 fn add_fill(mut out: Phrase, r: Recipe, p: Pool, scale: Scale, tonic: f64, voices: [(Hit, Tuned)]) {
     let s = r.fill
     let pick = below(mut s, 4)
-    // Counted in triplets where there are only twelve to a bar. The third figure is too long for that.
-    let (strokes, count, apart) = figure(if out.triplets && pick == 2 { 0 } else { pick })
-    let bar: u64 = if out.triplets { 12 } else { STEPS }
+    // Counted in triplets where there are only three to a beat. A short bar has no room for the long figures.
+    let bar: u64 = if out.triplets { r.bar / 4 * 3 } else { r.bar }
+    let which = pick
+    for other in [0u64, 1] { if reach_of(which) >= bar { which = other } }
+    let (strokes, count, apart) = figure(which)
     let from = bar - 2 * apart - strokes[count - 1]
     out.fill_from = if out.triplets { from / 3 * 4 + from % 3 } else { from }
     // One drum and one note say it together, with a low sound under the last stroke.
@@ -577,7 +638,7 @@ fn add_fill(mut out: Phrase, r: Recipe, p: Pool, scale: Scale, tonic: f64, voice
         let (v, tuned) = voices[i]
         let role = p.samples[r.picks[v.layer.to_u64()].sample].role
         let hz = v.hz.to_f64()
-        let tune = role.tunes() && hz > 0.0 && !tuned.whole
+        let tune = !r.raw && role.tunes() && hz > 0.0 && !tuned.whole
         for rep in 0..3u64 {
             for k in 0..count {
                 let last = rep == 2 && k == count - 1
@@ -604,6 +665,7 @@ fn add_fill(mut out: Phrase, r: Recipe, p: Pool, scale: Scale, tonic: f64, voice
                 }
                 // A chord stays where it agrees best.
                 if tuned.whole { h.ratios = [v.ratios[0]; 5] }
+                if r.raw { h.ratios = [1.0; 5] }
                 if !last { h.long = std.num.min(h.long, 1.5) }
                 out.fill.push(h)
             }
@@ -653,7 +715,7 @@ pub fn Studio.dress(st: Studio, mut ph: Phrase, r: Recipe) {
     st.add_chimera(mut ph, layers, r, scale, tonic, mut s)
     // The bed comes from the first four sounds that hold a note.
     let held: Vec<Vec<f32>> = []
-    for h in layers { if held.len() < 4 && h.hz > 0.0 && h.family is .Tonal | .Texture { held.push(as_heard(ph, h, 1.0, HEARD)) } }
+    for h in layers { if held.len() < 4 && h.hz > 0.0 && h.family is .Tonal | .Texture { held.push(as_heard(ph, h, h.into_key.to_f64(), HEARD)) } }
     ph.ghost = st.ghost(held, scale, tonic, next_seed(mut s))
 }
 
@@ -696,11 +758,11 @@ fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, s
     let q = r.fill + 1
     let gap_at = 6 + 2 * below(mut q, 4)
     let beat = next_seed(mut s)
-    let steps = if r.groove == TRIPLETS { Beat.of(r.groove, 0, 0).rhythm(.Other, .Tonal, CHIMERA.to_u64(), beat) } else { rhythm(.Tonal, CHIMERA.to_u64(), beat) }
+    let steps = if ph.triplets { Beat.of(r.groove, 0, 0, r.bar).rhythm(.Other, .Tonal, CHIMERA.to_u64(), beat) } else { rhythm(.Tonal, CHIMERA.to_u64(), beat, r.bar) }
     for i in 0..steps.len() {
         let at = steps[i]
         let c = made[below(mut s, made.len())]
-        let g: f32 = 0.38 * (if at % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut s) })
+        let g: f32 = 0.38 * (if like(r.bar, at) % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut s) })
         let speeds = moves[below(mut s, moves.len())]
         for v in mut speeds { v = v / b.ratios[0] }
         ph.chimera.push(Hit {
@@ -708,7 +770,7 @@ fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, s
             ratios: speeds
             left: g * pan_l, right: g * pan_r
             density: 0.05 + 0.85 * i.to_f32() / steps.len().to_f32()
-            gap: gap_of(at, gap_at)
+            gap: gap_of(at, gap_at, r.bar)
             chance: 0.7 + 0.3 * unit(mut s)
             late: 0.3 * unit(mut s)
             short: 1.0, long: 10.0, fade: 0.02, fx: .None, hz: hz_b.to_f32(), comb_hz: 440.0
@@ -780,6 +842,7 @@ pub fn Session.set_groove(mut s: Session, groove: u64) -> bool {
     if groove >= GROOVES || groove == s.now.groove { return false }
     let r = s.now.clone()
     r.groove = groove
+    r.rhythms = []
     if groove == RANDOM && r.beat == 0 { r.beat = r.fill | 1 }
     s.change(r)
     true
@@ -789,12 +852,13 @@ pub fn Session.set_groove(mut s: Session, groove: u64) -> bool {
 pub fn Session.roll(mut s: Session, seed: u64) -> bool {
     if s.now.groove != RANDOM { return false }
     let r = s.now.clone()
-    let was = Beat.of(RANDOM, r.beat, r.weird)
+    r.rhythms = []
+    let was = Beat.of(RANDOM, r.beat, r.weird, r.bar)
     let dice = seed
     // A press that changes nothing would seem broken.
     for _ in 0..16u64 {
         r.beat = next_seed(mut dice) | 1
-        if Beat.of(RANDOM, r.beat, r.weird) != was { break }
+        if Beat.of(RANDOM, r.beat, r.weird, r.bar) != was { break }
     }
     s.change(r)
     true
@@ -805,7 +869,27 @@ pub fn Session.set_weird(mut s: Session, v: u64, more: bool) -> bool {
     if s.now.groove != RANDOM || v > 100 || v == s.now.weird { return false }
     let r = s.now.clone()
     r.weird = v
+    r.rhythms = []
     if more { s.now = r } else { s.change(r) }
+    true
+}
+
+/// Another bar, by its place in `BARS`. Changes by hand past its end wait until there is room for them again.
+pub fn Session.set_bar(mut s: Session, i: u64) -> bool {
+    if i >= BARS.len() || BARS[i] == s.now.bar { return false }
+    let r = s.now.clone()
+    r.bar = BARS[i]
+    r.rhythms = []
+    s.change(r)
+    true
+}
+
+/// Every sound at its own pitch, or in key.
+pub fn Session.set_raw(mut s: Session, on: bool) -> bool {
+    if on == s.now.raw { return false }
+    let r = s.now.clone()
+    r.raw = on
+    s.change(r)
     true
 }
 
@@ -884,7 +968,7 @@ pub fn Session.open_keep(mut s: Session, slot: u64) -> bool {
 /// steps, 0 for the one it had, 5 a volume of `v` - 64 decibels, 6 a chance of `v` per cent, 127 for the one it had.
 /// `more` goes on with the change before it, so a stroke over ten steps is one step for undo.
 pub fn Session.edit(mut s: Session, layer: u64, step: u64, op: u64, v: u64, more: bool) -> bool {
-    if layer >= s.now.picks.len() || step >= STEPS || op > 6 || (op == 2 && v > 7) || (op == 3 && v >= 1024) || (op == 4 && v > 32) || (op == 5 && (v < 28 || v > 76)) || (op == 6 && v > 100 && v != 127) { return false }
+    if layer >= s.now.picks.len() || step >= s.now.bar || op > 6 || (op == 2 && v > 7) || (op == 3 && v >= 1024) || (op == 4 && v > 32) || (op == 5 && (v < 28 || v > 76)) || (op == 6 && v > 100 && v != 127) { return false }
     let r = s.now.clone()
     let e = Edit { layer, step, on: op != 0, sure: op == 1, fx: -1, note: -1 }
     let rest: Vec<Edit> = []
@@ -945,6 +1029,8 @@ pub fn Session.clear(mut s: Session) {
     r.groove = s.now.groove
     r.beat = s.now.beat
     r.weird = s.now.weird
+    r.bar = s.now.bar
+    r.raw = s.now.raw
     r.opened = s.now.opened
     s.change(r)
     s.let_go()
@@ -1150,13 +1236,27 @@ pub fn Session.restore(mut s: Session, text: str) -> bool {
 /// What the first version's scale numbers mean now: the nearest scale.
 const OLD_SCALES: [u64; 20] = [0, 1, 4, 14, 15, 1, 2, 2, 10, 0, 5, 5, 3, 2, 11, 4, 12, 14, 18, 19]
 
+fn Edit.fits(e: Edit) -> bool { e.layer < LAYERS && e.step < MOST_STEPS && e.fx >= -1 && e.fx <= 7 && e.note >= -1 && e.note <= 1024 && e.len >= 0 && e.len <= 32 && e.vol >= -36 && e.vol <= 12 && e.odds >= -1 && e.odds <= 100 }
+
+/// No more layers than there are, and no step twice or past the bar.
+fn rhythms_fit(rhythms: Vec<Vec<u64>>, bar: u64) -> bool {
+    if rhythms.len() > LAYERS { return false }
+    for list in rhythms {
+        for i in 0..list.len() {
+            if list[i] >= bar { return false }
+            for k in 0..i { if list[k] == list[i] { return false } }
+        }
+    }
+    true
+}
+
 fn usable(r: Recipe, files: u64) -> bool {
-    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 || r.groove >= GROOVES || r.weird > 100 { return false }
+    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 || r.groove >= GROOVES || r.weird > 100 || bar_place(r.bar) == BARS.len() || !rhythms_fit(r.rhythms, r.bar) { return false }
     for k in r.picks {
         if k.sample >= files || k.mix > SOLO { return false }
         for (v, range) in [(k.level, TRIM_RANGE[0]), (k.shift, TRIM_RANGE[1]), (k.pan, TRIM_RANGE[2]), (k.size, TRIM_RANGE[3])] { if v < range.0 || v > range.1 { return false } }
     }
-    for e in r.edits { if e.layer >= LAYERS || e.step >= STEPS || e.fx < -1 || e.fx > 7 || e.note < -1 || e.note > 1024 || e.len < 0 || e.len > 32 || e.vol < -36 || e.vol > 12 || e.odds < -1 || e.odds > 100 { return false } }
+    for e in r.edits { if !e.fits() { return false } }
     if r.own is .Some(t) { t.sound() } else { true }
 }
 
@@ -1188,4 +1288,75 @@ pub fn Session.mend(mut s: Session) -> bool {
 pub fn Session.settle(mut s: Session) {
     let .Some(x) = (try s.saved.pop()).ok() else { return }
     s.keep(x.0)
+}
+
+// ---- Patterns ----
+
+/// A rhythm without its samples, to put on others.
+@derive(std.Json)
+struct Pattern {
+    groove: u64
+    beat: u64
+    weird: u64
+    bar: u64
+    /// Each layer's steps, in the order they join.
+    steps: Vec<Vec<u64>>
+    /// The layers that play the groove's kick, snare and hat. `LAYERS` is none.
+    leads: Vec<u64>
+    edits: Vec<Edit>
+}
+
+fn leads(jobs: Vec<Part>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in [Part.Kick, Part.Snare, Part.Hat] { out.push(jobs.find_index({ x => x == part }) ?? LAYERS) }
+    out
+}
+
+/// The rhythm of the live phrase (0) or a keep (1 to 4) as text, "" when there is none.
+pub fn Session.pattern(s: Session, slot: u64) -> str {
+    let r = s.now.clone()
+    if slot > 4 { return "" }
+    // An empty keep plays the live phrase.
+    if slot > 0 && s.keeps[slot - 1] is .Some(k) { r = k.recipe.clone() }
+    if r.picks.is_empty() { return "" }
+    let beat = Beat.of(r.groove, r.beat, r.weird, r.bar)
+    let jobs = parts(r, s.pool)
+    let out = Pattern { groove: r.groove, beat: r.beat, weird: r.weird, bar: r.bar, steps: [], leads: leads(jobs), edits: [] }
+    for l in 0..r.picks.len() {
+        let at = r.picks[l].sample
+        out.steps.push(if at < s.pool.samples.len() { r.steps(beat, jobs, s.pool.samples[at].role.family(), l) } else { [] })
+    }
+    // A note belongs to the sample it was set for, the rest to the rhythm.
+    for e in r.edits {
+        let x = Edit { note: -1, ..e }
+        if !x.plain() || x.light() { out.edits.push(x) }
+    }
+    std.json.encode(out)
+}
+
+/// Puts a saved rhythm on the live phrase's samples. Its kick, snare and hat go to the layers that have those here.
+pub fn Session.use_pattern(mut s: Session, text: str) -> bool {
+    let .Some(x) = (try std.json.decode<Pattern>(text)).ok() else { return false }
+    if s.now.picks.is_empty() || x.groove >= GROOVES || x.weird > 100 || bar_place(x.bar) == BARS.len() || !rhythms_fit(x.steps, x.bar) || x.leads.len() != 3 || x.edits.len() > LAYERS * MOST_STEPS { return false }
+    for e in x.edits { if !e.fits() { return false } }
+    let r = s.now.clone()
+    r.groove = x.groove
+    r.beat = x.beat
+    r.weird = x.weird
+    r.bar = x.bar
+    let to: Vec<u64> = []
+    for l in 0..LAYERS { to.push(l) }
+    let here = leads(parts(r, s.pool))
+    for k in 0..3u64 {
+        if x.leads[k] >= LAYERS || here[k] >= LAYERS { continue }
+        let other = to.find_index({ l => l == here[k] }) ?? 0
+        to[other] = to[x.leads[k]]
+        to[x.leads[k]] = here[k]
+    }
+    r.rhythms = Vec.filled(LAYERS, [])
+    for l in 0..x.steps.len() { r.rhythms[to[l]] = x.steps[l].clone() }
+    r.edits = []
+    for e in x.edits { r.edits.push(Edit { layer: to[e.layer], note: -1, ..e }) }
+    s.change(r)
+    true
 }

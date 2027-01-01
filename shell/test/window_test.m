@@ -2,6 +2,7 @@
  * outside the screen, so nothing is seen. With a path as argument it also writes a picture of itself there. */
 #import "marrow_window.h"
 #import "sounds.h"
+#include <sys/stat.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 
@@ -25,6 +26,7 @@ static mw_transport on_transport(void *c) { (void)c; return (mw_transport){.app 
 - (NSMenu *)menuFor:(int)id;
 - (NSArray<NSURL *> *)settle:(NSArray<NSString *> *)paths;
 - (void)open:(NSArray<NSString *> *)paths;
+- (NSMenu *)patternMenu;
 @end
 
 /* What reaches the host's view when the page doesn't want a key. */
@@ -393,6 +395,71 @@ int main(int argc, char **argv)
         click(@"undo"), click(@"undo");
         mw_wait(c, 5);
         CHECK(mw_get(c, MW_GROOVE) == 0, "and back to free");
+
+        /* Another bar: the grid, the notes and a click on the last step follow it. */
+        spin(0.1);
+        for (int i = 1; i < 6; i++) {
+            NSMenu *bars = [w menuFor:MW_METER];
+            CHECK(bars.numberOfItems == 6, "6 bars");
+            [bars performActionForItemAtIndex:i];
+            mw_wait(c, 5);
+            spin(0.1);
+            const int n = (int[]){16, 12, 20, 14, 18, 22}[i];
+            NSString *last = [NSString stringWithFormat:@"cell5_%d", n - 1], *past = [NSString stringWithFormat:@"cell5_%d", n];
+            CHECK(at(last).x > 0 && at(past).x < 0 && [js(@"stepX(phrase(), phrase().like.length - 1) + STEP_W <= LOOM_R + STEP_W") boolValue], "%d steps in the grid", n);
+            bool (^there)(void) = ^bool { for (NSArray *h in slots(c)[0][@"layers"][5][@"hits"]) if ([h[0] intValue] == n - 1) return true; return false; };
+            const bool was = there();
+            click(last);
+            mw_wait(c, 5);
+            CHECK(there() != was, "the last of %d steps can be set", n);
+            click(@"undo"), click(@"undo");
+            mw_wait(c, 5);
+            spin(0.1);
+        }
+        CHECK(mw_get(c, MW_METER) == 0 && at(@"cell5_15").x > 0, "undo brings 4/4 back");
+
+        /* No pitch. */
+        click(@"raw");
+        mw_wait(c, 5);
+        spin(0.1);
+        CHECK([slots(c)[0][@"raw"] boolValue] && mw_get(c, MW_RAW) == 1, "no pitch is a switch");
+        click(@"raw");
+        mw_wait(c, 5);
+        spin(0.1);
+        CHECK(![slots(c)[0][@"raw"] boolValue] && mw_get(c, MW_RAW) == 0, "and back in key");
+        click(@"undo"), click(@"undo");
+
+        /* A pattern goes into a file and comes back from the menu, with its swing. */
+        CHECK(at(@"patterns").x > 0 && [w patternMenu].numberOfItems == 4, "no patterns yet");
+        [[w menuFor:MW_GROOVE] performActionForItemAtIndex:7];
+        [[w menuFor:MW_METER] performActionForItemAtIndex:3];
+        mw_set(c, MW_SWING, 0.3);
+        [NSFileManager.defaultManager createDirectoryAtPath:mw_patterns() withIntermediateDirectories:YES attributes:nil error:nil];
+        mw_save_pattern(c, [mw_patterns() stringByAppendingPathComponent:@"seven \"é\".marrowpattern"]);
+        CHECK(mw_wait(c, 5), "the worker is free again after a save");
+        CHECK(until(5, ^bool { return [w patternMenu].numberOfItems == 6; }) && [[[w patternMenu] itemAtIndex:2].title.precomposedStringWithCanonicalMapping isEqualToString:@"seven \"é\""], "it is in the menu by its name");
+        mw_set(c, MW_SWING, 0);
+        click(@"undo"), click(@"undo");
+        mw_wait(c, 5);
+        CHECK(mw_get(c, MW_METER) == 0 && mw_get(c, MW_GROOVE) == 0, "gone from the phrase");
+        [[w patternMenu] performActionForItemAtIndex:2];
+        mw_wait(c, 5);
+        CHECK(mw_get(c, MW_METER) == 3 && mw_get(c, MW_GROOVE) == 7 && fabs(mw_get(c, MW_SWING) - 0.3) < 0.002, "and back with its bar, groove and swing");
+        NSString *bad = [mw_patterns() stringByAppendingPathComponent:@"bad.marrowpattern"];
+        for (NSString *text in @[ @"", @"[1]", @"{\"marrow\":\"pattern\"}", @"{\"marrow\":\"pattern\",\"swing\":0.9,\"rhythm\":{\"bar\":3}}", @"{\"marrow\":\"pattern\",\"rhythm\":{\"bar\":-1e999}}" ]) {
+            [text writeToFile:bad atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            mw_use_pattern(c, bad);
+        }
+        [NSFileManager.defaultManager removeItemAtPath:bad error:nil];
+        mkfifo(bad.fileSystemRepresentation, 0600);
+        CHECK(!mw_use_pattern(c, bad), "a pipe is no pattern");
+        unlink(bad.fileSystemRepresentation);
+        CHECK(mw_wait(c, 5) && mw_get(c, MW_METER) == 3 && fabs(mw_get(c, MW_SWING) - 0.3) < 0.002 && !mw_now(c).failed, "damaged patterns change nothing");
+        mw_set(c, MW_SWING, 0);
+        spin(0.1);
+        click(@"undo");
+        mw_wait(c, 5);
+        CHECK(mw_get(c, MW_METER) == 0 && mw_get(c, MW_GROOVE) == 0, "putting one on is one undo step");
         spin(0.1);
         click(@"undo");
         mw_wait(c, 5);
@@ -525,10 +592,17 @@ int main(int argc, char **argv)
         CHECK(g_edits > 5, "the host hears of every change");
         [g_web setFrameSize:size];
         spin(0.3);
-        /* One picture as it is, and one with help on. */
-        for (int k = 0; k < 2 && argc > 1; k++) {
-            NSString *to = k ? [@(argv[1]).stringByDeletingPathExtension stringByAppendingString:@"-help.png"] : @(argv[1]);
-            js(k ? @"help = true; hot = 'knob4'; render(); 1" : @"all = false; sel = 1; S.p[SWING] = 0.6; render(); 1");
+        /* One picture as it is, one with help on, and one of the fullest top line and grid. */
+        for (int k = 0; k < 3 && argc > 1; k++) {
+            if (k == 2) {
+                mw_set(c, MW_SCALE, 14), mw_set(c, MW_RAW, 1), mw_tune(c);
+                [[w menuFor:MW_GROOVE] performActionForItemAtIndex:8];
+                [[w menuFor:MW_METER] performActionForItemAtIndex:5];
+                mw_wait(c, 5);
+                spin(0.2);
+            }
+            NSString *to = [@(argv[1]).stringByDeletingPathExtension stringByAppendingString:(NSString *[]){ @".png", @"-help.png", @"-bars.png" }[k]];
+            js(k == 2 ? @"help = false; render(); 1" : k ? @"help = true; hot = 'knob4'; render(); 1" : @"all = false; sel = 1; S.p[SWING] = 0.6; render(); 1");
             __block bool done = false;
             [g_web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *i, NSError *e) {
                 (void)e;

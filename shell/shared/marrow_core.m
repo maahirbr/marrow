@@ -21,18 +21,20 @@ const mw_param MW_TABLE[MW_PARAMS] = {
     [MW_ROOT] = {"root", "Key", 11, 2, true},
     [MW_SWING] = {"swing", "Swing", 1, 0, false},
     [MW_GROOVE] = {"groove", "Groove", 8, 0, true},
+    [MW_METER] = {"meter", "Time Signature", 5, 0, true},
+    [MW_RAW] = {"raw", "Original Pitch", 1, 0, true},
 };
 /* The knobs a keep remembers. */
 static const int KEPT[] = {MW_DENSITY, MW_BREAK, MW_SIZE, MW_PITCH, MW_MORPH, MW_DRIFT, MW_GHOST_LEVEL, MW_GHOST, MW_FILL, MW_SWING};
 enum { KNOBS = sizeof KEPT / sizeof *KEPT };
 typedef struct { _Atomic double v[KNOBS]; _Atomic bool set; } knob_set;
 enum { OWN_SCALE = 19, SCALES = 19, FIRST_LOOK = 48, LONG_LOOK = 2000 };
-NSString *const MWFolder = @"folder";
+NSString *const MWFolder = @"folder", *const MWPattern = @"marrowpattern";
 /* What the first version's projects call a knob that has another name now. */
 static NSString *old_key(int id) { return id == MW_FILL ? @"tihai" : id == MW_ROOT ? @"sa" : nil; }
 
 /* Jobs above marrow_do's. */
-enum { JOB_OPEN = 100, JOB_SCAN, JOB_LOAD, JOB_EXPORT };
+enum { JOB_OPEN = 100, JOB_SCAN, JOB_LOAD, JOB_EXPORT, JOB_SAVE_PATTERN, JOB_USE_PATTERN };
 @interface MRRW01Job : NSObject
 @property (nonatomic) int what;
 @property (nonatomic) uint64_t a, b;
@@ -134,7 +136,7 @@ static void push(mw_core *c, int what, uint64_t a, uint64_t b, id thing)
     j.what = what, j.a = a, j.b = b, j.thing = thing;
     pthread_mutex_lock(&c->lock);
     [(__bridge NSMutableArray *)c->jobs addObject:j];
-    if (what != JOB_SCAN && what != JOB_EXPORT) c->unheard++;
+    if (what != JOB_SCAN && what != JOB_EXPORT && what != JOB_SAVE_PATTERN) c->unheard++;
     pthread_cond_signal(&c->wake);
     pthread_mutex_unlock(&c->lock);
 }
@@ -211,11 +213,13 @@ static void rebuild(mw_core *c)
 static void follow_scale(mw_core *c)
 {
     const uint32_t at = marrow_scale(c->s);
-    const int ids[] = {MW_SCALE, MW_ROOT, MW_GROOVE}, now[] = {(int)(at / 16 % 64), (int)(at % 16), (int)(at / 1024)};
+    const int ids[] = {MW_SCALE, MW_ROOT, MW_GROOVE, MW_METER, MW_RAW},
+              now[] = {(int)(at >> 4 & 63), (int)(at & 15), (int)(at >> 10 & 63), (int)(at >> 16 & 15), (int)(at >> 20 & 1)};
+    enum { N = sizeof ids / sizeof *ids };
     bool moved = false;
-    for (int i = 0; i < 3; i++) moved |= (int)mw_get(c, ids[i]) != now[i];
+    for (int i = 0; i < N; i++) moved |= (int)mw_get(c, ids[i]) != now[i];
     if (!moved) return;
-    for (int i = 0; i < 3; i++) mw_set(c, ids[i], now[i]);
+    for (int i = 0; i < N; i++) mw_set(c, ids[i], now[i]);
     if (c->changed) c->changed(c->ctx);
 }
 
@@ -254,6 +258,18 @@ static NSArray *live_knobs(mw_core *c)
     NSMutableArray *out = [NSMutableArray array];
     for (int i = 0; i < KNOBS; i++) [out addObject:@(away ? atomic_load(&c->kept[0].v[i]) : mw_get(c, KEPT[i]))];
     return out;
+}
+
+/* Swing comes with a pattern, and goes to the live phrase wherever the knobs are now. */
+static void live_swing(mw_core *c, double v)
+{
+    enum { AT = KNOBS - 1 }; /* the last of KEPT */
+    knobs_mine(c);
+    const bool away = atomic_load(&c->using) != 0;
+    if (away) atomic_store(&c->kept[0].v[AT], v);
+    else mw_set(c, KEPT[AT], v);
+    knobs_free(c);
+    if (!away && c->changed) c->changed(c->ctx);
 }
 
 /* An undo or a redo went past the opening of a keep: the live knobs are put away, and the ones from then come back. */
@@ -407,6 +423,16 @@ static void stop_scan(mw_core *c)
     atomic_store(&c->scanned, 0);
 }
 
+static void job_save_pattern(mw_core *c, int slot, NSString *path, double swing)
+{
+    NSMutableData *d = [NSMutableData dataWithLength:1 << 16];
+    const uint64_t n = marrow_pattern(c->s, (uint32_t)slot, d.mutableBytes, d.length);
+    NSDictionary *rhythm = n && n <= d.length ? [NSJSONSerialization JSONObjectWithData:[d subdataWithRange:NSMakeRange(0, n)] options:0 error:nil] : nil;
+    NSData *file = rhythm ? [NSJSONSerialization dataWithJSONObject:@{@"marrow" : @"pattern", @"version" : @1, @"swing" : @(swing), @"rhythm" : rhythm} options:NSJSONWritingSortedKeys error:nil] : nil;
+    const bool ok = [file writeToFile:path atomically:YES];
+    say(c, ok ? [NSString stringWithFormat:@"Saved %@", path.lastPathComponent.stringByDeletingPathExtension] : @"the pattern couldn't be saved");
+}
+
 static void job_load(mw_core *c, NSData *session)
 {
     if (!marrow_restore(c->s, BYTES(session))) {
@@ -475,6 +501,8 @@ static void *work(void *arg)
         c->s = marrow_new(BYTES(utf8(cache_path())));
         marrow_do(c->s, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_ROOT)); /* they always agree */
         marrow_do(c->s, MW_DO_GROOVE, (uint64_t)mw_get(c, MW_GROOVE), 0);
+        marrow_do(c->s, MW_DO_METER, (uint64_t)mw_get(c, MW_METER), 0);
+        marrow_do(c->s, MW_DO_RAW, (uint64_t)mw_get(c, MW_RAW), 0);
         show(c);
     }
     int done = 0; /* jobs taken whose result can't be heard yet */
@@ -510,6 +538,8 @@ static void *work(void *arg)
             const int what = j.what;
             if (what == JOB_SCAN) {
                 job_scan(c, j.a);
+            } else if (what == JOB_SAVE_PATTERN) {
+                job_save_pattern(c, (int)j.a, j.thing, (double)j.b / 1000);
             } else if (what == JOB_EXPORT) {
                 if (c->stale) rebuild(c);
                 job_export(c, (int)j.a, (int)j.b, [j.thing doubleValue]);
@@ -520,6 +550,14 @@ static void *work(void *arg)
                 if (what == MW_CLEAR) c->cut = atomic_load(&c->to_scan) > 0, stop_scan(c);
                 if (what == JOB_OPEN) job_open(c, j.thing, j.a != 0);
                 else if (what == JOB_LOAD) job_load(c, j.thing);
+                else if (what == JOB_USE_PATTERN) {
+                    if (marrow_use_pattern(c->s, BYTES((NSData *)j.thing))) {
+                        c->stale = true;
+                        if (j.a) live_swing(c, (double)j.b / 1000);
+                    }
+                    else say(c, marrow_samples(c->s) ? @"that pattern can't be read" : @"choose some samples first");
+                    follow_scale(c);
+                }
                 else {
                     const uint64_t was = marrow_opened(c->s);
                     const uint32_t did = marrow_do(c->s, (uint32_t)what, j.a, j.b);
@@ -633,17 +671,19 @@ void mw_set(mw_core *c, int id, double v)
     atomic_store_explicit(&c->param[id], MW_TABLE[id].stepped ? round(v) : v, memory_order_relaxed);
 }
 
-bool mw_tunes(int id) { return id == MW_SCALE || id == MW_ROOT || id == MW_GROOVE; }
+bool mw_tunes(int id) { return id == MW_SCALE || id == MW_ROOT || id == MW_GROOVE || id == MW_METER || id == MW_RAW; }
 void mw_tune(mw_core *c)
 {
     push(c, MW_DO_SCALE, (uint64_t)mw_get(c, MW_SCALE), (uint64_t)mw_get(c, MW_ROOT), nil);
     push(c, MW_DO_GROOVE, (uint64_t)mw_get(c, MW_GROOVE), 0, nil);
+    push(c, MW_DO_METER, (uint64_t)mw_get(c, MW_METER), 0, nil);
+    push(c, MW_DO_RAW, (uint64_t)mw_get(c, MW_RAW), 0, nil);
 }
 void mw_tune_one(mw_core *c, int id, double v)
 {
     mw_set(c, id, v);
     const uint64_t to = (uint64_t)mw_get(c, id);
-    if (id == MW_GROOVE) push(c, MW_DO_GROOVE, to, 0, @YES);
+    if (id == MW_GROOVE || id == MW_METER || id == MW_RAW) push(c, id == MW_GROOVE ? MW_DO_GROOVE : id == MW_METER ? MW_DO_METER : MW_DO_RAW, to, 0, @YES);
     else push(c, MW_DO_SCALE, id == MW_SCALE ? to : 31, id == MW_ROOT ? to : 15, @YES);
 }
 
@@ -689,6 +729,7 @@ int mw_slot_knobs(mw_core *c, int slot, double out[16])
 void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
 {
     static const char *const NOTES[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    static const char *const BARS[] = {"4/4", "3/4", "5/4", "7/8", "9/8", "11/8"};
     static NSArray<NSString *> *scales, *grooves;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -702,9 +743,10 @@ void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
     if (id == MW_SCALE && n == OWN_SCALE) snprintf(out, cap, "Own scale");
     else if (id == MW_SCALE) snprintf(out, cap, "%s", n >= 0 && n < SCALES && n < (int)scales.count ? scales[(NSUInteger)n].UTF8String : "");
     else if (id == MW_GROOVE) snprintf(out, cap, "%s", n >= 0 && n < (int)grooves.count ? grooves[(NSUInteger)n].UTF8String : "");
+    else if (id == MW_METER) snprintf(out, cap, "%s", n >= 0 && n < 6 ? BARS[n] : "");
     else if (id == MW_ROOT) snprintf(out, cap, "%s", NOTES[((n % 12) + 12) % 12]);
     else if (id == MW_SLOT) n ? snprintf(out, cap, "Keep %d", n) : snprintf(out, cap, "Live");
-    else if (id == MW_GHOST || id == MW_FILL) snprintf(out, cap, n ? "On" : "Off");
+    else if (id == MW_GHOST || id == MW_FILL || id == MW_RAW) snprintf(out, cap, n ? "On" : "Off");
     else if (id == MW_LEVEL) v > 0 ? snprintf(out, cap, "%+.1f dB", 20 * log10(2 * v)) : snprintf(out, cap, "-inf dB");
     else snprintf(out, cap, "%.0f %%", v * 100);
     (void)c;
@@ -716,6 +758,21 @@ void mw_do(mw_core *c, int what, uint64_t a, uint64_t b)
     if (what == MW_KEEP && a < 4) store(c, &c->kept[a + 1]);
     if (what == MW_FORGET && a < 4) atomic_store(&c->kept[a + 1].set, false);
     push(c, what, what == MW_NEW_PHRASE || what == MW_NEW_SOUNDS ? dice() : a, what == MW_REROLL || (what == MW_BEAT && a == 0) ? dice() : b, nil);
+}
+
+NSString *mw_patterns(void) { return [mw_home() stringByAppendingPathComponent:@"patterns"]; }
+void mw_save_pattern(mw_core *c, NSString *path) { push(c, JOB_SAVE_PATTERN, (uint64_t)mw_get(c, MW_SLOT), (uint64_t)lround(1000 * mw_get(c, MW_SWING)), [path copy]); }
+bool mw_use_pattern(mw_core *c, NSString *path)
+{
+    enum { MOST = 1 << 20 };
+    uint64_t mtime, size;
+    NSData *d = mw_stat(path, &mtime, &size) && size <= MOST ? [[NSFileHandle fileHandleForReadingAtPath:path] readDataUpToLength:MOST error:nil] : nil;
+    NSDictionary *p = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![p isKindOfClass:NSDictionary.class] || ![p[@"marrow"] isEqual:@"pattern"] || ![p[@"rhythm"] isKindOfClass:NSDictionary.class]) return false;
+    if (![NSJSONSerialization isValidJSONObject:p]) return false; /* a number too big for a double is read, but can't be written */
+    const bool swings = [p[@"swing"] isKindOfClass:NSNumber.class];
+    push(c, JOB_USE_PATTERN, swings, swings ? (uint64_t)lround(1000 * fmin(1, fmax(0, [p[@"swing"] doubleValue]))) : 0, [NSJSONSerialization dataWithJSONObject:p[@"rhythm"] options:0 error:nil]);
+    return true;
 }
 
 void mw_open(mw_core *c, NSArray<NSString *> *paths) { if (paths.count) push(c, JOB_OPEN, 0, 0, [paths copy]); }

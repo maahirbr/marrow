@@ -22,9 +22,11 @@ fn for_export(p: Params, bars: u64, bpm: f64) -> Params {
 /// start.
 pub fn bounce(bank: Bank, p: Params, bars: u64, bpm: f64) -> audio.Buffer {
     let q = for_export(p, bars, bpm)
-    let frames = std.f64.round(q.loop_bars.to_f64() * 240.0 / q.bpm * RATE).to_u64()
+    // A step is a quarter of a beat.
+    let beats = q.loop_bars.to_f64() * bank.slots[slot_in(bank, p.slot)].bar.to_f64() / 4.0
+    let frames = std.f64.round(beats * 60.0 / q.bpm * RATE).to_u64()
     // The loop is a whole number of frames, so every pass falls on the same ones.
-    q.bpm = q.loop_bars.to_f64() * 240.0 * RATE / frames.to_f64()
+    q.bpm = beats * 60.0 * RATE / frames.to_f64()
     let e = Engine.new(RATE)
     // The ghost has a loop of its own, so its end has to be faded into its start.
     let seam = std.num.min(4800, frames)
@@ -78,8 +80,10 @@ pub fn midi(ph: Phrase, names: Vec<str>, p: Params, bars: u64, bpm: f64) -> Vec<
     let head: Vec<u8> = []
     let tempo = std.f64.round(60000000.0 / q.bpm).to_u32()
     for b in [0u8, 0xff, 0x51, 3, (tempo >> 16).to_u8(), ((tempo >> 8) & 255).to_u8(), (tempo & 255).to_u8()] { head.push(b) }
-    for b in [0u8, 0xff, 0x58, 4, 4, 2, 24, 8] { head.push(b) }
-    finish_track(mut head, q.loop_bars.to_u64() * STEPS * TICKS)
+    // Whole beats, or eighths.
+    let (top, unit) = if ph.bar % 4 == 0 { (ph.bar / 4, 2u8) } else { (ph.bar / 2, 3u8) }
+    for b in [0u8, 0xff, 0x58, 4, top.to_u8(), unit, 24, 8] { head.push(b) }
+    finish_track(mut head, q.loop_bars.to_u64() * ph.bar * TICKS)
     tracks.push(head)
     let pitched: u64 = 0
     for layer in 0..(LAYERS + 1) {
@@ -95,7 +99,7 @@ pub fn midi(ph: Phrase, names: Vec<str>, p: Params, bars: u64, bpm: f64) -> Vec<
                 channel = (if c < 9 { c } else { c + 1 }).to_u8()
                 pitched += 1
             }
-            tracks.push(track(if layer < names.len() { names[layer] } else { "" }, notes, channel, q.loop_bars.to_u64() * STEPS * TICKS))
+            tracks.push(track(if layer < names.len() { names[layer] } else { "" }, notes, channel, q.loop_bars.to_u64() * ph.bar * TICKS))
         }
     }
     let out = std.bytes.of_str("MThd")
@@ -115,11 +119,11 @@ pub fn midi(ph: Phrase, names: Vec<str>, p: Params, bars: u64, bpm: f64) -> Vec<
 fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
     let out: Vec<Note> = []
     if ph.trims[layer.to_u64()].mute { return out }
-    let end = p.loop_bars.to_u64() * STEPS * TICKS
+    let end = p.loop_bars.to_u64() * ph.bar * TICKS
     for bar in 0..p.loop_bars {
-        for st in 0..STEPS {
+        for st in 0..ph.bar {
             let (answering, landing) = turnaround(ph, bar, st, p)
-            let at = (bar.to_u64() * STEPS + st) * TICKS
+            let at = (bar.to_u64() * ph.bar + st) * TICKS
             if !answering {
                 for i in ph.first[st]..ph.first[st + 1] {
                     let h = ph.hits[i]
@@ -131,7 +135,7 @@ fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
                 }
             }
             if answering || landing {
-                let step = if landing { STEPS } else { st }
+                let step = if landing { ph.bar } else { st }
                 for h in ph.fill { if h.layer == layer && h.step == step { out.push(note_of(ph, Hit { late: 0.0, ..h }, at, st, p)) } }
             }
         }

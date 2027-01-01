@@ -435,7 +435,8 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
         if now >= e.slot_from {
             e.slot_before = e.slot
             e.leaving = e.last
-            e.slot_from = floor_i64(std.f64.ceil(e.done / 16.0)) * 16
+            let bar = bank.slots[slot_in(bank, e.slot)].bar.to_i64()
+            e.slot_from = floor_i64(std.f64.ceil(e.done / bar.to_f64())) * bar
         }
         e.slot = want
     }
@@ -446,8 +447,9 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
     for s in (now - 1)..(floor_i64(due + n.to_f64() * rate) + 1) {
         let slot = slot_in(bank, if s >= e.slot_from { e.slot } else { e.slot_before })
         p = e.knobs_at(s, now_p)
-        let bar = (s - wrap(s, 16)) / 16
-        let st = wrap(s, 16).to_u64()
+        let steps = bank.slots[slot].bar.to_i64()
+        let bar = (s - wrap(s, steps)) / steps
+        let st = wrap(s, steps).to_u64()
         if s > e.drift_to {
             e.drifts[wrap(s, 8).to_u64()] = audio.clamp_f32(p.drift, 0.0, 1.0)
             e.swings[wrap(s, 8).to_u64()] = p.swing
@@ -475,7 +477,7 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
             }
         }
         if answering || landing {
-            let step = if landing { STEPS } else { st }
+            let step = if landing { bank.slots[slot].bar } else { st }
             for i in 0..bank.slots[slot].fill.len() {
                 let h = bank.slots[slot].fill[i]
                 if h.step == step { free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, s.to_f64() + lag.to_f64(), due, rate, q)) }
@@ -505,7 +507,7 @@ fn plays(ph: Phrase, h: Hit, i: u64, bar: i64, landing: bool, p: Params) -> bool
     let made = h.layer == CHIMERA
     if h.density > (if made { p.morph } else { p.density }) || h.gap < p.gap { return false }
     // The fill's last stroke takes this layer's place.
-    if landing && lands(ph.fill, h.layer) { return false }
+    if landing && lands(ph, h.layer) { return false }
     let turn = wrap(bar, if p.loop_bars > 0 { p.loop_bars } else { 1000000 })
     let dice = audio.hash_event_seed(ph.seed, turn.to_u32(), (if made { i + 100000 } else { i }).to_u32())
     audio.rng_u01(mut dice) < h.often()
@@ -520,8 +522,8 @@ fn Hit.steps(h: Hit, p: Params) -> f32 {
 /// Its place among the five settings of the Pitch knob.
 fn pitch_at(p: Params) -> u64 { (audio.clamp_f32(p.spread, 0.0, 1.0) * (SPREADS - 1).to_f32() + 0.5).to_u64() }
 
-fn lands(fill: Vec<Hit>, layer: u32) -> bool {
-    for h in fill { if h.step == STEPS && h.layer == layer { return true } }
+fn lands(ph: Phrase, layer: u32) -> bool {
+    for h in ph.fill { if h.step == ph.bar && h.layer == layer { return true } }
     false
 }
 

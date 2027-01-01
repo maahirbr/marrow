@@ -6,7 +6,7 @@ test "a groove's own steps always play, in the layers that lead" {
         assert s.set_groove(groove) && !s.set_groove(groove)
         let ph = s.finish()
         let jobs = parts(s.now, s.pool)
-        let beat = Beat.of(groove, s.now.beat, s.now.weird)
+        let beat = Beat.of(groove, s.now.beat, s.now.weird, 16)
         for part in [Part.Kick, Part.Snare, Part.Hat] {
             let n: u64 = 0
             for j in jobs { if j == part { n += 1 } }
@@ -418,7 +418,7 @@ test "swing can be heard in every groove, and never changes the order of the ste
         let s = session(3)
         s.set_groove(groove)
         let ph = s.finish()
-        let beat = Beat.of(groove, s.now.beat, s.now.weird)
+        let beat = Beat.of(groove, s.now.beat, s.now.weird, 16)
         let moved: u64 = 0
         for st in 0..STEPS { for part in [Part.Kick, Part.Snare, Part.Hat] { if beat.is_core(part, st) && ph.lag(st, 0.67) > ph.lag(st, 0.0) + 0.1 { moved += 1 } } }
         assert moved >= 2
@@ -426,7 +426,7 @@ test "swing can be heard in every groove, and never changes the order of the ste
         for swing in [0.0f32, 0.3, 0.67, 1.0] {
             let last: f32 = -1.0
             for st in 0..STEPS {
-                if !on_grid(groove, st) { continue }
+                if !on_grid(groove, 16, st) { continue }
                 let at = st.to_f32() + ph.lag(st, swing)
                 assert at > last && ph.lag(st, swing) < 1.0
                 last = at
@@ -445,7 +445,7 @@ test "swing can be heard in every groove, and never changes the order of the ste
 }
 
 test "cumbia has its scraper, and its bass leans on one, three and four" {
-    let b = Beat.of(7, 0, 0)
+    let b = Beat.of(7, 0, 0, 16)
     for st in 0..STEPS { assert b.is_core(.Hat, st) == (st % 4 != 1) && b.is_core(.Kick, st) == (st % 4 == 0) && b.is_core(.Snare, st) == (st % 4 == 2) }
     let on: u64 = 0
     for seed in 0..100u64 { for st in b.rhythm(.Other, .Low, 7, seed) { if st == 0 || st == 8 || st == 12 { on += 1 } } }
@@ -454,8 +454,8 @@ test "cumbia has its scraper, and its bass leans on one, three and four" {
 
 test "a random groove holds together however weird it is" (seed: u64) {
     for weird in [0u64, 30, 60, 100] {
-        let b = Beat.of(RANDOM, seed, weird)
-        assert b == Beat.of(RANDOM, seed, weird)
+        let b = Beat.of(RANDOM, seed, weird, 16)
+        assert b == Beat.of(RANDOM, seed, weird, 16)
         assert b.is_core(.Kick, 0) && b.push[0] == 0.0 && b.snare.contains(9) && b.hat.contains(9)
         for x in b.push { assert x >= 0.0 && x < 0.9 && (weird > 0 || x == 0.0) }
     }
@@ -465,7 +465,7 @@ test "weird makes the grooves odd" {
     let odd: [u64; 3] = [0; 3]
     for k in 0..3u64 {
         for seed in 0..200u64 {
-            let b = Beat.of(RANDOM, seed, k * 50)
+            let b = Beat.of(RANDOM, seed, k * 50, 16)
             for st in 0..STEPS { if b.push[st] > 0.0 || (b.is_core(.Snare, st) && st % 4 != 0) || (b.is_core(.Kick, st) && st % 2 == 1) { odd[k] += 1 } }
         }
     }
@@ -478,8 +478,8 @@ test "the dice always gives another groove, and undo, keeps and projects have th
     s.set_groove(RANDOM)
     assert s.now.beat != 0 && s.set_weird(0, false) && !s.set_weird(0, false) && !s.set_weird(101, false)
     let was = s.now.clone()
-    let a = Beat.of(RANDOM, was.beat, 0)
-    assert s.roll(seed) && Beat.of(RANDOM, s.now.beat, 0) != a && same_picks(s.now, was)
+    let a = Beat.of(RANDOM, was.beat, 0, 16)
+    assert s.roll(seed) && Beat.of(RANDOM, s.now.beat, 0, 16) != a && same_picks(s.now, was)
     assert s.now.stamp(s.pool) != was.stamp(s.pool)
     let rolled = s.now.beat
     s.keep(0)
@@ -500,7 +500,7 @@ test "every hit of a random groove plays once, whatever the swing and drift" (se
     s.set_weird(100, false)
     s.roll(seed)
     let ph = s.finish()
-    assert ph.push == Beat.of(RANDOM, s.now.beat, 100).push
+    assert ph.push == Beat.of(RANDOM, s.now.beat, 100, 16).push
     for st in 0..STEPS {
         assert ph.lag(st, 1.0) < 1.0
         let b = one([Hit { late: 0.4, ..hit(st, 2400) }], flat())

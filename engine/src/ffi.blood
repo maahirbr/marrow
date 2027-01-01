@@ -162,12 +162,13 @@ fn give(s: str, mut out: [u8]) -> u64 {
 
 /// 0 new phrase (a seed). 1 new sounds (a seed). 2 undo. 3 redo. 4 scale (its number, the root). 5 hold (layer, on or off).
 /// 6 keep (slot 0 to 3; 0 the live phrase, 1 to 4 a copy of that keep). 7 forget a keep.
-/// 8 change a step (layer, or layer + 32 to go on with the last change; step + 16 * op + 128 * value, see `Session.edit`).
+/// 8 change a step (layer, or layer + 32 to go on with the last change; step + 32 * op + 256 * value, see `Session.edit`).
 /// 9 drop a layer (1 brings it back). 10 clear. 11 make a keep the live phrase (slot 0 to 3). 12 another sample (layer, or layer + 32
 /// for any of its kind and not one like it; a seed).
 /// 13 set something for one sample (layer, or layer + 32 as above; what + 4 * (value + 512), see `Session.set_trim`). 14 groove.
 /// 15 mute or solo (layer; 0 neither, 1 mute, 2 solo).
 /// 16 the random groove (0 another one; a seed. 1 how weird, or 33 to go on with the last change; 0 to 100).
+/// 17 the bar (its place in `BARS`). 18 every sound at its own pitch (1) or in key (0).
 /// In 4, a scale of 31 or a root of 15 stays as it is.
 /// Returns 0 when there was nothing to do. Fill what is `missing` afterwards.
 @export("marrow_do") pub fn act(s: u64, what: u32, a: u64, b: u64) -> u32 {
@@ -201,7 +202,7 @@ fn give(s: str, mut out: [u8]) -> u64 {
                 x.forget(a)
                 true
             }
-            8 => x.edit(a % 32, b % 16, b / 16 % 8, b / 128, a >= 32)
+            8 => x.edit(a % 32, b % 32, b / 32 % 8, b / 256, a >= 32)
             9 => if b == 0 { x.drop_layer(a) } else { x.bring_back(a) }
             10 => {
                 x.clear()
@@ -213,6 +214,8 @@ fn give(s: str, mut out: [u8]) -> u64 {
             14 => x.set_groove(a)
             15 => x.set_mix(a, b)
             16 => if a == 0 { x.roll(b) } else { x.set_weird(b, a >= 32) }
+            17 => x.set_bar(a)
+            18 => x.set_raw(a != 0)
             _ => false
         }
         if did { 1 } else { 0 }
@@ -238,6 +241,15 @@ fn give(s: str, mut out: [u8]) -> u64 {
 
 @export("marrow_save") pub fn save(s: u64, mut out: [u8]) -> u64 { give(std.hot.with_box<Session, str>(s) { x => x.save() }, mut out) }
 
+/// Writes the rhythm of a slot (0 live, 1 to 4 the keeps) without its samples. Returns its length, 0 when there is none.
+@export("marrow_pattern") pub fn pattern(s: u64, slot: u32, mut out: [u8]) -> u64 { give(std.hot.with_box<Session, str>(s) { x => x.pattern(slot.to_u64()) }, mut out) }
+
+/// Puts such a rhythm on the live phrase. 0 when it can't.
+@export("marrow_use_pattern") pub fn use_pattern(s: u64, saved: [u8]) -> u32 {
+    let t = text(saved)
+    if (std.hot.with_box_mut<Session, bool>(s) { x => x.use_pattern(t) }) { 1 } else { 0 }
+}
+
 /// Reads what `marrow_save` wrote. Then, until `marrow_next_saved` returns 0: fill what is `missing`, and
 /// `marrow_settle`.
 @export("marrow_restore") pub fn restore(s: u64, saved: [u8]) -> u32 {
@@ -260,8 +272,8 @@ fn give(s: str, mut out: [u8]) -> u64 {
 /// Which opened keep the live phrase goes back to, 0 for none. Each has knobs of its own, which undo brings back.
 @export("marrow_opened") pub fn opened(s: u64) -> u64 { std.hot.with_box<Session, u64>(s) { x => x.now.opened } }
 
-/// The live recipe's groove, scale and root, as `groove * 1024 + scale * 16 + root`.
-@export("marrow_scale") pub fn scale_now(s: u64) -> u32 { std.hot.with_box<Session, u32>(s) { x => (x.now.groove * 1024 + x.now.scale * 16 + x.now.root).to_u32() } }
+/// The live recipe's own pitch or not, bar, groove, scale and root, as `raw << 20 | bar << 16 | groove << 10 | scale << 4 | root`.
+@export("marrow_scale") pub fn scale_now(s: u64) -> u32 { std.hot.with_box<Session, u32>(s) { x => ((if x.now.raw { 1u64 << 20 } else { 0 }) + (bar_place(x.now.bar) << 16) + x.now.groove * 1024 + x.now.scale * 16 + x.now.root).to_u32() } }
 
 /// Writes an export into `dir`: 0 one WAV, 1 three stems, 2 MIDI. `out` gets the paths, a line each. Returns their
 /// length, 0 on failure.
@@ -328,6 +340,10 @@ struct SlotView {
     root: u64
     groove: u64
     weird: u64
+    /// For each step of the bar, the step of a 4/4 bar it behaves like.
+    like: Vec<u64>
+    triplets: bool
+    raw: bool
     /// How late each step is before any swing.
     push: Vec<f32>
     /// Swing moves the off-beats too.
@@ -360,9 +376,10 @@ fn Sample.key_name(x: Sample) -> str {
 fn view_of_slot(p: Pool, r: Recipe, ph: Phrase) -> SlotView {
     let t = r.tuning()
     let out = SlotView {
-        scale: t.name.clone(), cents: t.cents.clone(), period: t.period, root: r.root, groove: r.groove, weird: if r.groove == RANDOM { r.weird } else { 50 }, push: ph.push.to_vec(), eighths: ph.eighths, layers: [], chimera: []
+        scale: t.name.clone(), cents: t.cents.clone(), period: t.period, root: r.root, groove: r.groove, weird: if r.groove == RANDOM { r.weird } else { 50 }, push: ph.push.to_vec(), eighths: ph.eighths, like: [], triplets: ph.triplets, raw: r.raw, layers: [], chimera: []
         parents: [ph.parents[0], ph.parents[1]], fill: [], fill_from: ph.fill_from
     }
+    for st in 0..r.bar { out.like.push(like(r.bar, st)) }
     for k in r.picks {
         let x = p.samples[k.sample]
         let family = match x.role.family() { .Low => "low", .Percussive => "perc", .Tonal => "tone", .Texture => "tex" }

@@ -27,7 +27,7 @@ core_tests() {
 
 ID="Developer ID Application: Maahir Bharat Ram (TZ2L7GL263)" # never ad hoc, so macOS keeps its permissions between builds
 sign() { codesign --force --options runtime --timestamp --sign "$ID" "$1" && codesign --verify --strict "$1"; }
-UI=(shell/shared/marrow_window.m -framework Cocoa -framework WebKit)
+UI=(shell/shared/marrow_window.m -framework Cocoa -framework WebKit -framework UniformTypeIdentifiers)
 page() { (cd ui && xxd -i -n ui_index_html index.html >../build/ui_html.h); }
 
 window_test() {

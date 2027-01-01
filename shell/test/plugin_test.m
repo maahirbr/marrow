@@ -126,6 +126,13 @@ static bool load(const clap_plugin_t *p, NSData *d)
     return EXT(p, clap_plugin_state_t, CLAP_EXT_STATE)->load(p, &s);
 }
 
+static uint64_t footprint(void)
+{
+    task_vm_info_data_t v;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) == KERN_SUCCESS ? v.phys_footprint : 0;
+}
+
 typedef struct { const clap_plugin_t *p; _Atomic bool stop; uint64_t blocks, worst; bool bad; } player;
 static void *play(void *arg)
 {
@@ -165,7 +172,7 @@ int main(int argc, char **argv)
 
         /* Params. */
         const clap_plugin_params_t *ps = EXT(p, clap_plugin_params_t, CLAP_EXT_PARAMS);
-        CHECK(ps->count(p) == 15, "%u params", ps->count(p));
+        CHECK(ps->count(p) == 17, "%u params", ps->count(p));
         for (uint32_t i = 0; i < ps->count(p); i++) {
             clap_param_info_t info;
             CHECK(ps->get_info(p, i, &info) && info.id == i && value(p, i) == info.default_value, "param %u starts at its default", i);
@@ -221,9 +228,10 @@ int main(int argc, char **argv)
         float x[64], y[64];
         p->activate(p, 48000, 1, 64);
         param(0, 7, 0.5), block(p, x, y, 64, -1);
-        for (int i = 0; i < 2; i++) {
-            const double rate = i ? 192000 : 44100;
-            CHECK(level(bounce(p, rate, 2, 1024)) > 0.005, "%g Hz", rate);
+        const double rates[] = {44100, 88200, 96000, 176400, 192000};
+        for (int i = 0; i < 5; i++) {
+            const double at = level(bounce(p, rates[i], 4, 1024)) / level(bounce(p, 48000, 4, 1024));
+            CHECK(fabs(at - 1) < 0.1, "%g Hz is as loud as 48000: %.3f", rates[i], at);
         }
 
         /* A saved project sounds the same in another instance. */
@@ -296,6 +304,26 @@ int main(int argc, char **argv)
         CHECK(atomic_load(&g_allocs) == 0, "%d allocations on the audio thread", atomic_load(&g_allocs));
         printf("slowest block of 256: %.2f ms of 5.33\n", (double)pl.worst / 1e6);
         p->deactivate(p);
+
+        /* A song full of them, all on one thread. */
+        enum { MANY = 16 };
+        const clap_plugin_t *many[MANY];
+        const uint64_t before = footprint();
+        bool sound = true;
+        for (int i = 0; i < MANY; i++) {
+            many[i] = make();
+            sound &= load(many[i], saved) && level(bounce(many[i], 48000, 1, 4096)) > 0.005; /* a bounce waits until it is ready */
+            many[i]->activate(many[i], 48000, 1, 256), many[i]->start_processing(many[i]);
+        }
+        const uint64_t each = (footprint() - before) / MANY >> 20;
+        enum { BLOCKS = 48000 * 8 / 256 };
+        float ml[256], mr[256];
+        const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (int b = 0; b < BLOCKS; b++) for (int i = 0; i < MANY; i++) block(many[i], ml, mr, 256, (double)b * 256 / 48000 * 124 / 60);
+        const double share = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 8e9;
+        CHECK(sound && share < 0.5, "%d at once take %.0f %% of one core", MANY, 100 * share);
+        printf("%d at once: %.1f %% of one core, %llu MB each\n", MANY, 100 * share, each);
+        for (int i = 0; i < MANY; i++) many[i]->stop_processing(many[i]), many[i]->deactivate(many[i]), many[i]->destroy(many[i]);
 
         /* Going away at bad moments: the window open, a folder half read. */
         gui->create(p, CLAP_WINDOW_API_COCOA, false), gui->set_parent(p, &cw), gui->show(p);

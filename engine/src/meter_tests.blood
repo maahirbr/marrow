@@ -1,0 +1,238 @@
+namespace marrow
+
+/// Everything that decides how a phrase plays, in one number.
+fn print_of(ph: Phrase) -> u64 {
+    let h: u64 = 1
+    for list in [ph.hits.clone(), ph.chimera.clone(), ph.fill.clone()] {
+        for x in list {
+            for n in [x.step, x.layer.to_u64(), x.at, x.frames] { h = std.hash.wymix(h ^ n, 0x9e3779b97f4a7c15) }
+            for v in [x.ratios[0], x.ratios[4], x.left, x.right, x.density, x.gap, x.chance, x.late, x.short, x.long, x.comb_hz, ph.lag(x.step % 16, 0.67)] { h = std.hash.wymix(h ^ std.f64.to_bits(v.to_f64()), 0x9e3779b97f4a7c15) }
+        }
+    }
+    h ^ ph.fill_from
+}
+
+/// Every other groove from `from` on, or one test takes too long.
+fn print_of_half(from: u64) -> u64 {
+    let all: u64 = 1
+    for groove in from..GROOVES {
+        if (groove - from) % 2 != 0 { continue }
+        let s = session(3 + groove)
+        s.set_groove(groove)
+        s.edit(3, 7, 1, 0, false)
+        for k in 0..6u64 {
+            all = std.hash.wymix(all ^ print_of(if k == 0 { s.finish() } else { build(s.now, s.pool) }), 0x9e3779b97f4a7c15)
+            s.new_phrase(k)
+        }
+    }
+    all
+}
+
+test "a phrase in 4/4 is what it was before there were other bars" { assert print_of_half(0) == 395627262080214528 }
+test "a phrase in 4/4 is what it was, the other grooves" { assert print_of_half(1) == 12734508768865498309 }
+
+test "a random groove holds together in every bar" (seed: u64) {
+    for n in BARS {
+        for weird in [0u64, 50, 100] {
+            let b = Beat.of(RANDOM, seed, weird, n)
+            assert b.is_core(.Kick, 0) && b.push[0] == 0.0 && b.kick.len() == n && b.snare.contains(9) && b.hat.contains(9)
+            for st in 0..MOST_STEPS { assert b.push[st] < 0.9 && (st < n || b.push[st] == 0.0) }
+        }
+    }
+}
+
+test "every groove fits every bar" {
+    let s = session(5)
+    for i in 0..BARS.len() {
+        for groove in 0..GROOVES {
+            // Every groove in two bars and every bar in four grooves or so: all of them take a minute.
+            if (groove + i) % 3 != 0 { continue }
+            s.set_bar(i)
+            s.set_groove(groove)
+            s.set_weird(100, false)
+            let n = BARS[i]
+            let ph = build(s.now, s.pool)
+            let beat = Beat.of(groove, s.now.beat, s.now.weird, n)
+            assert ph.bar == n && ph.first.len() == n + 1 && ph.first[n] == ph.hits.len() && ph.push[0] == 0.0
+            for h in ph.hits { assert h.step < n && on_grid(groove, n, h.step) }
+            assert ph.fill_from > 0 && ph.fill_from < n && ph.fill[ph.fill.len() - 1].step == n
+            for h in ph.fill { assert h.step >= ph.fill_from && h.step <= n && (h.step == n || on_grid(groove, n, h.step)) }
+            // The downbeat is always there, and the groove's own parts too.
+            let .Some(h) = at_step(ph, 0, 0) else { assert false }
+            assert h.density == 0.0 && h.gap == 2.0
+            if groove != 0 { assert beat.is_core(.Kick, 0) && beat.snare.len() == n && beat.snare.contains(9) && beat.hat.contains(9) }
+            // The order of the steps stays, whatever the swing, where nothing is pushed.
+            if groove == RANDOM { continue }
+            for swing in [0.0f32, 0.67, 1.0] {
+                let last: f32 = -1.0
+                for st in 0..n {
+                    if !on_grid(groove, n, st) { continue }
+                    let at = st.to_f32() + ph.lag(st, swing)
+                    assert at > last && ph.lag(st, swing) < 1.0
+                    last = at
+                }
+            }
+        }
+    }
+}
+
+test "a bar of another length comes round after its own steps, and a keep comes in on its line" {
+    let b = one([hit(0, 2400)], flat())
+    b.slots[0].bar = 14
+    b.slots[0].first = Vec.filled(15, 1)
+    b.slots[0].first[0] = 0
+    let t = play(mut Engine.new(48000.0), b, EXACT, 14 * 6000 * 3, 512)
+    assert starts(t.l) == 3
+    for k in 0..3u64 { assert t.l[k * 84000 + 100] > 0.1 }
+    // The keep has a bar of 16. It waits for the end of the 14, then goes by the song's own count.
+    let k = one([hit(0, 2400)], flat())
+    b.slots[1] = k.slots[0].clone()
+    b.filled[1] = true
+    let e = Engine.new(48000.0)
+    play(mut e, b, EXACT, 30000, 512)
+    let after = play(mut e, b, Params { slot: 1, ..EXACT }, 16 * 6000 * 2, 512)
+    assert starts(after.l) == 2 && after.l[16 * 6000 - 30000 + 100] > 0.1 && after.l[32 * 6000 - 30000 + 100] > 0.1
+}
+
+test "exports are as long as the bar, and the midi says which" {
+    let s = session(3)
+    s.set_bar(3)
+    let b = s.bank()
+    assert bounce(b, EXACT, 2, 120.0).samples.len() == 2 * 14 * 6000 * 2
+    let m = midi(b.slots[0], [], EXACT, 2, 120.0)
+    let found = false
+    for i in 0..(m.len() - 5) { if m[i] == 0xff && m[i + 1] == 0x58 { found = m[i + 3] == 7 && m[i + 4] == 3 } }
+    assert found
+    // Every note starts inside the two bars.
+    for l in 0..LAYERS { for n in notes_of(b.slots[0], l.to_u32(), for_export(EXACT, 2, 120.0)) { assert n.on < 28 * TICKS && n.off <= 28 * TICKS + 1 } }
+}
+
+test "a change past the end of a short bar waits for a longer one" {
+    let s = session(3)
+    assert s.edit(5, 15, 1, 0, false) && !s.edit(5, 16, 1, 0, false)
+    assert s.set_bar(3) && !s.set_bar(3) && !s.set_bar(6)
+    for h in build(s.now, s.pool).hits { assert h.step < 14 }
+    let t = Session.new(band())
+    assert t.restore(s.save()) && t.next_saved() && t.now.bar == 14
+    assert s.set_bar(2) && s.edit(5, 19, 1, 0, false)
+    let ph = build(s.now, s.pool)
+    assert at_step(ph, 5, 15).is_some() && at_step(ph, 5, 19).is_some()
+    assert s.undo() && s.undo() && s.now.bar == 14
+    s.new_phrase(9)
+    s.new_sounds(9)
+    assert s.now.bar == 14
+}
+
+test "the beats of every bar" {
+    let beats: Vec<Vec<u64>> = [[0, 4, 8, 12], [0, 4, 8], [0, 4, 8, 12, 16], [0, 4, 8], [0, 4, 8, 12], [0, 4, 8, 14, 18]]
+    for i in 0..BARS.len() {
+        let at: Vec<u64> = []
+        for st in 0..BARS[i] {
+            assert like(BARS[i], st) < 16
+            if like(BARS[i], st) % 4 == 0 { at.push(st) }
+        }
+        assert at.eq(beats[i])
+    }
+}
+
+test "without pitch the pad stays in key" {
+    let s = session(4)
+    let key = s.finish()
+    assert s.set_raw(true)
+    let raw = s.finish()
+    assert !key.ghost.is_empty() && raw.ghost.eq(key.ghost)
+    assert raw.hits.any({ h => h.into_key != 1.0 }) && key.hits.all({ h => h.into_key == 1.0 })
+}
+
+test "without pitch every sound plays as it is, but for what was set by hand" (seed: u64) {
+    let s = session(seed)
+    let key = s.finish()
+    assert s.set_raw(true) && !s.set_raw(true)
+    let .Some(x) = key.hits.find({ h => h.family is .Tonal && h.hz > 0.0 }) else { return }
+    s.edit(x.layer.to_u64(), x.step, 3, 2, false)
+    let ph = s.finish()
+    assert ph.hits.len() == key.hits.len()
+    let moved: u64 = 0
+    for i in 0..ph.hits.len() {
+        let (a, b) = (key.hits[i], ph.hits[i])
+        assert a.step == b.step && a.at == b.at && a.frames == b.frames
+        if b.pinned { continue }
+        for v in b.ratios { assert v == 1.0 }
+        if a.ratios[0] != 1.0 { moved += 1 }
+    }
+    assert moved > 0
+    for h in ph.fill { for v in h.ratios { assert v == 1.0 } }
+    let t = Session.new(band())
+    assert t.restore(s.save()) && t.next_saved() && t.now.raw
+    assert s.undo() && s.undo() && !s.now.raw
+}
+
+fn steps_in(ph: Phrase, l: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in ph.hits { if h.layer.to_u64() == l { out.push(h.step) } }
+    out
+}
+
+test "a pattern on its own phrase changes nothing" {
+    let s = session(4)
+    for groove in [0u64, 3, 6, 8] {
+        s.set_groove(groove)
+        s.set_bar(if groove == 6 { 1 } else { 4 })
+        s.edit(3, 1, 1, 0, false)
+        s.edit(4, 2, 5, 70, false)
+        let was = build(s.now, s.pool)
+        assert s.use_pattern(s.pattern(0))
+        assert print_of(build(s.now, s.pool)) == print_of(was)
+    }
+}
+
+test "a pattern brings its steps to other samples, its snare to their snare" {
+    let (a, b) = (session(4), session(7))
+    let t = Session.new(band())
+    for groove in [0u64, 3, 8] {
+        a.set_groove(groove)
+        a.set_bar(3)
+        a.edit(1, 5, 1, 0, false)
+        a.keep(2)
+        let saved = a.pattern(3)
+        assert saved == a.pattern(0) && a.pattern(1) == saved && a.pattern(9) == ""
+        let was = b.now.clone()
+        assert b.use_pattern(saved)
+        let (x, y) = (build(a.now, a.pool), build(b.now, b.pool))
+        assert y.bar == 14 && b.now.groove == groove && same_picks(b.now, was)
+        let (from, to) = (parts(a.now, a.pool), parts(b.now, b.pool))
+        for part in [Part.Kick, Part.Snare, Part.Hat] {
+            let i = from.find_index({ p => p == part }) ?? LAYERS
+            let k = to.find_index({ p => p == part }) ?? LAYERS
+            if groove != 0 { assert i < LAYERS && k < LAYERS && steps_in(x, i).eq(steps_in(y, k)) } else { assert i == LAYERS }
+        }
+        assert x.hits.len() == y.hits.len()
+        if groove == 0 { for l in 0..LAYERS { assert steps_in(x, l).eq(steps_in(y, l)) } }
+        // It is saved with the project, new sounds keep it, and a new phrase leaves only locked layers on it.
+        assert t.restore(b.save()) && t.next_saved() && t.now.rhythms.eq(b.now.rhythms)
+        b.hold(2, true)
+        b.new_sounds(5)
+        assert b.now.rhythms.eq(t.now.rhythms)
+        b.new_phrase(5)
+        assert b.now.rhythms[2].eq(t.now.rhythms[2]) && b.now.rhythms[3].is_empty()
+        for _ in 0..3u64 { assert b.undo() }
+        assert b.now.groove == was.groove && b.now.rhythms.is_empty()
+        b.hold(2, false)
+    }
+}
+
+test "a damaged pattern is refused and changes nothing" {
+    let s = session(3)
+    let good = s.pattern(0)
+    let was = s.now.clone()
+    for (a, b) in [("\"bar\":16", "\"bar\":15"), ("\"groove\":0", "\"groove\":99"), ("\"steps\":[[0", "\"steps\":[[16"), ("\"steps\":[[0", "\"steps\":[[0,0"), ("\"leads\":[", "\"leads\":[1,")] {
+        assert good.contains(a) && !s.use_pattern(good.replace(a, b))
+    }
+    assert !s.use_pattern("") && !s.use_pattern("{}") && !s.use_pattern(good.replace("}", ""))
+    let many: Vec<Edit> = []
+    for _ in 0..LAYERS * MOST_STEPS + 1 { many.push(Edit { layer: 1, step: 1, on: true, sure: true, fx: -1, note: -1 }) }
+    assert good.contains("\"edits\":[]") && !s.use_pattern(good.replace("\"edits\":[]", "\"edits\":${std.json.encode(many)}"))
+    assert same_picks(s.now, was) && s.past.len() == 0
+    let empty = Session.new(band())
+    assert !empty.use_pattern(good) && empty.pattern(0) == ""
+}

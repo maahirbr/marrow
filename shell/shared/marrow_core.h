@@ -10,7 +10,8 @@
 /* Ids are stored in saved projects. Never reorder them, only append. */
 enum {
     MW_DENSITY, MW_BREAK, MW_SIZE, MW_PITCH, MW_MORPH, MW_DRIFT, MW_GHOST_LEVEL, MW_LEVEL,
-    MW_GHOST, MW_FILL, MW_SLOT, MW_SCALE, MW_ROOT, MW_SWING, MW_GROOVE, MW_PARAMS
+    MW_GHOST, MW_FILL, MW_SLOT, MW_SCALE, MW_ROOT, MW_SWING, MW_GROOVE,
+    MW_METER, MW_RAW, MW_PARAMS
 };
 typedef struct {
     const char *key; /* its name in a saved project */
@@ -21,10 +22,10 @@ typedef struct {
 extern const mw_param MW_TABLE[MW_PARAMS];
 
 /* What `mw_do` takes: marrow_do's numbers. An edit's `a` is the layer, + 32 to go on with the last edit, and
- * its `b` step + 16 * op + 128 * value. */
+ * its `b` step + 32 * op + 256 * value. */
 enum {
     MW_NEW_PHRASE, MW_NEW_SOUNDS, MW_UNDO, MW_REDO, MW_DO_SCALE, MW_HOLD, MW_KEEP, MW_FORGET, MW_EDIT, MW_DROP, MW_CLEAR,
-    MW_OPEN_KEEP, MW_REROLL, MW_TRIM, MW_DO_GROOVE, MW_MIX, MW_BEAT, MW_DOS
+    MW_OPEN_KEEP, MW_REROLL, MW_TRIM, MW_DO_GROOVE, MW_MIX, MW_BEAT, MW_DO_METER, MW_DO_RAW, MW_DOS
 };
 enum { MW_WAV, MW_STEMS, MW_MIDI };
 
@@ -46,9 +47,9 @@ bool mw_activate(mw_core *c, double rate); /* audio must be stopped */
 void mw_deactivate(mw_core *c);            /* audio must be stopped */
 double mw_get(const mw_core *c, int id);   /* any thread */
 void mw_set(mw_core *c, int id, double v); /* any thread. Follow with mw_tune, off the audio thread, after one that `mw_tunes` */
-bool mw_tunes(int id);                     /* the phrase is built on it: the scale, the root and the groove */
+bool mw_tunes(int id);                     /* the phrase is built on it: the scale, the root, the groove, the bar, and whether it is in key */
 void mw_tune(mw_core *c);
-void mw_tune_one(mw_core *c, int id, double v); /* sets just that one, whatever the other two are in the live phrase */
+void mw_tune_one(mw_core *c, int id, double v); /* sets just that one, whatever the others are in the live phrase */
 void mw_text(const mw_core *c, int id, double v, char *out, size_t cap);
 void mw_do(mw_core *c, int what, uint64_t a, uint64_t b);
 /* A keep remembers the knobs it was kept with, all but Level. Going to a slot brings its own, and going back to the live
@@ -57,6 +58,12 @@ void mw_go(mw_core *c, int slot);
 void mw_hear(mw_core *c, int layer);       /* plays one of the phrase's samples once, by itself, while nothing plays */
 bool mw_edit_live(mw_core *c);             /* when a keep is playing, makes a copy of it the live phrase, knobs and all */
 int mw_slot_knobs(mw_core *c, int slot, double out[16]); /* density first, then break. 0 when it has none of its own */
+/* A pattern is the rhythm of a phrase without its samples, in a file of its own. `save` takes what is being heard. `use` puts
+ * one on the live phrase and returns the swing it was saved with, or -1 when the file isn't one. */
+extern NSString *const MWPattern;          /* its file's extension */
+NSString *mw_patterns(void);               /* the folder they are listed from */
+void mw_save_pattern(mw_core *c, NSString *path);
+bool mw_use_pattern(mw_core *c, NSString *path); /* false when it isn't one */
 NSString *mw_home(void);                   /* the folder for Marrow's own files */
 void mw_open(mw_core *c, NSArray<NSString *> *paths); /* folders, sound files or one .scl */
 void mw_export(mw_core *c, int kind, int bars, double bpm);

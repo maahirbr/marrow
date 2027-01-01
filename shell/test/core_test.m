@@ -141,7 +141,7 @@ int main(void)
             mw_do(c, what, (uint64_t)(i / 8 % 4), i % 16 < 8);
             mw_set(c, i % MW_SLOT, (i * 37 % 100) / 100.0);
             mw_go(c, i % 5);
-            if (i % 30 == 7) mw_set(c, MW_SCALE, i % 19), mw_set(c, MW_GROOVE, i % 60 == 37 ? 8 : i % 7), mw_tune(c);
+            if (i % 30 == 7) mw_set(c, MW_SCALE, i % 19), mw_set(c, MW_GROOVE, i % 60 == 37 ? 8 : i % 7), mw_set(c, MW_METER, i / 30 * 2 % 6), mw_set(c, MW_RAW, i / 30 % 2), mw_tune(c);
             usleep(i % 4 ? 3000 : 120000);
         }
         CHECK(mw_wait(c, 20), "120 presses finish");
@@ -157,7 +157,7 @@ int main(void)
         /* The same project in a second instance is the same sound, at any rate, even with a cold cache. */
         mw_go(c, 0);
         for (int i = 0; i < MW_PARAMS; i++) mw_set(c, i, MW_TABLE[i].def);
-        mw_set(c, MW_SCALE, 14), mw_set(c, MW_GROOVE, 3), mw_tune(c);
+        mw_set(c, MW_SCALE, 14), mw_set(c, MW_GROOVE, 3), mw_set(c, MW_METER, 3), mw_tune(c);
         mw_set(c, MW_SIZE, 0.9), mw_set(c, MW_SWING, 0.6);
         mw_do(c, MW_FORGET, 0, 0);
         mw_do(c, MW_KEEP, 2, 0);
@@ -173,7 +173,7 @@ int main(void)
             CHECK([mw_extra(d, @"palette") isEqual:@2], "the palette is saved");
             for (int slot = 0; slot < 4; slot += 3) {
                 mw_go(c, slot), mw_go(d, slot);
-                CHECK(mw_get(d, MW_SIZE) == (slot ? 0.9 : 0.45) && mw_get(d, MW_SWING) == 0.6 && mw_get(d, MW_GROOVE) == 3, "slot %d has its own knobs", slot);
+                CHECK(mw_get(d, MW_SIZE) == (slot ? 0.9 : 0.45) && mw_get(d, MW_SWING) == 0.6 && mw_get(d, MW_GROOVE) == 3 && mw_get(d, MW_METER) == 3, "slot %d has its own knobs", slot);
                 NSData *a = render(c, 48000, 4, 512), *b = render(d, 48000, 4, 512);
                 CHECK([a isEqual:b] && level(a) > 0.01, "slot %d sounds the same after loading (%.3f, %.3f)", slot, level(a), level(b));
             }
@@ -193,7 +193,7 @@ int main(void)
         NSMutableDictionary *odd = [NSJSONSerialization JSONObjectWithData:saved options:NSJSONReadingMutableContainers error:nil];
         odd[@"session"] = @"{\"files\":[]}", odd[@"knobs"] = @{@"density" : @"x", @"size" : @9e9}, odd[@"extra"] = @{@"folder" : @[ @3 ]};
         CHECK(mw_load(e, [NSJSONSerialization dataWithJSONObject:odd options:0 error:nil]) && mw_wait(e, 5), "odd values don't break it");
-        CHECK(mw_get(e, MW_SWING) == 0 && mw_get(e, MW_GROOVE) == 0, "a knob it doesn't know yet has its default");
+        CHECK(mw_get(e, MW_SWING) == 0 && mw_get(e, MW_GROOVE) == 0 && mw_get(e, MW_METER) == 0 && mw_get(e, MW_RAW) == 0, "a knob it doesn't know yet has its default");
         CHECK(mw_get(e, MW_SIZE) == 1 && mw_get(e, MW_DENSITY) == 0.6, "they are put in range");
         mw_destroy(e);
 
@@ -246,7 +246,7 @@ int main(void)
             CHECK(paths.count == (kind == MW_STEMS ? 3u : 1u), "export %d gave %lu files", kind, paths.count);
             for (NSString *at in paths) {
                 NSData *d = kind == MW_MIDI ? [NSData dataWithContentsOfFile:at] : mw_decode(at);
-                CHECK(kind == MW_MIDI ? d.length > 100 && !memcmp(d.bytes, "MThd", 4) : labs((long)d.length / 8 - 185806) < 2, "%s holds %lu bytes", at.lastPathComponent.UTF8String, d.length);
+                CHECK(kind == MW_MIDI ? d.length > 100 && !memcmp(d.bytes, "MThd", 4) : labs((long)d.length / 8 - (long)(185806 * 14 / 16)) < 2, "%s holds %lu bytes", at.lastPathComponent.UTF8String, d.length);
             }
             if (gone_dir) CHECK(![fm fileExistsAtPath:gone_dir], "the export before is cleared away");
             gone_dir = paths.firstObject.stringByDeletingLastPathComponent;
@@ -333,7 +333,7 @@ int main(void)
         /* Steps by hand are saved. Clearing in the middle of a scan stops it, and the folder is let go. */
         mw_open(v, @[ elsewhere ]);
         until(20, ^bool { return scanned(v); });
-        mw_do(v, MW_EDIT, 3, 9 + 16), mw_do(v, MW_DROP, 4, 0);
+        mw_do(v, MW_EDIT, 3, 9 + 32), mw_do(v, MW_DROP, 4, 0);
         NSData *byhand = mw_save(v);
         mw_core *u = mw_create(NULL, NULL);
         mw_load(u, byhand), mw_wait(u, 10);
