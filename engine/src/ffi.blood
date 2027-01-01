@@ -167,6 +167,7 @@ fn give(s: str, mut out: [u8]) -> u64 {
 /// for any of its kind and not one like it; a seed).
 /// 13 set something for one sample (layer, or layer + 32 as above; what + 4 * (value + 512), see `Session.set_trim`). 14 groove.
 /// 15 mute or solo (layer; 0 neither, 1 mute, 2 solo).
+/// 16 the random groove (0 another one; a seed. 1 how weird, or 33 to go on with the last change; 0 to 100).
 /// In 4, a scale of 31 or a root of 15 stays as it is.
 /// Returns 0 when there was nothing to do. Fill what is `missing` afterwards.
 @export("marrow_do") pub fn act(s: u64, what: u32, a: u64, b: u64) -> u32 {
@@ -211,6 +212,7 @@ fn give(s: str, mut out: [u8]) -> u64 {
             13 => b < 4096 && x.set_trim(a % 32, b % 4, (b / 4).to_i64() - 512, a >= 32)
             14 => x.set_groove(a)
             15 => x.set_mix(a, b)
+            16 => if a == 0 { x.roll(b) } else { x.set_weird(b, a >= 32) }
             _ => false
         }
         if did { 1 } else { 0 }
@@ -325,6 +327,11 @@ struct SlotView {
     period: f64
     root: u64
     groove: u64
+    weird: u64
+    /// How late each step is before any swing.
+    push: Vec<f32>
+    /// Swing moves the off-beats too.
+    eighths: bool
     layers: Vec<LayerView>
     chimera: Vec<Vec<f32>>
     parents: Vec<u64>
@@ -353,7 +360,7 @@ fn Sample.key_name(x: Sample) -> str {
 fn view_of_slot(p: Pool, r: Recipe, ph: Phrase) -> SlotView {
     let t = r.tuning()
     let out = SlotView {
-        scale: t.name.clone(), cents: t.cents.clone(), period: t.period, root: r.root, groove: r.groove, layers: [], chimera: []
+        scale: t.name.clone(), cents: t.cents.clone(), period: t.period, root: r.root, groove: r.groove, weird: if r.groove == RANDOM { r.weird } else { 50 }, push: ph.push.to_vec(), eighths: ph.eighths, layers: [], chimera: []
         parents: [ph.parents[0], ph.parents[1]], fill: [], fill_from: ph.fill_from
     }
     for k in r.picks {

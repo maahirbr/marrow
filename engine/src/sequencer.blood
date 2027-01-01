@@ -83,6 +83,9 @@ pub struct Recipe {
     own: Option<Scale>
     edits: Vec<Edit> = []
     groove: u64 = 0
+    /// What a random groove is made from: a seed, 0 for none yet, and how weird it is, 0 to 100.
+    beat: u64 = 0
+    weird: u64 = 50
     /// Which opened keep it goes back to, 0 for none. Only undo asks.
     opened: u64 = 0
 }
@@ -141,6 +144,10 @@ pub struct Phrase {
     /// Interleaved stereo at 48 kHz.
     pcm: Vec<f32>
     triplets: bool
+    /// Swing moves the off-beats too.
+    eighths: bool
+    /// How late each step is before any swing, in steps.
+    push: [f32; 16]
     /// What is set for each sample, used as its hits start. Not part of the stamp: a new one needs no new sounds.
     trims: [Trim; 25]
     /// The bed: a stereo loop at 48 kHz, `GHOST_FRAMES` long or empty.
@@ -148,7 +155,7 @@ pub struct Phrase {
 }
 
 pub fn Phrase.empty() -> Phrase {
-    Phrase { stamp: 0, hits: [], first: Vec.filled(STEPS + 1, 0), fill: [], fill_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], triplets: false, trims: [Trim {}; 25], ghost: [] }
+    Phrase { stamp: 0, hits: [], first: Vec.filled(STEPS + 1, 0), fill: [], fill_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], triplets: false, eighths: false, push: [0.0; 16], trims: [Trim {}; 25], ghost: [] }
 }
 
 fn below(mut s: u64, n: u64) -> u64 { std.num.min((audio.rng_u01(mut s).to_f64() * n.to_f64()).to_u64(), n - 1) }
@@ -184,6 +191,7 @@ fn Recipe.stamp(r: Recipe, p: Pool) -> u64 {
         h = std.hash.wymix(h ^ (if k.sample < p.samples.len() { p.samples[k.sample].pcm.len() } else { 0 }), 0x9e3779b97f4a7c15)
     }
     for x in [r.fill, r.scale, r.root, r.groove] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
+    if r.groove == RANDOM { for x in [r.beat, r.weird] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } }
     for e in r.edits { if !e.light() { for x in [e.layer, e.step, if e.on { 1 } else { 0 }, if e.sure { 1 } else { 0 }, (e.fx + 1).to_u64(), (e.note + 1).to_u64(), e.len.to_u64()] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } } }
     let t = r.tuning()
     for c in t.cents { h = std.hash.wymix(h ^ std.f64.to_bits(c), 0x9e3779b97f4a7c15) }
@@ -208,7 +216,7 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
     let some = false
     for x in p.samples { if x.open { some = true } }
     if !some { return r.clone() }
-    let out = Recipe { picks: [], fill: r.fill, scale: r.scale, root: r.root, own: r.own.clone(), edits: r.edits.clone(), groove: r.groove, opened: r.opened }
+    let out = Recipe { picks: [], fill: r.fill, scale: r.scale, root: r.root, own: r.own.clone(), edits: r.edits.clone(), groove: r.groove, beat: r.beat, weird: r.weird, opened: r.opened }
     if r.picks.is_empty() { out.fill = next_seed(mut s) }
     let taken: Vec<u64> = []
     for k in r.picks { if k.held { taken.push(k.sample) } }
@@ -228,7 +236,7 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
 /// New rhythms, slices and notes in every layer that isn't held. Samples stay, and so do changes by hand to held layers.
 pub fn Recipe.new_phrase(r: Recipe, seed: u64) -> Recipe {
     let s = seed
-    let out = Recipe { picks: [], fill: next_seed(mut s), scale: r.scale, root: r.root, own: r.own.clone(), groove: r.groove, opened: r.opened }
+    let out = Recipe { picks: [], fill: next_seed(mut s), scale: r.scale, root: r.root, own: r.own.clone(), groove: r.groove, beat: r.beat, weird: r.weird, opened: r.opened }
     for k in r.picks {
         out.picks.push(if k.held { k } else { Pick { rhythm: next_seed(mut s), colour: next_seed(mut s), takes: true, ..k } })
     }
@@ -412,7 +420,10 @@ fn gap_of(st: u64, from: u64) -> f32 {
 pub fn build(r: Recipe, p: Pool) -> Phrase {
     let out = Phrase.empty()
     out.stamp = r.stamp(p)
+    let beat = Beat.of(r.groove, r.beat, r.weird)
     out.triplets = r.groove == TRIPLETS
+    out.eighths = swings_eighths(r.groove)
+    out.push = beat.push
     out.trims = r.trims()
     let jobs = parts(r, p)
     let scale = r.tuning()
@@ -433,7 +444,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
         let mine = choose(p, k.sample, if family is .Texture { 2 } else { 4 }, scale, r.root, mut s, mut out.pcm)
         if mine.is_empty() { continue }
         let (pan_l, pan_r) = audio.equal_power_pan(if family is .Low { 0.0 } else { 1.2 * (unit(mut s) - 0.5) })
-        let steps = if r.groove == 0 { rhythm(family, l, k.rhythm) } else { groove_rhythm(r.groove, jobs[l], family, l, k.rhythm) }
+        let steps = if r.groove == 0 { rhythm(family, l, k.rhythm) } else { beat.rhythm(jobs[l], family, l, k.rhythm) }
         let drawn = steps.len()
         // A changed effect or note needs a hit to change, which another groove may not have here. Old projects count on more.
         for e in r.edits { if e.layer == l && e.on && !e.light() && (e.sure || r.groove == 0) && e.step < STEPS && on_grid(r.groove, e.step) { add_step(mut steps, e.step) } }
@@ -489,7 +500,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
                 // The root or the fifth, three or four octaves up from the lowest root.
                 comb_hz: (tonic * std.f64.exp2(3.0 + below(mut d, 2).to_f64() + pillars.cents[below(mut d, pillars.cents.len())] / 1200.0)).to_f32()
             }
-            if is_core(r.groove, jobs[l], st) {
+            if beat.is_core(jobs[l], st) {
                 h.density = 0.3 * joins
                 h.chance = 1.0
             }
@@ -685,7 +696,7 @@ fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, s
     let q = r.fill + 1
     let gap_at = 6 + 2 * below(mut q, 4)
     let beat = next_seed(mut s)
-    let steps = if r.groove == TRIPLETS { groove_rhythm(r.groove, .Other, .Tonal, CHIMERA.to_u64(), beat) } else { rhythm(.Tonal, CHIMERA.to_u64(), beat) }
+    let steps = if r.groove == TRIPLETS { Beat.of(r.groove, 0, 0).rhythm(.Other, .Tonal, CHIMERA.to_u64(), beat) } else { rhythm(.Tonal, CHIMERA.to_u64(), beat) }
     for i in 0..steps.len() {
         let at = steps[i]
         let c = made[below(mut s, made.len())]
@@ -769,7 +780,32 @@ pub fn Session.set_groove(mut s: Session, groove: u64) -> bool {
     if groove >= GROOVES || groove == s.now.groove { return false }
     let r = s.now.clone()
     r.groove = groove
+    if groove == RANDOM && r.beat == 0 { r.beat = r.fill | 1 }
     s.change(r)
+    true
+}
+
+/// Another random groove, as weird as the last one. Samples, notes and changes by hand stay.
+pub fn Session.roll(mut s: Session, seed: u64) -> bool {
+    if s.now.groove != RANDOM { return false }
+    let r = s.now.clone()
+    let was = Beat.of(RANDOM, r.beat, r.weird)
+    let dice = seed
+    // A press that changes nothing would seem broken.
+    for _ in 0..16u64 {
+        r.beat = next_seed(mut dice) | 1
+        if Beat.of(RANDOM, r.beat, r.weird) != was { break }
+    }
+    s.change(r)
+    true
+}
+
+/// How weird the random groove is, 0 to 100.
+pub fn Session.set_weird(mut s: Session, v: u64, more: bool) -> bool {
+    if s.now.groove != RANDOM || v > 100 || v == s.now.weird { return false }
+    let r = s.now.clone()
+    r.weird = v
+    if more { s.now = r } else { s.change(r) }
     true
 }
 
@@ -907,6 +943,8 @@ pub fn Session.clear(mut s: Session) {
     r.root = s.now.root
     r.own = s.now.own.clone()
     r.groove = s.now.groove
+    r.beat = s.now.beat
+    r.weird = s.now.weird
     r.opened = s.now.opened
     s.change(r)
     s.let_go()
@@ -1113,7 +1151,7 @@ pub fn Session.restore(mut s: Session, text: str) -> bool {
 const OLD_SCALES: [u64; 20] = [0, 1, 4, 14, 15, 1, 2, 2, 10, 0, 5, 5, 3, 2, 11, 4, 12, 14, 18, 19]
 
 fn usable(r: Recipe, files: u64) -> bool {
-    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 || r.groove >= GROOVES { return false }
+    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 || r.groove >= GROOVES || r.weird > 100 { return false }
     for k in r.picks {
         if k.sample >= files || k.mix > SOLO { return false }
         for (v, range) in [(k.level, TRIM_RANGE[0]), (k.shift, TRIM_RANGE[1]), (k.pan, TRIM_RANGE[2]), (k.size, TRIM_RANGE[3])] { if v < range.0 || v > range.1 { return false } }

@@ -137,11 +137,11 @@ int main(void)
         for (int i = 0; i < 120; i++) {
             const int what = (int[]){MW_NEW_PHRASE, MW_NEW_SOUNDS, MW_UNDO, MW_KEEP, MW_HOLD, MW_REDO, MW_NEW_PHRASE, MW_FORGET}[i % 8];
             if (i % 8 == 4) mw_edit_live(c), mw_do(c, MW_TRIM, (uint64_t)(i % 24), (uint64_t)(4 * (512 - i % 30))), mw_do(c, MW_REROLL, (uint64_t)(i % 24), 0);
-            mw_set(c, MW_SWING, (i % 11) / 10.0);
+            mw_set(c, MW_SWING, (i % 11) / 10.0), mw_do(c, MW_BEAT, (uint64_t)(i % 2), (uint64_t)i % 100);
             mw_do(c, what, (uint64_t)(i / 8 % 4), i % 16 < 8);
             mw_set(c, i % MW_SLOT, (i * 37 % 100) / 100.0);
             mw_go(c, i % 5);
-            if (i % 30 == 7) mw_set(c, MW_SCALE, i % 19), mw_set(c, MW_GROOVE, i % 7), mw_tune(c);
+            if (i % 30 == 7) mw_set(c, MW_SCALE, i % 19), mw_set(c, MW_GROOVE, i % 60 == 37 ? 8 : i % 7), mw_tune(c);
             usleep(i % 4 ? 3000 : 120000);
         }
         CHECK(mw_wait(c, 20), "120 presses finish");

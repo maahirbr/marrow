@@ -127,6 +127,8 @@ pub struct Engine {
     /// The Drift knob as each recent step found it. A hit's time must not move once it is near.
     drifts: [f32; 8]
     swings: [f32; 8]
+    /// And how late its phrase had it, or a phrase that comes in halfway could lose a hit or play it twice.
+    pushes: [f32; 8]
     drift_to: i64
     slot: u64
     slot_before: u64
@@ -183,6 +185,7 @@ pub fn Engine.new(sr: f64) -> Engine {
         done: -0.01
         drifts: [0.0; 8]
         swings: [0.0; 8]
+        pushes: [0.0; 8]
         drift_to: 0
         slot: 0
         slot_before: 0
@@ -448,10 +451,12 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
         if s > e.drift_to {
             e.drifts[wrap(s, 8).to_u64()] = audio.clamp_f32(p.drift, 0.0, 1.0)
             e.swings[wrap(s, 8).to_u64()] = p.swing
+            e.pushes[wrap(s, 8).to_u64()] = bank.slots[slot].push[st]
             e.drift_to = s
         }
         let drift = e.drifts[wrap(s, 8).to_u64()]
         let swing = e.swings[wrap(s, 8).to_u64()]
+        let lag = bank.slots[slot].lag_at(st, swing, e.pushes[wrap(s, 8).to_u64()])
         let (answering, landing) = turnaround(bank.slots[slot], bar, st, p)
         // Nothing steps back for a chimera that isn't there, or isn't heard.
         let q = if bank.slots[slot].chimera.is_empty() || bank.slots[slot].trims[LAYERS].mute { Params { morph: 0.0, ..p } } else { p }
@@ -459,13 +464,13 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
             for i in bank.slots[slot].first[st]..bank.slots[slot].first[st + 1] {
                 let h = bank.slots[slot].hits[i]
                 if !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
-                let time = s.to_f64() + bank.slots[slot].delay(st, h.late, drift, swing).to_f64()
+                let time = s.to_f64() + std.num.min(LATEST, lag + h.late * drift).to_f64()
                 free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, time, due, rate, q))
             }
             for i in 0..bank.slots[slot].chimera.len() {
                 let h = bank.slots[slot].chimera[i]
                 if h.step != st || !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
-                let time = s.to_f64() + bank.slots[slot].delay(st, h.late, drift, swing).to_f64()
+                let time = s.to_f64() + std.num.min(LATEST, lag + h.late * drift).to_f64()
                 free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, time, due, rate, p))
             }
         }
@@ -473,7 +478,7 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
             let step = if landing { STEPS } else { st }
             for i in 0..bank.slots[slot].fill.len() {
                 let h = bank.slots[slot].fill[i]
-                if h.step == step { free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, s.to_f64() + bank.slots[slot].lag(st, swing).to_f64(), due, rate, q)) }
+                if h.step == step { free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, s.to_f64() + lag.to_f64(), due, rate, q)) }
             }
         }
     }

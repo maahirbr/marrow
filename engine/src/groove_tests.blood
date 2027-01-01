@@ -6,6 +6,7 @@ test "a groove's own steps always play, in the layers that lead" {
         assert s.set_groove(groove) && !s.set_groove(groove)
         let ph = s.finish()
         let jobs = parts(s.now, s.pool)
+        let beat = Beat.of(groove, s.now.beat, s.now.weird)
         for part in [Part.Kick, Part.Snare, Part.Hat] {
             let n: u64 = 0
             for j in jobs { if j == part { n += 1 } }
@@ -13,7 +14,7 @@ test "a groove's own steps always play, in the layers that lead" {
             for l in 0..LAYERS {
                 if jobs[l] != part { continue }
                 for st in 0..STEPS {
-                    if !is_core(groove, part, st) { continue }
+                    if !beat.is_core(part, st) { continue }
                     let .Some(h) = at_step(ph, l, st) else { assert false }
                     assert h.chance == 1.0 && h.density < 0.31
                 }
@@ -34,7 +35,7 @@ test "triplets leave the fourth step of a beat alone, in every layer, the blend 
     assert !ph.hits.is_empty() && !ph.fill.is_empty()
     for list in [ph.hits.clone(), ph.chimera.clone(), ph.fill.clone()] { for h in list { assert h.step % 4 != 3 } }
     assert ph.fill_from < STEPS && ph.fill[ph.fill.len() - 1].step == STEPS
-    for st in 0..12u64 { assert ((st / 3 * 4 + st % 3).to_f32() + ph.lag(st / 3 * 4 + st % 3, 1.0) - st.to_f32() * 4.0 / 3.0).abs() < 0.0001 }
+    for st in 0..12u64 { assert ((st / 3 * 4 + st % 3).to_f32() + ph.lag(st / 3 * 4 + st % 3, 0.0) - st.to_f32() * 4.0 / 3.0).abs() < 0.0001 }
 }
 
 test "swing moves every second step, and turning it never loses or doubles a hit" {
@@ -409,5 +410,118 @@ test "the dice on a sample that was never found go by its layer" {
         s.reroll(0, seed, false)
         assert s.pool.samples[s.now.picks[0].sample].role.family() is .Low || s.now.picks[0].sample == t.picks[0].sample
         s.now = t
+    }
+}
+
+test "swing can be heard in every groove, and never changes the order of the steps" {
+    for groove in 1..GROOVES {
+        let s = session(3)
+        s.set_groove(groove)
+        let ph = s.finish()
+        let beat = Beat.of(groove, s.now.beat, s.now.weird)
+        let moved: u64 = 0
+        for st in 0..STEPS { for part in [Part.Kick, Part.Snare, Part.Hat] { if beat.is_core(part, st) && ph.lag(st, 0.67) > ph.lag(st, 0.0) + 0.1 { moved += 1 } } }
+        assert moved >= 2
+        if groove == RANDOM { continue }
+        for swing in [0.0f32, 0.3, 0.67, 1.0] {
+            let last: f32 = -1.0
+            for st in 0..STEPS {
+                if !on_grid(groove, st) { continue }
+                let at = st.to_f32() + ph.lag(st, swing)
+                assert at > last && ph.lag(st, swing) < 1.0
+                last = at
+            }
+        }
+    }
+    // Triplets drag their last two.
+    let t = session(3)
+    t.set_groove(TRIPLETS)
+    let ph = t.finish()
+    assert (ph.lag(1, 1.0) - 0.8333).abs() < 0.001 && (ph.lag(2, 1.0) - 0.9667).abs() < 0.001 && ph.lag(0, 1.0) == 0.0
+    // A triplet shuffle: the off-beat hat of four on the floor, two thirds into the beat.
+    let s = session(3)
+    s.set_groove(1)
+    assert (2.0 + s.finish().lag(2, 2.0 / 3.0) - 8.0 / 3.0).abs() < 0.0001
+}
+
+test "cumbia has its scraper, and its bass leans on one, three and four" {
+    let b = Beat.of(7, 0, 0)
+    for st in 0..STEPS { assert b.is_core(.Hat, st) == (st % 4 != 1) && b.is_core(.Kick, st) == (st % 4 == 0) && b.is_core(.Snare, st) == (st % 4 == 2) }
+    let on: u64 = 0
+    for seed in 0..100u64 { for st in b.rhythm(.Other, .Low, 7, seed) { if st == 0 || st == 8 || st == 12 { on += 1 } } }
+    assert on > 220
+}
+
+test "a random groove holds together however weird it is" (seed: u64) {
+    for weird in [0u64, 30, 60, 100] {
+        let b = Beat.of(RANDOM, seed, weird)
+        assert b == Beat.of(RANDOM, seed, weird)
+        assert b.is_core(.Kick, 0) && b.push[0] == 0.0 && b.snare.contains(9) && b.hat.contains(9)
+        for x in b.push { assert x >= 0.0 && x < 0.9 && (weird > 0 || x == 0.0) }
+    }
+}
+
+test "weird makes the grooves odd" {
+    let odd: [u64; 3] = [0; 3]
+    for k in 0..3u64 {
+        for seed in 0..200u64 {
+            let b = Beat.of(RANDOM, seed, k * 50)
+            for st in 0..STEPS { if b.push[st] > 0.0 || (b.is_core(.Snare, st) && st % 4 != 0) || (b.is_core(.Kick, st) && st % 2 == 1) { odd[k] += 1 } }
+        }
+    }
+    assert odd[0] == 0 && odd[1] > 300 && odd[2] * 2 > 3 * odd[1]
+}
+
+test "the dice always gives another groove, and undo, keeps and projects have them" (seed: u64) {
+    let s = session(3)
+    assert !s.roll(1) && !s.set_weird(20, false)
+    s.set_groove(RANDOM)
+    assert s.now.beat != 0 && s.set_weird(0, false) && !s.set_weird(0, false) && !s.set_weird(101, false)
+    let was = s.now.clone()
+    let a = Beat.of(RANDOM, was.beat, 0)
+    assert s.roll(seed) && Beat.of(RANDOM, s.now.beat, 0) != a && same_picks(s.now, was)
+    assert s.now.stamp(s.pool) != was.stamp(s.pool)
+    let rolled = s.now.beat
+    s.keep(0)
+    assert s.undo() && s.now.beat == was.beat
+    s.new_phrase(seed)
+    assert s.now.beat == was.beat
+    s.new_sounds(seed)
+    assert s.now.beat == was.beat && s.now.weird == 0
+    s.open_keep(0)
+    assert s.now.beat == rolled
+    let t = Session.new(band())
+    assert t.restore(s.save()) && t.next_saved() && t.now.beat == rolled && t.now.weird == 0
+}
+
+test "every hit of a random groove plays once, whatever the swing and drift" (seed: u64) {
+    let s = session(3)
+    s.set_groove(RANDOM)
+    s.set_weird(100, false)
+    s.roll(seed)
+    let ph = s.finish()
+    assert ph.push == Beat.of(RANDOM, s.now.beat, 100).push
+    for st in 0..STEPS {
+        assert ph.lag(st, 1.0) < 1.0
+        let b = one([Hit { late: 0.4, ..hit(st, 2400) }], flat())
+        b.slots[0].push = ph.push
+        b.slots[0].eighths = true
+        for swing in [0.0f32, 1.0] { assert starts(play(mut Engine.new(48000.0), b, Params { swing, drift: 1.0, ..EXACT }, 96000, 512).l) == 1 }
+    }
+}
+
+test "a step that is pushed is heard late, and once when the phrase changes halfway" {
+    let late = one([hit(3, 2400)], flat())
+    late.slots[0].push[3] = 0.8
+    let plain = one([hit(3, 2400)], flat())
+    let t = play(mut Engine.new(48000.0), late, EXACT, 40000, 512)
+    assert t.l[22798] == 0.0 && t.l[22900] > 0.1
+    for turn in [17000u64, 18100, 20000, 22700, 22900] {
+        for first in [true, false] {
+            let e = Engine.new(48000.0)
+            let x = play(mut e, if first { late } else { plain }, EXACT, turn, 100)
+            for v in play(mut e, if first { plain } else { late }, EXACT, 40000 - turn, 100).l { x.l.push(v) }
+            assert starts(x.l) == 1
+        }
     }
 }

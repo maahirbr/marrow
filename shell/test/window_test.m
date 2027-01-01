@@ -353,7 +353,7 @@ int main(int argc, char **argv)
 
         /* Groove and swing. */
         NSMenu *grooves = [w menuFor:MW_GROOVE];
-        CHECK(grooves.numberOfItems == 7, "7 grooves");
+        CHECK(grooves.numberOfItems == 9, "9 grooves");
         drag(@"swing", 20, 0, 0);
         CHECK(mw_get(c, MW_SWING) > 0.5 && mw_get(c, MW_SWING) < 1, "swing is a slider: %.2f", mw_get(c, MW_SWING));
         mw_set(c, MW_SWING, 0);
@@ -366,6 +366,33 @@ int main(int argc, char **argv)
         click(@"undo");
         mw_wait(c, 5);
         CHECK(mw_get(c, MW_GROOVE) == 0, "undo takes the groove back");
+
+        /* A random groove, its dice, and how weird it is. */
+        spin(0.1);
+        CHECK(at(@"beat").x < 0 && at(@"weird").x < 0, "the dice is there for a random groove only");
+        [[w menuFor:MW_GROOVE] performActionForItemAtIndex:8];
+        mw_wait(c, 5);
+        spin(0.1);
+        NSString *(^beat)(void) = ^{ return [slots(c)[0][@"layers"] valueForKey:@"hits"]; };
+        id first_beat = beat();
+        NSArray *first_names = [slots(c)[0][@"layers"] valueForKey:@"name"];
+        click(@"beat");
+        mw_wait(c, 5);
+        spin(0.1);
+        CHECK(![beat() isEqual:first_beat] && [[slots(c)[0][@"layers"] valueForKey:@"name"] isEqual:first_names], "the dice rolls another groove for the same samples");
+        drag(@"weird", 20, 0, 0);
+        mw_wait(c, 5);
+        spin(0.1);
+        const int weird = [slots(c)[0][@"weird"] intValue];
+        CHECK(weird > 80 && [js(@"view.slots[0].weird") intValue] == weird, "weird is a slider: %d", weird);
+        CHECK([js(@"boxes.find(b => b.id === 'swing').x + 82 + 40 < boxes.find(b => b.id === 'undo').x") boolValue], "the top line has room for it");
+        click(@"undo");
+        mw_wait(c, 5);
+        CHECK([slots(c)[0][@"weird"] intValue] == 50, "a whole drag is one undo step");
+        CHECK([js(@"(() => { const was = press, v = JSON.parse(JSON.stringify(view)); press = { b: { weird: 1 } }; view.slots[0].weird = 77; marrow.view(v); const now = view.slots[0].weird; press = was; view.slots[0].weird = 50; return now; })()") intValue] == 77, "an older answer doesn't move it in the hand");
+        click(@"undo"), click(@"undo");
+        mw_wait(c, 5);
+        CHECK(mw_get(c, MW_GROOVE) == 0, "and back to free");
         spin(0.1);
         click(@"undo");
         mw_wait(c, 5);

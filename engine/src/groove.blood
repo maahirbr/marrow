@@ -2,41 +2,118 @@
 /// rest to chance. Swing is a knob and acts on any groove while it plays.
 namespace marrow
 
-/// 0 is free: every rhythm is drawn by chance.
-pub const GROOVES: u64 = 7
+/// 0 is free: every rhythm is drawn by chance. Projects store these numbers, so only append.
+pub const GROOVES: u64 = 9
 /// Plays three hits to a beat. The fourth step of each beat isn't used.
 pub const TRIPLETS: u64 = 6
+/// Made up by the dice, see `made_up`.
+pub const RANDOM: u64 = 8
 
-pub fn groove_name(g: u64) -> str { ["Free", "Four on the floor", "Half-time", "Breakbeat", "2-step", "Dembow", "Triplets"][g].clone() }
+pub fn groove_name(g: u64) -> str { ["Free", "Four on the floor", "Half-time", "Breakbeat", "2-step", "Dembow", "Triplets", "Cumbia", "Random"][g].clone() }
 
 /// A layer's job in a groove. The first layer of each kind leads and plays the pattern itself.
 @derive(Copy, Eq)
 pub enum Part { Kick, Snare, Hat, Other }
 
-/// Sixteen steps. 9 is always there, 1 to 8 is how likely a step is to join, 0 is left alone.
-fn pattern(groove: u64, part: Part) -> str {
-    match part {
-        .Kick => ["", "9000900090009001", "9001002000310200", "9090000000990000", "9000000000900200", "9000900090009000", "9000002090000020"][groove].clone()
-        .Snare => ["", "0000900000009010", "0000000090000001", "0000900609009004", "0000900200009010", "0009009000090090", "0000900000009020"][groove].clone()
-        .Hat => ["", "1090109010901092", "9090909090909191", "9090909090909090", "0092009200920092", "9090909090909090", "9290929092909290"][groove].clone()
-        .Other => ""
+/// A groove's patterns, sixteen steps each. 9 is always there, 1 to 8 is how likely a step is to join, 0 is left alone.
+@derive(Eq)
+pub struct Beat {
+    groove: u64
+    kick: Vec<u64>
+    snare: Vec<u64>
+    hat: Vec<u64>
+    /// Where the low sounds that don't lead like to be.
+    low: Vec<u64>
+    /// How late each step is, in steps.
+    push: [f32; 16]
+}
+
+fn row(p: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in std.bytes.of_str(p) { out.push((c - 48).to_u64()) }
+    out
+}
+
+const EMPTY: str = "0000000000000000"
+
+/// `seed` and `weird`, 0 to 100, only count for a random one.
+pub fn Beat.of(groove: u64, seed: u64, weird: u64) -> Beat {
+    if groove == RANDOM { return made_up(seed, weird.to_f32() / 100.0) }
+    let kick = row([EMPTY, "9000900090009001", "9001002000310200", "9090000000990000", "9000000000900200", "9000900090009000", "9000002090000020", "9000900090009000"][groove])
+    Beat {
+        groove
+        snare: row([EMPTY, "0000900000009010", "0000000090000001", "0000900609009004", "0000900200009010", "0009009000090090", "0000900000009020", "0090009000900090"][groove])
+        // Cumbia's is the scraper: one long, two short.
+        hat: row([EMPTY, "1090109010901092", "9090909090909191", "9090909090909090", "0092009200920092", "9090909090909090", "9290929092909290", "9099909990999099"][groove])
+        // Its bass plays one, three and four.
+        low: if groove == 7 { row("9000000090009000") } else { kick.clone() }
+        kick
+        push: [0.0; 16]
     }
 }
 
-fn digit(p: str, st: u64) -> f64 { (std.bytes.of_str(p)[st] - 48).to_f64() }
+const PLAIN_KICKS: [str; 6] = ["9000900090009000", "9000000090000000", "9000000000900200", "9000002090000020", "9002000090200000", "9000001000900000"]
+/// A bar cut into uneven groups: 3+3+2 twice, 5+5+6, 3+3+4+3+3, 7+5+4, 5+3+5+3, 3+3+3+3+4, 4+3+4+5.
+const ODD_KICKS: [str; 7] = ["9009009090090090", "9000090000900000", "9009009000900900", "9000000900009000", "9000090090000900", "9009009009009000", "9000900900090000"]
+const PLAIN_SNARES: [str; 4] = ["0000900000009000", "0000000090000000", "0000900200009010", "0001900000009003"]
+const PLAIN_HATS: [str; 4] = ["9090909090909090", "1090109010901090", "9290929092909292", "9099909990999099"]
+
+/// Throw number `n`, 0 to 1. The same seed always throws the same.
+fn throw(seed: u64, n: u64) -> f32 {
+    let s = audio.hash_event_seed(seed, n.to_u32(), 11)
+    unit(mut s)
+}
+
+fn one_of(seed: u64, n: u64, of: u64) -> u64 { std.num.min((throw(seed, n) * of.to_f32()).to_u64(), of - 1) }
+
+/// A groove out of the dice. Every choice has a throw of its own, so turning `weird` changes one thing after another.
+fn made_up(seed: u64, weird: f32) -> Beat {
+    let kick = if throw(seed, 0) < weird { row(ODD_KICKS[one_of(seed, 1, 7)]) } else { row(PLAIN_KICKS[one_of(seed, 2, 6)]) }
+    let push: [f32; 16] = [0.0; 16]
+    // Snares in the wrong place, and some that rush: a step early, and late for that step.
+    let plain = row(PLAIN_SNARES[one_of(seed, 3, 4)])
+    let snare = row(EMPTY)
+    for st in 0..STEPS {
+        if plain[st] != 9 {
+            snare[st] = std.num.max(snare[st], plain[st])
+            continue
+        }
+        let at = st
+        if throw(seed, 20 + st) < 0.8 * weird { at = st + [13u64, 14, 15, 17, 18, 19][one_of(seed, 40 + st, 6)] - STEPS }
+        if at > 1 && throw(seed, 60 + st) < 0.4 * weird {
+            at -= 1
+            push[at] = 0.7 + 0.15 * throw(seed, 80 + st)
+        }
+        snare[at] = 9
+    }
+    // Hats with holes and bursts.
+    let hat = row(PLAIN_HATS[one_of(seed, 4, 4)])
+    for st in 0..STEPS { if hat[st] == 9 && throw(seed, 100 + st) < 0.45 * weird { hat[st] = 2 } }
+    for i in 0..2u64 {
+        if throw(seed, 5 + i) >= 0.85 * weird { continue }
+        let from = one_of(seed, 7 + i, 13)
+        for st in from..(from + 3 + one_of(seed, 9 + i, 2)) { if st < STEPS { hat[st] = 9 } }
+    }
+    if !hat.contains(9) { hat[2] = 9 }
+    // Steps that drag. Never the first, which holds it all together.
+    for st in 1..STEPS { if push[st] == 0.0 && throw(seed, 120 + st) < 0.35 * weird { push[st] = (0.15 + 0.35 * throw(seed, 140 + st)) * weird } }
+    Beat { groove: RANDOM, low: kick.clone(), kick, snare, hat, push }
+}
+
+fn Beat.weight(b: Beat, part: Part, st: u64) -> u64 { match part { .Kick => b.kick[st], .Snare => b.snare[st], .Hat => b.hat[st], .Other => 0 } }
 
 /// Whether the groove uses this step at all.
 pub fn on_grid(groove: u64, st: u64) -> bool { groove != TRIPLETS || st % 4 != 3 }
 
 /// A step the leading layer always plays.
-pub fn is_core(groove: u64, part: Part, st: u64) -> bool { groove != 0 && part != .Other && digit(pattern(groove, part), st) == 9.0 }
+pub fn Beat.is_core(b: Beat, part: Part, st: u64) -> bool { b.weight(part, st) == 9 }
 
 /// How strongly a step draws a layer that doesn't lead.
-fn lean(groove: u64, family: Family, st: u64) -> f64 {
-    if !on_grid(groove, st) { return 0.0 }
+fn Beat.lean(b: Beat, family: Family, st: u64) -> f64 {
+    if !on_grid(b.groove, st) { return 0.0 }
     match family {
-        .Low => 0.2 + digit(pattern(groove, .Kick), st)
-        .Percussive => 0.5 + 0.5 * digit(pattern(groove, .Hat), st) + 0.3 * digit(pattern(groove, .Snare), st)
+        .Low => 0.2 + b.low[st].to_f64()
+        .Percussive => 0.5 + 0.5 * b.hat[st].to_f64() + 0.3 * b.snare[st].to_f64()
         _ => pull(family, st)
     }
 }
@@ -71,10 +148,10 @@ pub fn parts(r: Recipe, p: Pool) -> Vec<Part> {
 }
 
 /// Steps in the order they join as Density rises: the pattern's own, then others it leaves room for.
-pub fn groove_rhythm(groove: u64, part: Part, family: Family, layer: u64, seed: u64) -> Vec<u64> {
+pub fn Beat.rhythm(b: Beat, part: Part, family: Family, layer: u64, seed: u64) -> Vec<u64> {
     let s = seed
     let out: Vec<u64> = []
-    for st in 0..STEPS { if is_core(groove, part, st) { out.push(st) } }
+    for st in 0..STEPS { if b.is_core(part, st) { out.push(st) } }
     // The first low layer always has the downbeat.
     if layer == 0 { add_step(mut out, 0) }
     let most = if part != .Other { std.num.min(out.len() + 2, 10) } else { match family { .Low => 3u64, .Percussive => 5, .Tonal => 6, .Texture => 3 } }
@@ -82,7 +159,7 @@ pub fn groove_rhythm(groove: u64, part: Part, family: Family, layer: u64, seed: 
         let total: f64 = 0.0
         let weight: Vec<f64> = []
         for st in 0..STEPS {
-            let w = if out.contains(st) || !on_grid(groove, st) { 0.0 } else if part != .Other { digit(pattern(groove, part), st) } else { lean(groove, family, st) }
+            let w = if out.contains(st) || !on_grid(b.groove, st) { 0.0 } else if part != .Other { b.weight(part, st).to_f64() } else { b.lean(family, st) }
             weight.push(w)
             total += w
         }
@@ -100,17 +177,33 @@ pub fn groove_rhythm(groove: u64, part: Part, family: Family, layer: u64, seed: 
     out
 }
 
-/// How late step `st` of the bar is, in steps. Triplets are spread over the beat. Swing moves every second step, to
-/// half a step late at the most: two thirds of the way is a triplet shuffle.
+/// Whether swing moves the off-beats too. These grooves have little or nothing on the steps between.
+pub fn swings_eighths(groove: u64) -> bool { groove == 1 || groove == 2 || groove == 4 || groove == RANDOM }
+
+/// How late step `st` of the bar is, in steps, and never a whole one. Swing moves every second step, to half a step late
+/// at the most. Where it moves the off-beats too, the half of the beat after them gets shorter, so the order stays. Two
+/// thirds of the way is a triplet shuffle in both. Triplets are spread over the beat, and swing drags their last two.
 @budget(max_heap_allocs: 0)
-pub fn Phrase.lag(ph: Phrase, st: u64, swing: f32) -> f32 {
-    if ph.triplets { return (st % 4).to_f32() / 3.0 }
-    if st % 2 == 1 { 0.5 * audio.clamp_f32(swing, 0.0, 1.0) } else { 0.0 }
+pub fn Phrase.lag(ph: Phrase, st: u64, swing: f32) -> f32 { ph.lag_at(st, swing, ph.push[st % STEPS]) }
+
+/// The same with another phrase's `push`: a step that has begun keeps the one it began with.
+@budget(max_heap_allocs: 0)
+pub fn Phrase.lag_at(ph: Phrase, st: u64, swing: f32, push: f32) -> f32 {
+    let s = audio.clamp_f32(swing, 0.0, 1.0)
+    let at = st % 4
+    let late: f32 = if ph.triplets {
+        at.to_f32() / 3.0 + s * (if at == 1 { 0.5 } else if at == 2 { 0.3 } else { 0.0 })
+    } else if at % 2 == 1 { 0.5 * s } else if ph.eighths && at == 2 { s } else { 0.0 }
+    std.num.min(LATEST, late + push)
 }
 
-/// When a hit starts, in steps after its own. Never a whole step, or the engine would miss it.
+/// The latest a hit can start, in steps after its own. Not a whole step, or the engine would miss it, and clear of the
+/// hundredth that a start looks back, or the last step would sound there too.
+pub const LATEST: f32 = 0.98
+
+/// When a hit starts, in steps after its own.
 @budget(max_heap_allocs: 0)
-pub fn Phrase.delay(ph: Phrase, st: u64, late: f32, drift: f32, swing: f32) -> f32 { std.num.min(0.99, ph.lag(st, swing) + late * drift) }
+pub fn Phrase.delay(ph: Phrase, st: u64, late: f32, drift: f32, swing: f32) -> f32 { std.num.min(LATEST, ph.lag(st, swing) + late * drift) }
 
 /// What the user set for one sample, ready to use on its hits.
 @derive(Copy)

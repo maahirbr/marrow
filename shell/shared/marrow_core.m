@@ -20,7 +20,7 @@ const mw_param MW_TABLE[MW_PARAMS] = {
     [MW_SCALE] = {"scale", "Scale", 19, 1, true},
     [MW_ROOT] = {"root", "Key", 11, 2, true},
     [MW_SWING] = {"swing", "Swing", 1, 0, false},
-    [MW_GROOVE] = {"groove", "Groove", 6, 0, true},
+    [MW_GROOVE] = {"groove", "Groove", 8, 0, true},
 };
 /* The knobs a keep remembers. */
 static const int KEPT[] = {MW_DENSITY, MW_BREAK, MW_SIZE, MW_PITCH, MW_MORPH, MW_DRIFT, MW_GHOST_LEVEL, MW_GHOST, MW_FILL, MW_SWING};
@@ -715,7 +715,7 @@ void mw_do(mw_core *c, int what, uint64_t a, uint64_t b)
     if (what < MW_NEW_PHRASE || what >= MW_DOS) return;
     if (what == MW_KEEP && a < 4) store(c, &c->kept[a + 1]);
     if (what == MW_FORGET && a < 4) atomic_store(&c->kept[a + 1].set, false);
-    push(c, what, what == MW_NEW_PHRASE || what == MW_NEW_SOUNDS ? dice() : a, what == MW_REROLL ? dice() : b, nil);
+    push(c, what, what == MW_NEW_PHRASE || what == MW_NEW_SOUNDS ? dice() : a, what == MW_REROLL || (what == MW_BEAT && a == 0) ? dice() : b, nil);
 }
 
 void mw_open(mw_core *c, NSArray<NSString *> *paths) { if (paths.count) push(c, JOB_OPEN, 0, 0, [paths copy]); }

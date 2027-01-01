@@ -20,7 +20,7 @@
  * Everything is drawn at 900 x 608 and scaled to the window. */
 const W = 900, H = 608;
 const DENSITY = 0, BREAK = 1, SIZE = 2, PITCH = 3, MORPH = 4, DRIFT = 5, GHOST_LEVEL = 6, LEVEL = 7, GHOST = 8, FILL = 9, SLOT = 10, SCALE = 11, ROOT = 12, SWING = 13, GROOVE = 14, TRIPLETS = 6;
-const NEW_PHRASE = 0, NEW_SOUNDS = 1, UNDO = 2, REDO = 3, HOLD = 5, KEEP = 6, FORGET = 7, EDIT = 8, DROP = 9, CLEAR = 10, REROLL = 12, TRIM = 13, MIX = 15, MUTED = 1, SOLO = 2;
+const NEW_PHRASE = 0, NEW_SOUNDS = 1, UNDO = 2, REDO = 3, HOLD = 5, KEEP = 6, FORGET = 7, EDIT = 8, DROP = 9, CLEAR = 10, REROLL = 12, TRIM = 13, MIX = 15, BEAT = 16, RANDOM = 8, MUTED = 1, SOLO = 2;
 const FX = ['', 'r', 's', 'f', 'c', 'd', 'b', 't'], FX_NAMES = ['no effect', 'reverse', 'stutter', 'freeze', 'comb', 'delay', 'buzz', 'tape stop'];
 const NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -40,7 +40,7 @@ const canvas = document.getElementById('c'), ctx = canvas.getContext('2d'), entr
 const post = m => { const w = window.webkit; if (w) w.messageHandlers.marrow.postMessage(m); else marrow.sent.push(m); };
 
 let view = null;
-const GROOVE_NAMES = ['free', 'four on the floor', 'half-time', 'breakbeat', '2-step', 'dembow', 'triplets'];
+const GROOVE_NAMES = ['free', 'four on the floor', 'half-time', 'breakbeat', '2-step', 'dembow', 'triplets', 'cumbia', 'random'];
 let S = { p: [0.6, 0.2, 0.45, 0.35, 0.4, 0.2, 0.5, 0.5, 1, 1, 0, 1, 2, 0, 0], defs: [], texts: [], k: [[], [], [], [], []], seen: true, pos: -1, slot: 0, bpm: 120, app: true, host: false, play: false, scan: 0, of: 0, fail: false, pal: 0, exp: false };
 let P = PALETTES[0];
 let fxView = false, help = false, all = false, choosing = false, sel = -1, pin = null, hint = 1, bars = 1, scale = 1, dpr = 1;
@@ -165,8 +165,10 @@ const HELP = {
   empty: ['Empty', 'Frees this place.'],
   swap: ['Replace', 'Puts what you hear now in this place.'],
   keep: ['Keep', 'Saves what you hear, knobs and all, in the next free place.'],
-  groove: ['Groove', 'The pattern the kick, snare and hats build on. Free leaves it to chance. Triplets puts three hits on a beat.'],
-  swing: ['Swing', 'Makes every second step late. Drag it. 67 % is a triplet shuffle. Triplets have no swing. Double-click for none.'],
+  groove: ['Groove', 'The pattern the kick, snare and hats build on. Free leaves it to chance. Triplets puts three hits on a beat. Random makes one up.'],
+  beat: ['Another groove', 'Rolls a new pattern for the kick, snare and hats. Your samples stay. Undo brings the last one back.'],
+  weird: ['Weird', 'Left is a normal beat with a twist. Right has uneven groups, snares in odd places, bursts of hats, and hits that rush or drag. Double-click for the middle.'],
+  swing: ['Swing', 'Plays the hits between the beats late. Drag it. 67 % is a triplet shuffle. In triplets, the last two hits of each beat drag. Double-click for none.'],
   bars: ['Length', 'How many bars you get when you drag a file out. The fill comes in the last bar.'],
   xwav: ['WAV', 'Press and drag into your project: the whole phrase as one audio file.'],
   xstems: ['Stems', 'Press and drag into your project: drums, notes and textures as three audio files.'],
@@ -234,8 +236,11 @@ const morphed = h => lit(h, S.p[MORPH], S.p[BREAK]);
 const hz = h => h[7 + Math.round(S.p[PITCH] * 4)];
 /* A hit ends with its sound, unless its effect holds it. */
 const len = h => { const want = h[4] + (h[5] - h[4]) * S.p[SIZE] * S.p[SIZE]; return h[3] === 3 || h[3] === 7 ? want : Math.min(want, h[12] * S.bpm / 15); };
-/* Where a step sits in the bar: three to a beat in triplets, and later when it swings. */
-const lag = (ph, s) => ph.groove === TRIPLETS ? (s % 4) / 3 : s % 2 ? S.p[SWING] / 2 : 0;
+/* How late a step is: `Phrase.lag` in the engine. */
+function lag(ph, s) {
+  const k = s % 4, v = S.p[SWING];
+  return Math.min(0.98, ph.push[s] + (ph.groove === TRIPLETS ? k / 3 + v * [0, 0.5, 0.3, 0][k] : k % 2 ? v / 2 : k && ph.eighths ? v : 0));
+}
 const used = (ph, s) => ph.groove !== TRIPLETS || s % 4 !== 3;
 const stepX = (ph, s) => LOOM_X + (s + lag(ph, s)) * STEP_W;
 function nowStep(ph) {
@@ -505,13 +510,24 @@ function render() {
     x -= 8;
     word('scale', fit(ph.scale || 'Own scale', F.monoB, 120), menu(SCALE));
     word('groove', GROOVE_NAMES[ph.groove], menu(GROOVE));
-    /* Swing, a slider. */
-    const v = S.p[SWING], can = ph.groove !== TRIPLETS, over = hot === 'swing' || (press && press.b.id === 'swing');
-    text('swing', x, 25, F.mono, can ? P.ash : P.dim);
-    x += width('swing', F.mono) + 8;
-    line(x, 21.5, x + 70, 21.5, P.dim, 2);
-    if (can) { line(x, 21.5, x + 70 * v, 21.5, P.red, 2); ctx.fillStyle = P.bone; ctx.fillRect(x + 70 * v - 2, over ? 15 : 16.5, 4, over ? 13 : 10); text(Math.round(v * 100) + ' %', x + 79, 25, F.monoB, v ? P.red : P.boneMid); }
-    box('swing', x - 6, 11, 82, 21, can ? { across: [SWING, x, 70], cursor: 'ew-resize' } : {});
+    const slider = (id, v, w, o) => {
+      const over = hot === id || (press && press.b.id === id);
+      text(id, x, 25, F.mono, P.ash);
+      x += width(id, F.mono) + 8;
+      line(x, 21.5, x + w, 21.5, P.dim, 2); line(x, 21.5, x + w * v, 21.5, P.red, 2);
+      ctx.fillStyle = P.bone; ctx.fillRect(x + w * v - 2, over ? 15 : 16.5, 4, over ? 13 : 10);
+      box(id, x - 6, 11, w + 12, 21, { cursor: 'ew-resize', ...o(x) });
+      x += w;
+    };
+    if (ph.groove === RANDOM) {
+      die(x - 9, 16.5, hot === 'beat' ? P.red : P.ash);
+      box('beat', x - 12, 13, 16, 17, { on: () => { toLive(); post({ t: 'do', what: BEAT, a: 0, b: 0 }); } });
+      x += 13;
+      slider('weird', ph.weird / 100, 44, x => ({ weird: x, tip: `Now ${ph.weird} %.` }));
+      x += 14;
+    }
+    slider('swing', S.p[SWING], 70, x => ({ across: [SWING, x, 70] }));
+    text(Math.round(S.p[SWING] * 100) + ' %', x + 9, 25, F.monoB, S.p[SWING] ? P.red : P.boneMid);
   }
   x = W - 20;
   x -= tab('help', x, 25, '?', { active: help, right: true, on: () => { help = !help; } }) + 12;
@@ -625,6 +641,15 @@ function setMix(layer, mix) {
   view.slots[0].layers[layer].mix = mix;
   post({ t: 'do', what: MIX, a: layer, b: mix });
 }
+function setWeird(v, more) {
+  if (v === phrase().weird) return false;
+  toLive();
+  view.slots[0].weird = v;
+  post({ t: 'do', what: BEAT, a: more ? 33 : 1, b: v });
+  return true;
+}
+let weirdSent = false; /* the press before a double-click already moved it, and both are one undo step */
+const weirdAt = (b, e) => { if (setWeird(Math.round(Math.min(1, Math.max(0, (spot(e)[0] - b.weird) / 44)) * 100), press.sent)) press.sent = true; };
 /* The first cell of a stroke decides whether the stroke adds or takes away. */
 function paint(b, e) {
   const [layer, at, h] = b.cell, id = layer + '_' + at;
@@ -666,6 +691,7 @@ canvas.onpointerdown = e => {
   press = { b, y: e.clientY, x: e.clientX, moved: false, v: b.knob !== undefined ? S.p[b.knob] : b.slide !== undefined ? S.p[b.slide] : b.trim ? phrase().layers[b.trim[0]].trim[b.trim[1]] : b.touch ? touchOf(pinned(phrase()), b.touch[2]) : S.bpm, w: innerWidth };
   if (b.knob !== undefined) begin(b.knob);
   if (b.across) { begin(b.across[0]); across(b, e); }
+  if (b.weird) { weirdAt(b, e); weirdSent = weirdSent && e.detail > 1 || !!press.sent; }
   if (choosing && !/^(slot|keep$)/.test(b.id)) choosing = false;
   if (b.down) { b.down(b); press = null; }
   if (b.cell) { press.done = new Set(); paint(b, e); }
@@ -689,6 +715,8 @@ canvas.onpointermove = e => {
     turn(b.knob, press.v);
   } else if (b.across) {
     across(b, e);
+  } else if (b.weird) {
+    weirdAt(b, e);
   } else if (b.slide !== undefined && press.moved) {
     if (press.id === undefined) begin(b.slide);
     press.v = Math.min(1, Math.max(0, press.v + dy / (e.shiftKey ? 1600 : 160)));
@@ -750,6 +778,7 @@ canvas.ondblclick = e => {
   const b = find(e);
   if (b && b.knob !== undefined && S.defs.length) { S.texts[b.knob] = ''; set(b.knob, S.defs[b.knob]); }
   if (b && b.across) set(b.across[0], S.defs[b.across[0]] || 0);
+  if (b && b.weird) setWeird(50, weirdSent);
   if (b && b.trim) setTrim(...b.trim, TRIMS[b.trim[1]][4], false);
   if (b && b.touch) edit(b.touch[0], b.touch[1], TOUCH[b.touch[2]][6], TOUCH[b.touch[2]][8], false);
   if (b && b.len) edit(b.len[0], b.len[1], 4, 0, false);
@@ -789,7 +818,11 @@ entry.onblur = () => closeBpm(true);
 
 const marrow = window.marrow = {
   sent: [],
-  view(v) { view = v; touch(); },
+  view(v) {
+    /* What is in the hand is newer than what the engine has just finished. */
+    if (press && press.b.weird && view && view.slots[0] && v.slots[0]) v.slots[0].weird = view.slots[0].weird;
+    view = v; touch();
+  },
   tick(s) {
     const mine = press && press.id;
     if (mine !== undefined && mine !== null) { s.p[mine] = S.p[mine]; s.texts[mine] = ''; }
