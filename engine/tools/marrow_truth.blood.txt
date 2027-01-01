@@ -1,0 +1,28 @@
+/// Local addition for Marrow: prints which notes each phrase plays, as `id start end midi`.
+namespace sounds_examples.marrow_truth
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        for id in std.os.args() {
+            if sounds.stage.phrases_synth.synth_phrase(id) is .Some((notes, _)) {
+                for n in notes { sounds.stage.io.println("${id}\t${n.at_s}\t${n.at_s + n.dur_s}\t${n.midi}") }
+                continue
+            }
+            let (t, _) = sounds.stage.phrases.default_phrase(id)
+            let ev = t.to_events(sounds.SampleRate.studio())
+            for i in 0..ev.len() {
+                if ev[i].what is .NoteOn { note, .. } {
+                    let end = ev[i].frame
+                    for j in i..ev.len() {
+                        if ev[j].what is .NoteOff { note: off, .. } && off == note {
+                            end = ev[j].frame
+                            break
+                        }
+                    }
+                    sounds.stage.io.println("${id}\t${ev[i].frame.to_f64() / 48000.0}\t${end.to_f64() / 48000.0}\t${note.key}")
+                }
+            }
+        }
+        0u8
+    }
+}

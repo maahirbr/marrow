@@ -43,6 +43,119 @@ test "a note that swells to its very end still reads" {
     assert r.desc.pitched && cents_off(r.desc.hz, 220.0) < 5.0
 }
 
+/// Tuning only needs the note, in any octave.
+fn octaves_aside(a: f32, b: f64) -> f64 {
+    let o = std.f64.log2(a.to_f64() / b)
+    1200.0 * (o - std.f64.round(o)).abs()
+}
+
+test "a chord reads as one of its notes, in any octave" {
+    for root in [110.0f64, 196.0, 330.0] {
+        let x = silence(900.0)
+        for r in [1.0f64, 1.25, 1.5] { put(mut x, 0.0, .Pluck, root * r, 900.0, 0.5) }
+        let d = read(x).desc
+        assert d.pitched
+        let near: f64 = 9999.0
+        for r in [1.0f64, 1.25, 1.5] { near = std.num.min(near, octaves_aside(d.hz, root * r)) }
+        assert near < 15.0
+    }
+}
+
+test "a slice that slides into another note reads as the first one" {
+    let x = make(.Sine, 440.0, 1000.0)
+    let late = make(.Sine, 660.0, 1000.0)
+    for i in 48000..96000u64 { x[i] = late[i] }
+    let .Some(mono) = clean_mono(x) else { fail Silent {} }
+    let d = Analyzer.new().describe(mono)
+    assert d.pitched && cents_off(d.hz, 440.0) < 10.0
+}
+
+test "a melody is a tone, one stroke repeated is percussion, and drums stay drums" {
+    let tune = silence(2400.0)
+    let stroke = silence(2400.0)
+    let beat = silence(2400.0)
+    let hz = [392.0f64, 440.0, 523.3, 392.0, 659.3, 440.0, 587.3, 523.3]
+    for i in 0..8u64 {
+        let t = i.to_f64() * 300.0
+        put(mut tune, t, .Pluck, hz[i], 280.0, 0.8)
+        put(mut stroke, t, .Pluck, 440.0, 280.0, 0.8)
+        put(mut beat, t, if i % 2 == 0 { .Kick } else { .Snare }, 0.0, 280.0, 0.8)
+    }
+    assert read(tune).role == .Tone
+    assert read(stroke).role == .PitchedHit
+    assert !read(beat).role.tunes()
+    let a = Analyzer.new()
+    let info = read(tune)
+    for c in cut(info.mode, info.onsets, tune.len() / 2, 1) {
+        let got = a.note_in(info, tune[(c.start * 2)..((c.start + c.len) * 2)])
+        assert got > 0.0
+        let near: f64 = 9999.0
+        for h in hz { near = std.num.min(near, cents_off(got.to_f32(), h)) }
+        assert near < 15.0
+    }
+}
+
+/// A sound from its own formula, both sides the same.
+fn shape(ms: f64, f: fn(f64, f64) -> f64) -> Vec<f32> {
+    let x = silence(ms)
+    let seed: u64 = 7
+    for i in 0..(x.len() / 2) {
+        let v = f(i.to_f64() / RATE, audio.rng_bipolar(mut seed).to_f64()).to_f32()
+        x[i * 2] = v
+        x[i * 2 + 1] = v
+    }
+    x
+}
+
+fn tone(hz: f64, t: f64) -> f64 { std.f64.sin(2.0 * PI * hz * t) }
+
+test "long notes outweigh the short hats between them" {
+    let x = silence(2100.0)
+    for i in 0..3u64 {
+        let t = i.to_f64() * 700.0
+        put(mut x, t, .Pluck, [392.0f64, 523.3, 440.0][i], 490.0, 0.8)
+        put(mut x, t + 500.0, .Hat, 0.0, 70.0, 0.8)
+        put(mut x, t + 590.0, .Hat, 0.0, 70.0, 0.8)
+    }
+    let r = read(x)
+    assert r.onsets.len() == 9
+    assert r.role.tunes()
+}
+
+test "a bell reads as one of its partials, not as a note below them" {
+    let a = Analyzer.new()
+    // Partials of a struck bar. Nothing here repeats at 220 Hz or 293 Hz.
+    let x = shape(900.0) { t, _ => 0.3 * std.f64.exp(-t * 3.0) * (tone(880.0, t) + 0.6 * tone(2428.0, t) + 0.4 * tone(4752.0, t)) }
+    let d = Descriptor {}
+    a.strongest_note(mono_of(x), 0, mut d)
+    assert d.pitched && cents_off(d.hz, 880.0) < 15.0
+    // Three partials that fit a note nobody plays: the 3rd, 5th and 7th of 300 Hz.
+    let y = shape(900.0) { t, _ => 0.3 * (tone(900.0, t) + tone(1500.0, t) + tone(2100.0, t)) }
+    let e = Descriptor {}
+    a.strongest_note(mono_of(y), 0, mut e)
+    assert e.pitched && octaves_aside(e.hz, 300.0) > 50.0
+}
+
+fn mono_of(x: [f32]) -> Vec<f32> { clean_mono(x).unwrap_or(Vec.filled(1, 0.0)) }
+
+test "bright partials alone are not a low note" {
+    let x = shape(600.0) { t, n => 0.1 * (tone(5600.0, t) + tone(5770.0, t) + tone(5380.0, t) + 0.2 * n) }
+    let d = Descriptor {}
+    Analyzer.new().strongest_note(mono_of(x), 0, mut d)
+    assert !d.pitched
+    // One peak just above the highest note it may read: an octave down would fit, with nothing else to back it.
+    Analyzer.new().strongest_note(mono_of(shape(600.0) { t, _ => 0.3 * tone(4900.0, t) }), 0, mut d)
+    assert !d.pitched
+}
+
+test "a knocked note still rings" {
+    // The knock is far louder than the note, so the level halves at once.
+    let x = shape(300.0) { t, n => 0.2 * std.f64.exp(-t * 4.0) * tone(440.0, t) + 0.8 * std.f64.exp(-t * 400.0) * n }
+    let r = read(x)
+    assert r.desc.decay_ms < 55.0
+    assert r.role == .PitchedHit
+}
+
 test "drums and noise have no note" {
     for ms in [60.0f64, 100.0, 200.0, 300.0] {
         assert !read(make(.Hat, 0.0, ms)).desc.pitched

@@ -138,9 +138,19 @@ pub fn Analyzer.analyze(a: Analyzer, stereo: [f32]) -> Option<Analysis> {
         let desc = a.describe(x)
         return .Some(Analysis { desc, role: role_of(desc), mode, onsets })
     }
+    // A loop that holds notes for at least half its time is a melody or chords, and its notes speak for it. Time and
+    // not hits, because a wobbling note is cut into many scraps too short to read.
+    let noted: f32 = 0.0
+    let time: f32 = 0.0
+    for o in seen {
+        time += o.0.active_ms
+        if o.1.tunes() { noted += o.0.active_ms }
+    }
+    let tuned = noted > 0.0 && noted * 2.0 >= time
     let best: u64 = 0
     let best_votes: u64 = 0
     for k in 0..seen.len() {
+        if tuned && !seen[k].1.tunes() { continue }
         let votes: u64 = 0
         for o in seen { if o.1 == seen[k].1 { votes += 1 } }
         if votes > best_votes || (votes == best_votes && seen[k].2 > seen[best].2) {
@@ -148,7 +158,32 @@ pub fn Analyzer.analyze(a: Analyzer, stereo: [f32]) -> Option<Analysis> {
             best_votes = votes
         }
     }
-    .Some(Analysis { desc: seen[best].0, role: seen[best].1, mode, onsets })
+    let role = seen[best].1
+    // One bell or tabla stroke over and over is percussion. Three different notes are a tune.
+    if role is .PitchedHit {
+        let notes: Vec<f64> = []
+        for o in seen {
+            if !o.1.tunes() { continue }
+            let hz = o.0.hz.to_f64()
+            let fresh = true
+            for n in notes { if cents_apart(hz, n) < 80.0 { fresh = false } }
+            if fresh { notes.push(hz) }
+        }
+        if notes.len() >= 3 { role = .Tone }
+    }
+    .Some(Analysis { desc: seen[best].0, role, mode, onsets })
+}
+
+/// The pitch to tune one slice from, 0 for none. A slice of a riff has its own note, whatever the rest of the
+/// file plays.
+pub fn Analyzer.note_in(a: Analyzer, info: Analysis, slice: [f32]) -> f64 {
+    if !info.role.tunes() { return 0.0 }
+    let d = if info.mode is .Whole {
+        info.desc
+    } else {
+        match clean_mono(slice) { .Some(x) => a.describe(x), .None => Descriptor {} }
+    }
+    if d.pitched { d.hz.to_f64() } else { 0.0 }
 }
 
 fn energy(x: [f32]) -> f64 {
@@ -480,6 +515,7 @@ pub fn Analyzer.describe(a: Analyzer, x: [f32]) -> Descriptor {
     a.spectrum(body, mut d)
     a.pitch(body, (high - from) * 48, mut d)
     d.pitched = d.clarity >= 0.72 && d.flatness < 0.25 && d.spread_cents <= 65.0 && d.active_ms >= 25.0 && d.hz > 0.0
+    if !d.pitched && d.flatness < 0.25 { a.strongest_note(body, (high - from) * 48, mut d) }
     d
 }
 
@@ -587,6 +623,132 @@ fn Analyzer.pitch(a: Analyzer, x: [f32], high: u64, mut d: Descriptor) {
     d.drift_cents = (1200.0 * (logs[0] - logs[logs.len() - 1])).to_f32()
     d.hz = a.right_octave(y, std.f64.exp2(mid)).to_f32()
     if d.hz > 1.8 * d.centroid_hz { d.clarity = 0.0 }
+}
+
+// ---- Chords, and notes that move ----
+
+const PARTIALS: u64 = 24
+/// How much of the energy must sit in partials that hold still.
+const STILL: f64 = 0.6
+
+/// For sound that has no single steady pitch: a chord, or a slice with a second note in it. Reads the strongest
+/// note of its first moment. Partials that stay where they are between two windows mean notes; a drum's or a
+/// wind's peaks move. Leaves `d` alone when there is no note.
+fn Analyzer.strongest_note(a: Analyzer, x: [f32], high: u64, mut d: Descriptor) {
+    let from = std.num.min(high + 480, x.len())
+    let n: u64 = 8192
+    while n * 2 > x.len() - from { n = n / 2 }
+    if n < 2048 { return }
+    let one = a.power_at(x[from..(from + n)])
+    let two = a.power_at(x[(from + n)..(from + n * 2)])
+    let first = partials(one, n)
+    let second = partials(two, n)
+    let total: f64 = 0.0
+    for p in one { total += p }
+    if total <= 0.0 { return }
+    let held: f64 = 0.0
+    let still: Vec<(f64, f64)> = []
+    for p in first {
+        for q in second {
+            if cents_apart(p.0, q.0) < 25.0 && q.1 > 0.01 * p.1 {
+                held += p.1
+                still.push((p.0, std.f64.sqrt(p.1)))
+                break
+            }
+        }
+    }
+    let share = held / total
+    if still.is_empty() || share < STILL { return }
+    // Each partial may be the 1st to 6th harmonic of the note. The note whose harmonics are strongest wins.
+    let best: f64 = 0.0
+    let note: f64 = 0.0
+    for p in still {
+        for h in 1..7u64 {
+            let f = p.0 / h.to_f64()
+            if f < 40.0 || f > 2500.0 { continue }
+            let (score, hz) = harmonics(still, f)
+            if score > best * 1.02 {
+                best = score
+                note = hz
+            }
+        }
+    }
+    if note <= 0.0 { return }
+    d.hz = note.to_f32()
+    d.clarity = std.num.min(share, 1.0).to_f32()
+    d.spread_cents = 0.0
+    d.drift_cents = 0.0
+    d.pitched = true
+}
+
+fn cents_apart(a: f64, b: f64) -> f64 { (1200.0 * std.f64.log2(a / b)).abs() }
+
+/// Power spectrum of a short stretch, 8192 points whatever its length.
+fn Analyzer.power_at(a: Analyzer, x: [f32]) -> Vec<f64> {
+    let re: Vec<f32> = Vec.filled(8192, 0.0)
+    let im: Vec<f32> = Vec.filled(8192, 0.0)
+    let n = x.len().to_f64()
+    for i in 0..x.len() { re[i] = x[i] * (0.5 - 0.5 * std.f64.cos(2.0 * PI * i.to_f64() / n)).to_f32() }
+    a.p8192.forward(mut re.items.slice_mut(0, 8192), mut im.items.slice_mut(0, 8192))
+    let out: Vec<f64> = Vec.with_capacity(4096)
+    for k in 0..4096u64 { out.push((re[k] * re[k] + im[k] * im[k]).to_f64()) }
+    out
+}
+
+/// The strongest peaks: frequency, and the power in the peak. `n` is the length of sound behind the spectrum.
+fn partials(p: Vec<f64>, n: u64) -> Vec<(f64, f64)> {
+    let wide = 2 * 8192 / n
+    let found: Vec<(f64, f64)> = []
+    let top: f64 = 0.0
+    for v in p { top = std.num.max(top, v) }
+    let k = std.num.max(wide, 5)
+    while k + wide < p.len() {
+        let peak = p[k] > 0.0001 * top
+        for j in (k - wide)..(k + wide + 1) { if p[j] > p[k] || (p[j] == p[k] && j < k) { peak = false } }
+        if peak {
+            let (l, c, r) = (std.f64.ln(p[k - 1] + 1.0e-30), std.f64.ln(p[k] + 1.0e-30), std.f64.ln(p[k + 1] + 1.0e-30))
+            let bend = l - 2.0 * c + r
+            let off = if bend < 0.0 { 0.5 * (l - r) / bend } else { 0.0 }
+            let sum: f64 = 0.0
+            for j in (k - wide)..(k + wide + 1) { sum += p[j] }
+            found.push(((k.to_f64() + off) * RATE / 8192.0, sum))
+        }
+        k += 1
+    }
+    found.sort_by() { x, y => order(y.1, x.1) }
+    while found.len() > PARTIALS { found.pop() ?? (0.0, 0.0) }
+    found
+}
+
+/// How strong the harmonics of `f` are, and the frequency they agree on. `still` has its strongest first.
+fn harmonics(still: Vec<(f64, f64)>, f: f64) -> (f64, f64) {
+    let score: f64 = 0.0
+    let sum: f64 = 0.0
+    let weight: f64 = 0.0
+    let met: u64 = 0
+    let grounded = false
+    let low = false
+    for h in 1..9u64 {
+        let near: f64 = 0.0
+        let at: f64 = 0.0
+        for p in still {
+            if p.1 > near && cents_apart(p.0, f * h.to_f64()) < 30.0 {
+                near = p.1
+                at = p.0 / h.to_f64()
+            }
+        }
+        // One of the first two must be strong. A bell's partials, or a band of bright noise, often fit a low note
+        // that nobody plays. Without the first, it takes three.
+        if near > 0.0 { met += 1 }
+        if h == 1 && near > 0.0 { grounded = true }
+        if h <= 2 && near > 0.1 * still[0].1 { low = true }
+        if h == 8 && (!low || (met < 3 && !grounded)) { return (0.0, f) }
+        let w = std.f64.pow(0.8, (h - 1).to_f64())
+        score += w * near
+        sum += w * near * at
+        weight += w * near
+    }
+    (score, if weight > 0.0 { sum / weight } else { f })
 }
 
 /// Every fourth sample after a low-pass.

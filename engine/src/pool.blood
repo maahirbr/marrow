@@ -42,7 +42,9 @@ pub fn role_of(d: Descriptor) -> Role {
         return if d.pitched && d.flatness < 0.18 { .Drone } else { .Noise }
     }
     if d.attack_ms <= 12.0 && (d.crest_db >= 11.5 || d.decay_ms <= 180.0) {
-        return if d.pitched && d.flatness < 0.15 && d.decay_ms >= 55.0 { .PitchedHit } else { .Hit }
+        // A mallet or a plectrum knocks first, so the level can halve at once with the note still ringing under it.
+        let rings = d.decay_ms >= 55.0 || (d.active_ms >= 80.0 && d.flatness < 0.05 && d.clarity >= 0.85)
+        return if d.pitched && d.flatness < 0.15 && rings { .PitchedHit } else { .Hit }
     }
     if d.pitched { return .Tone }
     if d.active_ms >= 450.0 && d.flatness >= 0.3 { .Noise } else { .Hit }
@@ -164,7 +166,7 @@ pub fn Pool.cast(p: Pool, f: Family) -> Vec<u64> {
 
 const MAGIC: str = "MRRWD100"
 /// Raise this whenever the analysis changes its answers, so old caches are thrown away.
-pub const ANALYSIS_VERSION: u32 = 1
+pub const ANALYSIS_VERSION: u32 = 2
 const HEAD: u64 = 32
 const REC: u64 = 128
 

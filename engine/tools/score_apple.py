@@ -9,6 +9,7 @@ import collections, concurrent.futures, math, os, random, re, subprocess, sys, t
 ROOTS = ["/Library/Application Support/GarageBand", "/Library/Application Support/Logic", "/Library/Audio/Apple Loops"]
 STEP = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 DRUMS = ["kick", "snare", "hat", "clap", "tom", "ride", "crash", "cowbell", "conga", "shaker", "rim"]
+TUNES = ["bass", "drone", "pitched-hit", "tone"]
 LOOPS = ["Beat", "Break", "Topper", "Bass", "Piano", "Guitar", "Synth"]
 
 
@@ -65,6 +66,9 @@ def main(probe):
             if not octave:
                 wrong.append(f"  {off:+.1f} semitones: {os.path.basename(src)}")
     print("notes", dict(notes), *wrong, sep="\n")
+    for kind, whats in (("drum", None), ("loop", ("Beat", "Break", "Topper"))):
+        sets = [v for k, v in roles.items() if k.startswith(kind) and (not whats or k.split()[1] in whats)]
+        print(f"{kind}s of drums that would be tuned: {sum(c[r] for c in sets for r in TUNES)} of {sum(sum(c.values()) for c in sets)}")
     for k in sorted(roles):
         print(k, dict(roles[k].most_common()))
 

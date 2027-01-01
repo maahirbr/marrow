@@ -267,13 +267,7 @@ fn cut_in(p: Pool, sample: u64, sl: Slice, mut pcm: Vec<f32>) -> Cutting {
     for x in src.pcm { top = std.num.max(top, x.abs()) }
     let g = 1.0 / std.num.max(peak, top / 4.0)
     for i in (sl.start * 2)..((sl.start + frames) * 2) { pcm.push(src.pcm[i] * g) }
-    if !src.info.role.tunes() { return Cutting { at, frames, hz: 0.0 } }
-    let d = if src.info.mode is .Whole {
-        src.info.desc
-    } else {
-        match clean_mono(pcm[(at * 2)..((at + frames) * 2)]) { .Some(x) => p.analyzer.describe(x), .None => Descriptor {} }
-    }
-    Cutting { at, frames, hz: if d.pitched { d.hz.to_f64() } else { 0.0 } }
+    Cutting { at, frames, hz: p.analyzer.note_in(src.info, pcm[(at * 2)..((at + frames) * 2)]) }
 }
 
 /// The lowest Sa above 16 Hz. Only its pitch class matters to the scale.
