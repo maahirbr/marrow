@@ -130,7 +130,7 @@ static NSString *seen_path(void) { return [mw_home() stringByAppendingPathCompon
 - (void)param:(char)kind id:(int)id value:(double)v
 {
     if (id < 0 || id >= MW_PARAMS) return;
-    if (kind == 'b' && id != MW_SLOT && id != MW_LEVEL) [self editLive];
+    if (kind == 'b' && id != MW_SLOT && id != MW_LEVEL && id != MW_DIFFERENT) [self editLive];
     if (kind == 'v' && id == MW_SLOT) mw_go(_core, (int)lround(v));
     else if (kind == 'v' && mw_tunes(id)) mw_tune_one(_core, id, v);
     else if (kind == 'v') mw_set(_core, id, v);
@@ -439,7 +439,7 @@ static void make_patterns(void) { [NSFileManager.defaultManager createDirectoryA
     }
     NSMutableArray *kept = [NSMutableArray array];
     for (int i = 0; i < 5; i++) {
-        double v[16];
+        double v[MW_KEPT];
         NSMutableArray *k = [NSMutableArray array];
         for (int n = mw_slot_knobs(_core, i, v), j = 0; j < n; j++) [k addObject:@(v[j])];
         [kept addObject:k];

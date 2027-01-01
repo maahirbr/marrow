@@ -12,17 +12,45 @@ fn print_of(ph: Phrase) -> u64 {
     h ^ ph.fill_from
 }
 
+/// New sounds and a new phrase the way they were before samples of a kind shared a line, which saved projects still hold.
+fn old_session(seed: u64) -> Session { old_from(band(), seed) }
+
+fn old_from(move p: Pool, seed: u64) -> Session {
+    let s = Session.new(p)
+    let dice = seed
+    let r = s.now.clone()
+    r.fill = next_seed(mut dice)
+    let taken: Vec<u64> = []
+    for i in 0..LAYERS {
+        let sample = cast_one(s.pool, i, taken, mut dice)
+        taken.push(sample)
+        r.picks.push(Pick { sample, rhythm: next_seed(mut dice), colour: next_seed(mut dice), held: false, takes: true })
+    }
+    s.now = r
+    s
+}
+
+fn old_phrase(mut s: Session, seed: u64) {
+    let dice = seed
+    s.now.edits = []
+    s.now.fill = next_seed(mut dice)
+    for k in mut s.now.picks {
+        k.rhythm = next_seed(mut dice)
+        k.colour = next_seed(mut dice)
+    }
+}
+
 /// Every other groove from `from` on, or one test takes too long.
 fn print_of_half(from: u64) -> u64 {
     let all: u64 = 1
     for groove in from..GROOVES {
         if (groove - from) % 2 != 0 { continue }
-        let s = session(3 + groove)
+        let s = old_session(3 + groove)
         s.set_groove(groove)
         s.edit(3, 7, 1, 0, false)
         for k in 0..6u64 {
             all = std.hash.wymix(all ^ print_of(if k == 0 { s.finish() } else { build(s.now, s.pool) }), 0x9e3779b97f4a7c15)
-            s.new_phrase(k)
+            old_phrase(mut s, k)
         }
     }
     all
@@ -58,8 +86,7 @@ test "every groove fits every bar" {
             assert ph.fill_from > 0 && ph.fill_from < n && ph.fill[ph.fill.len() - 1].step == n
             for h in ph.fill { assert h.step >= ph.fill_from && h.step <= n && (h.step == n || on_grid(groove, n, h.step)) }
             // The downbeat is always there, and the groove's own parts too.
-            let .Some(h) = at_step(ph, 0, 0) else { assert false }
-            assert h.density == 0.0 && h.gap == 2.0
+            assert ph.hits.any({ h => h.step == 0 && h.density == 0.0 && h.gap == 2.0 && h.fixed })
             if groove != 0 { assert beat.is_core(.Kick, 0) && beat.snare.len() == n && beat.snare.contains(9) && beat.hat.contains(9) }
             // The order of the steps stays, whatever the swing, where nothing is pushed.
             if groove == RANDOM { continue }
@@ -118,7 +145,7 @@ test "a change past the end of a short bar waits for a longer one" {
     let ph = build(s.now, s.pool)
     assert at_step(ph, 5, 15).is_some() && at_step(ph, 5, 19).is_some()
     assert s.undo() && s.undo() && s.now.bar == 14
-    s.new_phrase(9)
+    s.new_phrase(9, 100)
     s.new_sounds(9)
     assert s.now.bar == 14
 }
@@ -187,7 +214,7 @@ test "a pattern on its own phrase changes nothing" {
 }
 
 test "a pattern brings its steps to other samples, its snare to their snare" {
-    let (a, b) = (session(4), session(7))
+    let (a, b) = (old_session(4), old_session(7))
     let t = Session.new(band())
     for groove in [0u64, 3, 8] {
         a.set_groove(groove)
@@ -213,11 +240,31 @@ test "a pattern brings its steps to other samples, its snare to their snare" {
         b.hold(2, true)
         b.new_sounds(5)
         assert b.now.rhythms.eq(t.now.rhythms)
-        b.new_phrase(5)
-        assert b.now.rhythms[2].eq(t.now.rhythms[2]) && b.now.rhythms[3].is_empty()
+        b.new_phrase(5, 100)
+        assert b.now.rhythms[2].eq(t.now.rhythms[2]) && !b.now.rhythms[3].eq(t.now.rhythms[3])
         for _ in 0..3u64 { assert b.undo() }
         assert b.now.groove == was.groove && b.now.rhythms.is_empty()
         b.hold(2, false)
+    }
+}
+
+test "a pattern's lines go to the same kind of samples" {
+    let (a, b) = (session(4), session(7))
+    for groove in [0u64, 3, 8] {
+        a.set_groove(groove)
+        a.edit(1, 5, 1, 0, false)
+        assert b.use_pattern(a.pattern(0))
+        let (x, y) = (build(a.now, a.pool), build(b.now, b.pool))
+        let (from, to) = (a.now.kinds(a.pool), b.now.kinds(b.pool))
+        for k in KINDS {
+            if !from.contains(k) || !to.contains(k) { continue }
+            for st in 0..STEPS {
+                let one = x.hits.any({ h => h.step == st && h.density < 0.9 && from[h.layer.to_u64()] == k })
+                assert one == y.hits.any({ h => h.step == st && h.density < 0.9 && to[h.layer.to_u64()] == k })
+            }
+        }
+        let t = Session.new(band())
+        assert t.restore(b.save()) && t.next_saved() && t.now.joins == b.now.joins
     }
 }
 

@@ -1,0 +1,92 @@
+/// What moves by itself while a phrase plays: where Break cuts, and the knobs that jump (sample and hold). Nothing here
+/// keeps anything: it all follows from the phrase's seed, the bar and the step, so an export has the same jumps as what was
+/// heard, and the window works out the same ones (`jump` and `gapAt` in ui/index.html). Runs on the audio thread.
+namespace marrow
+
+/// Hole, every other hit, hats stay, last beat, and another one of those each bar.
+pub const SHAPES: u64 = 5
+/// A new value for every hit, every beat or every bar.
+pub const RATES: u64 = 3
+/// The knobs that can jump, by their place in `Params.jumps`.
+const JUMP_DENSITY: u64 = 0
+const JUMP_BREAK: u64 = 1
+const JUMP_SIZE: u64 = 2
+const JUMP_PITCH: u64 = 3
+const JUMP_MORPH: u64 = 4
+const JUMP_DRIFT: u64 = 5
+
+/// The beat step `st` is in, counted from 0.
+@budget(max_heap_allocs: 0)
+pub fn beat_of(bar: u64, st: u64) -> u64 {
+    let n: u64 = 0
+    for i in 1..(st + 1) { if like(bar, i) % 4 == 0 { n += 1 } }
+    n
+}
+
+/// How far knob `what` has jumped, -1 to 1. `turn` is the bar, `layer` the hit's.
+fn Phrase.jump(ph: Phrase, what: u64, rate: u64, turn: i64, st: u64, layer: u32) -> f32 {
+    let (place, who) = match rate {
+        0 => (turn.to_u64() * 32 + st, layer + 1)
+        1 => (turn.to_u64() * 32 + beat_of(ph.bar, st), 0u32)
+        _ => (turn.to_u64(), 0u32)
+    }
+    let dice = audio.hash_event_seed(ph.seed ^ (what * 1000003 + rate + 77), place.to_u32(), who)
+    audio.rng_u01(mut dice) * 2.0 - 1.0
+}
+
+fn jumped(at: f32, by: f32, how: f32) -> f32 { audio.clamp_f32(audio.clamp_f32(at, 0.0, 1.0) + by * how, 0.0, 1.0) }
+
+/// The bar as the dice count it. An export comes round after its own bars.
+fn turn_of(bar: i64, p: Params) -> i64 { wrap(bar, if p.loop_bars > 0 { p.loop_bars } else { 1000000 }) }
+
+/// The knobs a hit of `layer` on step `st` is played with.
+@budget(max_heap_allocs: 0)
+pub fn Phrase.jumps(ph: Phrase, layer: u32, st: u64, bar: i64, p: Params) -> Params {
+    let some = false
+    for x in p.jumps { if x > 0.0 { some = true } }
+    if !some { return p }
+    let out = p
+    let turn = turn_of(bar, p)
+    if p.jumps[JUMP_DENSITY] > 0.0 { out.density = jumped(p.density, p.jumps[JUMP_DENSITY], ph.jump(JUMP_DENSITY, p.rate, turn, st, layer)) }
+    if p.jumps[JUMP_BREAK] > 0.0 { out.gap = jumped(p.gap, p.jumps[JUMP_BREAK], ph.jump(JUMP_BREAK, p.rate, turn, st, layer)) }
+    if p.jumps[JUMP_SIZE] > 0.0 { out.size = jumped(p.size, p.jumps[JUMP_SIZE], ph.jump(JUMP_SIZE, p.rate, turn, st, layer)) }
+    if p.jumps[JUMP_PITCH] > 0.0 { out.spread = jumped(p.spread, p.jumps[JUMP_PITCH], ph.jump(JUMP_PITCH, p.rate, turn, st, layer)) }
+    if p.jumps[JUMP_MORPH] > 0.0 { out.morph = jumped(p.morph, p.jumps[JUMP_MORPH], ph.jump(JUMP_MORPH, p.rate, turn, st, layer)) }
+    if p.jumps[JUMP_DRIFT] > 0.0 { out.drift = jumped(p.drift, p.jumps[JUMP_DRIFT], ph.jump(JUMP_DRIFT, p.rate, turn, st, layer)) }
+    out
+}
+
+/// Which way Break goes in this bar, 0 to 3.
+fn Phrase.shape(ph: Phrase, bar: i64, p: Params) -> u64 {
+    if p.shape < 4 { return p.shape }
+    let dice = audio.hash_event_seed(ph.seed ^ 7000061, turn_of(bar, p).to_u32(), 0)
+    std.num.min((audio.rng_u01(mut dice) * 4.0).to_u64(), 3)
+}
+
+/// The Break setting that silences a hit in this bar, 2 for never. Every way takes out at least half the bar at the top, and
+/// all but the hole begin at the bar's end.
+@budget(max_heap_allocs: 0)
+pub fn Phrase.gap_at(ph: Phrase, h: Hit, st: u64, bar: i64, p: Params) -> f32 {
+    if h.fixed { return 2.0 }
+    match ph.shape(bar, p) {
+        0 => h.gap
+        1 => {
+            // Every second one of the steps that have a hit at this Density.
+            let before: u64 = 0
+            let all: u64 = 0
+            for s in 0..ph.bar {
+                if ph.wakes[s] > p.density { continue }
+                if s < st { before += 1 }
+                all += 1
+            }
+            let n = all / 2
+            if before % 2 == 0 || before / 2 >= n { 2.0 } else { ((n - before / 2).to_f32() - 0.5) / n.to_f32() }
+        }
+        2 => if h.drum { ((ph.bar - st).to_f32() - 0.5) / ph.bar.to_f32() } else { 2.0 }
+        _ => {
+            let half = (ph.bar + 1) / 2
+            let left = ph.bar - 1 - st
+            if left < half { (left.to_f32() + 0.5) / half.to_f32() } else { 2.0 }
+        }
+    }
+}

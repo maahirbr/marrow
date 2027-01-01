@@ -127,16 +127,20 @@ fn notes_of(ph: Phrase, layer: u32, p: Params) -> Vec<Note> {
             if !answering {
                 for i in ph.first[st]..ph.first[st + 1] {
                     let h = ph.hits[i]
-                    if h.layer == layer && plays(ph, h, i, bar, landing, p) { out.push(note_of(ph, h, at, st, p)) }
+                    if h.layer != layer { continue }
+                    let q = ph.jumps(layer, st, bar, p)
+                    if plays(ph, h, i, bar, landing, q, p) { out.push(note_of(ph, h, at, st, q)) }
                 }
                 for i in 0..ph.chimera.len() {
                     let h = ph.chimera[i]
-                    if h.layer == layer && h.step == st && plays(ph, h, i, bar, landing, p) { out.push(note_of(ph, h, at, st, p)) }
+                    if h.layer != layer || h.step != st { continue }
+                    let q = ph.jumps(layer, st, bar, p)
+                    if plays(ph, h, i, bar, landing, q, p) { out.push(note_of(ph, h, at, st, q)) }
                 }
             }
             if answering || landing {
                 let step = if landing { ph.bar } else { st }
-                for h in ph.fill { if h.layer == layer && h.step == step { out.push(note_of(ph, Hit { late: 0.0, ..h }, at, st, p)) } }
+                for h in ph.fill { if h.layer == layer && h.step == step { out.push(note_of(ph, Hit { late: 0.0, ..h }, at, st, ph.jumps(layer, st, bar, p))) } }
             }
         }
     }

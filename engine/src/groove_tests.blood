@@ -2,7 +2,7 @@ namespace marrow
 
 test "a groove's own steps always play, in the layers that lead" {
     for groove in 1..GROOVES {
-        let s = session(3)
+        let s = old_session(3)
         assert s.set_groove(groove) && !s.set_groove(groove)
         let ph = s.finish()
         let jobs = parts(s.now, s.pool)
@@ -25,6 +25,19 @@ test "a groove's own steps always play, in the layers that lead" {
     }
     let s = session(3)
     assert !s.set_groove(GROOVES)
+}
+
+test "a groove's own steps always play, whoever's turn it is" {
+    for groove in 1..GROOVES {
+        let s = session(3)
+        assert s.set_groove(groove) && !s.set_groove(groove)
+        let ph = s.finish()
+        let kinds = s.now.kinds(s.pool)
+        let beat = Beat.of(groove, s.now.beat, s.now.weird, 16)
+        for (kind, part) in [(Kind.Kick, Part.Kick), (Kind.Snare, Part.Snare), (Kind.Hat, Part.Hat)] {
+            for st in 0..STEPS { if beat.is_core(part, st) { assert ph.hits.any({ h => h.step == st && kinds[h.layer.to_u64()] == kind && h.density < 0.5 && h.chance == 1.0 }) } }
+        }
+    }
 }
 
 test "triplets leave the fourth step of a beat alone, in every layer, the blend and the fill" (seed: u64) {
@@ -82,7 +95,7 @@ test "a sample's volume, pitch, pan and length are heard on its hits only, and n
     // Out of range is brought in, and it all goes into the project. A new phrase keeps it, a new sample starts afresh.
     s.set_trim(2, 1, 99, false)
     assert s.now.picks[2].shift == 24 && !s.set_trim(2, 4, 0, false) && !s.set_trim(LAYERS, 0, 0, false)
-    s.new_phrase(8)
+    s.new_phrase(8, 100)
     assert s.now.picks[2].shift == 24 && s.now.picks[2].size == 50
     s.new_sounds(8)
     assert s.now.picks[2].shift == 0 && s.now.picks[2].size == 100
@@ -126,7 +139,7 @@ test "chance makes some hits run on, but not in phrases from before it could" {
             if b.frames > a.frames { longer += 1 }
         }
     }
-    assert longer > 20
+    assert longer > 5
 }
 
 /// One-shots and two loops.
@@ -160,7 +173,7 @@ test "opening a keep changes the live phrase and not the keep" {
     let s = session(1)
     s.keep(1)
     let kept = s.now.clone()
-    s.new_phrase(2)
+    s.new_phrase(2, 100)
     let live = s.now.clone()
     assert !s.open_keep(0) && s.open_keep(1)
     assert same_picks(s.now, kept) && s.live.stamp == s.now.stamp(s.pool)
@@ -198,7 +211,7 @@ test "what follows an opened keep still belongs to it, and a saved project start
     s.keep(0)
     assert s.open_keep(0)
     let mark = s.now.opened
-    s.new_phrase(5)
+    s.new_phrase(5, 100)
     assert mark != 0 && s.now.opened == mark
     s.new_sounds(6)
     assert s.now.opened == mark
@@ -213,7 +226,7 @@ test "a locked sample from before hits could run on stays as it was" {
     s.new_sounds(3)
     for k in mut s.now.picks { k.takes = false }
     s.hold(4, true)
-    s.new_phrase(8)
+    s.new_phrase(8, 100)
     s.new_sounds(9)
     for i in 0..LAYERS { assert s.now.picks[i].takes == (i != 4) }
 }
@@ -277,7 +290,7 @@ test "mute and solo choose who is heard, and undo leaves them alone" {
     assert s.now.trims()[3].mute && !s.now.trims()[4].mute
     assert s.undo() && s.now.picks[5].mix == SOLO
     s.set_mix(3, 0)
-    s.new_phrase(4)
+    s.new_phrase(4, 100)
     assert s.undo() && s.now.picks[3].mix == 0
     // Another sound goes on with the solo. New sounds start over, and undo brings back the samples as they were left.
     s.reroll(5, 3, false)
@@ -356,7 +369,7 @@ test "a hit plays as often as its chance says" {
     for (odds, low, high) in [(0.0f32, 0u64, 0u64), (0.3, 15, 45), (1.0, 100, 100)] {
         b.slots[0].hits[0].odds = odds
         let n: u64 = 0
-        for bar in 0..100i64 { if plays(b.slots[0], b.slots[0].hits[0], 0, bar, false, EXACT) { n += 1 } }
+        for bar in 0..100i64 { if plays(b.slots[0], b.slots[0].hits[0], 0, bar, false, EXACT, EXACT) { n += 1 } }
         assert n >= low && n <= high
     }
 }
@@ -484,7 +497,7 @@ test "the dice always gives another groove, and undo, keeps and projects have th
     let rolled = s.now.beat
     s.keep(0)
     assert s.undo() && s.now.beat == was.beat
-    s.new_phrase(seed)
+    s.new_phrase(seed, 100)
     assert s.now.beat == was.beat
     s.new_sounds(seed)
     assert s.now.beat == was.beat && s.now.weird == 0

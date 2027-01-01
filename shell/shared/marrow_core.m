@@ -23,10 +23,21 @@ const mw_param MW_TABLE[MW_PARAMS] = {
     [MW_GROOVE] = {"groove", "Groove", 8, 0, true},
     [MW_METER] = {"meter", "Time Signature", 5, 0, true},
     [MW_RAW] = {"raw", "Original Pitch", 1, 0, true},
+    [MW_JUMP_DENSITY] = {"jump_density", "Density S/H", 1, 0, false},
+    [MW_JUMP_BREAK] = {"jump_break", "Break S/H", 1, 0, false},
+    [MW_JUMP_SIZE] = {"jump_size", "Size S/H", 1, 0, false},
+    [MW_JUMP_PITCH] = {"jump_pitch", "Pitch S/H", 1, 0, false},
+    [MW_JUMP_MORPH] = {"jump_morph", "Morph S/H", 1, 0, false},
+    [MW_JUMP_DRIFT] = {"jump_drift", "Drift S/H", 1, 0, false},
+    [MW_RATE] = {"rate", "S/H Rate", 2, 0, true},
+    [MW_SHAPE] = {"shape", "Break Shape", 4, 0, true},
+    [MW_DIFFERENT] = {"different", "How Different", 1, 1, false},
 };
-/* The knobs a keep remembers. */
-static const int KEPT[] = {MW_DENSITY, MW_BREAK, MW_SIZE, MW_PITCH, MW_MORPH, MW_DRIFT, MW_GHOST_LEVEL, MW_GHOST, MW_FILL, MW_SWING};
-enum { KNOBS = sizeof KEPT / sizeof *KEPT };
+/* The knobs a keep remembers. Projects store them in this order: only append. Version 1.0 had the first ten. */
+static const int KEPT[] = {MW_DENSITY, MW_BREAK, MW_SIZE, MW_PITCH, MW_MORPH, MW_DRIFT, MW_GHOST_LEVEL, MW_GHOST, MW_FILL, MW_SWING,
+                           MW_JUMP_DENSITY, MW_JUMP_BREAK, MW_JUMP_SIZE, MW_JUMP_PITCH, MW_JUMP_MORPH, MW_JUMP_DRIFT, MW_RATE, MW_SHAPE};
+enum { KNOBS = sizeof KEPT / sizeof *KEPT, KNOBS_1_0 = 10, KEPT_SWING = 9 };
+_Static_assert(KNOBS == MW_KEPT, "the header says how many");
 typedef struct { _Atomic double v[KNOBS]; _Atomic bool set; } knob_set;
 enum { OWN_SCALE = 19, SCALES = 19, FIRST_LOOK = 48, LONG_LOOK = 2000 };
 NSString *const MWFolder = @"folder", *const MWPattern = @"marrowpattern";
@@ -263,11 +274,10 @@ static NSArray *live_knobs(mw_core *c)
 /* Swing comes with a pattern, and goes to the live phrase wherever the knobs are now. */
 static void live_swing(mw_core *c, double v)
 {
-    enum { AT = KNOBS - 1 }; /* the last of KEPT */
     knobs_mine(c);
     const bool away = atomic_load(&c->using) != 0;
-    if (away) atomic_store(&c->kept[0].v[AT], v);
-    else mw_set(c, KEPT[AT], v);
+    if (away) atomic_store(&c->kept[0].v[KEPT_SWING], v);
+    else mw_set(c, MW_SWING, v);
     knobs_free(c);
     if (!away && c->changed) c->changed(c->ctx);
 }
@@ -450,6 +460,8 @@ static marrow_Knobs knobs(const mw_core *c)
         .density = K(MW_DENSITY), .gap = K(MW_BREAK), .size = K(MW_SIZE), .spread = K(MW_PITCH), .morph = K(MW_MORPH),
         .drift = K(MW_DRIFT), .ghost_level = K(MW_GHOST_LEVEL), .swing = K(MW_SWING), .gain = 2 * K(MW_LEVEL),
         .ghost = K(MW_GHOST) >= 0.5f, .fill = K(MW_FILL) >= 0.5f, .slot = (uint32_t)(K(MW_SLOT) + 0.5f),
+        .jump_density = K(MW_JUMP_DENSITY), .jump_gap = K(MW_JUMP_BREAK), .jump_size = K(MW_JUMP_SIZE), .jump_spread = K(MW_JUMP_PITCH),
+        .jump_morph = K(MW_JUMP_MORPH), .jump_drift = K(MW_JUMP_DRIFT), .rate = (uint32_t)(K(MW_RATE) + 0.5f), .shape = (uint32_t)(K(MW_SHAPE) + 0.5f),
     };
 #undef K
 }
@@ -716,9 +728,8 @@ bool mw_edit_live(mw_core *c)
     return slot != 0;
 }
 
-int mw_slot_knobs(mw_core *c, int slot, double out[16])
+int mw_slot_knobs(mw_core *c, int slot, double out[MW_KEPT])
 {
-    _Static_assert(KNOBS <= 16, "room");
     if (slot < 0 || slot > 4) return 0;
     const bool now = atomic_load(&c->using) == slot;
     if (!now && !atomic_load(&c->kept[slot].set)) return 0;
@@ -730,6 +741,7 @@ void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
 {
     static const char *const NOTES[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
     static const char *const BARS[] = {"4/4", "3/4", "5/4", "7/8", "9/8", "11/8"};
+    static const char *const RATES[] = {"Each hit", "Each beat", "Each bar"}, *const SHAPES[] = {"Hole", "Every other hit", "Hats stay", "Last beat", "Another each bar"};
     static NSArray<NSString *> *scales, *grooves;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -744,6 +756,8 @@ void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
     else if (id == MW_SCALE) snprintf(out, cap, "%s", n >= 0 && n < SCALES && n < (int)scales.count ? scales[(NSUInteger)n].UTF8String : "");
     else if (id == MW_GROOVE) snprintf(out, cap, "%s", n >= 0 && n < (int)grooves.count ? grooves[(NSUInteger)n].UTF8String : "");
     else if (id == MW_METER) snprintf(out, cap, "%s", n >= 0 && n < 6 ? BARS[n] : "");
+    else if (id == MW_RATE) snprintf(out, cap, "%s", n >= 0 && n < 3 ? RATES[n] : "");
+    else if (id == MW_SHAPE) snprintf(out, cap, "%s", n >= 0 && n < 5 ? SHAPES[n] : "");
     else if (id == MW_ROOT) snprintf(out, cap, "%s", NOTES[((n % 12) + 12) % 12]);
     else if (id == MW_SLOT) n ? snprintf(out, cap, "Keep %d", n) : snprintf(out, cap, "Live");
     else if (id == MW_GHOST || id == MW_FILL || id == MW_RAW) snprintf(out, cap, n ? "On" : "Off");
@@ -755,6 +769,7 @@ void mw_text(const mw_core *c, int id, double v, char *out, size_t cap)
 void mw_do(mw_core *c, int what, uint64_t a, uint64_t b)
 {
     if (what < MW_NEW_PHRASE || what >= MW_DOS) return;
+    if (what == MW_NEW_PHRASE) b = 100 - (uint64_t)lround(100 * mw_get(c, MW_DIFFERENT)); /* how much stays */
     if (what == MW_KEEP && a < 4) store(c, &c->kept[a + 1]);
     if (what == MW_FORGET && a < 4) atomic_store(&c->kept[a + 1].set, false);
     push(c, what, what == MW_NEW_PHRASE || what == MW_NEW_SOUNDS ? dice() : a, what == MW_REROLL || (what == MW_BEAT && a == 0) ? dice() : b, nil);
@@ -811,7 +826,7 @@ NSData *mw_save(mw_core *c)
     for (int i = 0; i < MW_PARAMS; i++) knobs[@(MW_TABLE[i].key)] = @(mw_get(c, i));
     NSMutableArray *kept = [NSMutableArray array];
     for (int s = 0; s < 5; s++) {
-        double v[16];
+        double v[MW_KEPT];
         NSMutableArray *k = [NSMutableArray array];
         for (int i = 0, n = mw_slot_knobs(c, s, v); i < n; i++) [k addObject:@(v[i])];
         [kept addObject:k];
@@ -838,9 +853,10 @@ bool mw_load(mw_core *c, NSData *data)
     NSArray *kept = [d[@"kept"] isKindOfClass:NSArray.class] ? d[@"kept"] : @[];
     for (NSUInteger s = 0; s < 5; s++) {
         NSArray *k = s < kept.count && [kept[s] isKindOfClass:NSArray.class] ? kept[s] : @[];
-        bool whole = k.count >= KNOBS;
-        for (NSUInteger i = 0; whole && i < KNOBS; i++) whole = [k[i] isKindOfClass:NSNumber.class] && isfinite([k[i] doubleValue]);
-        for (NSUInteger i = 0; whole && i < KNOBS; i++) atomic_store(&c->kept[s].v[i], [k[i] doubleValue]);
+        const NSUInteger has = MIN(k.count, (NSUInteger)KNOBS);
+        bool whole = has >= KNOBS_1_0;
+        for (NSUInteger i = 0; whole && i < has; i++) whole = [k[i] isKindOfClass:NSNumber.class] && isfinite([k[i] doubleValue]);
+        for (NSUInteger i = 0; whole && i < KNOBS; i++) atomic_store(&c->kept[s].v[i], i < has ? [k[i] doubleValue] : MW_TABLE[KEPT[i]].def);
         atomic_store(&c->kept[s].set, whole);
     }
     const int slot = (int)mw_get(c, MW_SLOT);

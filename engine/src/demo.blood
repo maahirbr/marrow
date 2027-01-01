@@ -151,7 +151,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fa
     let e = marrow.Engine.new(48000.0)
     let old = s.bank()
     for i in 0..3u64 {
-        s.new_phrase(seed * 100 + i)
+        s.new_phrase(seed * 100 + i, 100)
         let b = s.bank()
         e.adopt(b, old)
         render(mut scale, mut e, b, old, 4, marrow.Params { fill: true, spread: 0.8, size: 0.6, ..plain })

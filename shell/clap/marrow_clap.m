@@ -435,7 +435,7 @@ static const void *extension(const clap_plugin_t *c, const char *id)
 }
 
 static const clap_plugin_descriptor_t DESC = {
-    .clap_version = CLAP_VERSION_INIT, .id = "com.maahir.marrow", .name = "Marrow", .vendor = "Maahir", .url = "", .manual_url = "", .support_url = "", .version = "1.0.0",
+    .clap_version = CLAP_VERSION_INIT, .id = "com.maahir.marrow", .name = "Marrow", .vendor = "Maahir", .url = "", .manual_url = "", .support_url = "", .version = "1.1.0",
     .description = "Chops a folder of samples into phrases, in tune with a scale",
     .features = (const char *const[]){CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SAMPLER, CLAP_PLUGIN_FEATURE_STEREO, NULL},
 };

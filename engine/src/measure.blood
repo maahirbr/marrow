@@ -1,0 +1,61 @@
+/// Prints the hits of many phrases, for tools/score_phrases.py to judge, and renders saved projects to compare two versions
+/// of the engine. Not part of the plugin. The sounds are 48 kHz stereo WAVs, as for the probe.
+namespace marrow.measure
+
+fn load(mut p: marrow.Pool, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wav = audio.decode_wav(std.sys.Fs.read(path)?) ?? audio.Buffer { sample_rate: 0, samples: [] }
+    let parts = path.split("/")
+    if wav.sample_rate != 48000 { return }
+    p.add(parts[parts.len() - 1].replace(".wav", ""), marrow.FileKey.of(path, 0, 0), wav.samples)
+    return
+}
+
+/// `phrases GROOVE COUNT a.wav b.wav ...`, or `project SESSION FOLDER OUT`: SESSION is what `Session.save` wrote, FOLDER has its sounds.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    let args = std.os.args()
+    if args.len() < 4 { return }
+    if args[0] == "project" { return project(args)? }
+    let groove = std.text.parse_u64(args[1]) ?? 0
+    let pool = marrow.Pool.new(marrow.Cache.new())
+    for path in args.slice(3, args.len()) { load(mut pool, path)? }
+    let s = marrow.Session.new(pool)
+    s.new_sounds(1)
+    s.set_groove(groove)
+    for n in 0..(std.text.parse_u64(args[2]) ?? 1) {
+        // Other samples now and then, and for the random groove another one each time.
+        if n % 20 == 19 { s.new_sounds(n * 7919 + 1) }
+        s.roll(n * 104729 + 1)
+        s.new_phrase(n * 15485863 + 1, 100)
+        let ph = marrow.build(s.now, s.pool)
+        let line = ""
+        for h in ph.hits { line = "$line${h.layer} ${h.step} ${audio.fmt_fixed(h.density, 4)} ${audio.fmt_fixed(h.often(), 3)};" }
+        let names: Vec<str> = []
+        for k in s.now.picks { names.push(s.pool.samples[k.sample].name.clone()) }
+        std.sys.Stdio.write_out("${std.text.join(names, ",")}\t$line\n")?
+    }
+}
+
+fn project(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    let s = marrow.Session.new(marrow.Pool.new(marrow.Cache.new()))
+    let text = std.text.from_utf8(std.sys.Fs.read(args[1])?) ?? ""
+    if !s.restore(text) { return std.sys.Stdio.write_out("can't be read\n")? }
+    while s.next_saved() {
+        while s.missing() is .Some(i) {
+            let (name, key) = (s.pool.samples[i].name.clone(), s.pool.samples[i].key)
+            let wav = audio.decode_wav(std.sys.Fs.read("${args[2]}/$name.wav")?) ?? audio.Buffer { sample_rate: 0, samples: [] }
+            s.pool.fill(i, key, wav.samples)
+        }
+        s.settle()
+    }
+    let bank = s.bank()
+    for slot in 0..5u64 {
+        if !bank.filled[slot] { continue }
+        for (k, p) in [(0u64, marrow.Params {}), (1u64, marrow.Params { density: 0.9, gap: 0.6, morph: 0.7, spread: 0.8, size: 0.8, swing: 0.5 })] {
+            let q = p
+            q.slot = slot
+            audio.write_wav_i16("${args[3]}/$slot-$k.wav", marrow.bounce(bank, q, 4, 111.0))?
+            std.sys.Fs.write("${args[3]}/$slot-$k.mid", marrow.midi(bank.slots[slot], s.names(slot), q, 4, 111.0))?
+        }
+        std.sys.Stdio.write_out("slot $slot: ${bank.slots[slot].hits.len()} hits\n")?
+    }
+}

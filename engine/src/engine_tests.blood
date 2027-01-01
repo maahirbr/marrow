@@ -677,7 +677,7 @@ test "storing a keep doesn't touch what is sounding" {
     assert !b.fading()
     assert play(mut a, one, p, 60000, 500).l.eq(play(mut b, two, p, 60000, 500).l)
     // A different phrase does fade.
-    s.new_phrase(9)
+    s.new_phrase(9, 100)
     b.adopt(s.bank(), two)
     assert b.fading()
 }

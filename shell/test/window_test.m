@@ -69,7 +69,7 @@ static void mouse(NSEventType type, NSPoint p, NSEventModifierFlags flags, int c
 /* The middle of a control, in the web view, or {-1, -1}. */
 static NSPoint at(NSString *id)
 {
-    NSArray *p = js([NSString stringWithFormat:@"(() => { const b = marrow.boxes().find(b => b.id === '%@'); return b ? [(b.x + b.w / 2) * scale, (b.y + b.h / 2) * scale] : [-1, -1]; })()", id]);
+    NSArray *p = js([NSString stringWithFormat:@"(() => { const b = marrow.boxes().find(b => b.id === '%@'); return b && b.ring ? [(b.ring[0] + b.ring[2] + 4) * scale, b.ring[1] * scale] : b ? [(b.x + b.w / 2) * scale, (b.y + b.h / 2) * scale] : [-1, -1]; })()", id]);
     return NSMakePoint([p[0] doubleValue], [p[1] doubleValue]);
 }
 static bool click_with(NSString *id, NSEventModifierFlags flags)
@@ -407,11 +407,10 @@ int main(int argc, char **argv)
             const int n = (int[]){16, 12, 20, 14, 18, 22}[i];
             NSString *last = [NSString stringWithFormat:@"cell5_%d", n - 1], *past = [NSString stringWithFormat:@"cell5_%d", n];
             CHECK(at(last).x > 0 && at(past).x < 0 && [js(@"stepX(phrase(), phrase().like.length - 1) + STEP_W <= LOOM_R + STEP_W") boolValue], "%d steps in the grid", n);
-            bool (^there)(void) = ^bool { for (NSArray *h in slots(c)[0][@"layers"][5][@"hits"]) if ([h[0] intValue] == n - 1) return true; return false; };
-            const bool was = there();
+            const bool was = has(5, n - 1);
             click(last);
             mw_wait(c, 5);
-            CHECK(there() != was, "the last of %d steps can be set", n);
+            CHECK(has(5, n - 1) != was, "the last of %d steps can be set", n);
             click(@"undo"), click(@"undo");
             mw_wait(c, 5);
             spin(0.1);
@@ -501,6 +500,66 @@ int main(int argc, char **argv)
         for (int i = 1; i < 3; i++) mouse(NSEventTypeLeftMouseDown, k, 0, i), mouse(NSEventTypeLeftMouseUp, k, 0, i);
         CHECK(mw_get(c, MW_DENSITY) == MW_TABLE[MW_DENSITY].def, "a double click resets it");
         CHECK(g_begins == g_ends, "every gesture ends");
+
+        /* The rings: how far a knob jumps by itself. And the words under the knobs. */
+        drag(@"ring0", 0, -40, 0);
+        CHECK(fabs(mw_get(c, MW_JUMP_DENSITY) - 0.25) < 0.02 && mw_get(c, MW_DENSITY) == MW_TABLE[MW_DENSITY].def, "the ring turns without its knob: %.2f", mw_get(c, MW_JUMP_DENSITY));
+        const NSPoint ring = at(@"ring0");
+        for (int i = 1; i < 3; i++) mouse(NSEventTypeLeftMouseDown, ring, 0, i), mouse(NSEventTypeLeftMouseUp, ring, 0, i);
+        CHECK(mw_get(c, MW_JUMP_DENSITY) == 0, "a double click takes it away");
+        for (int i = 1; i < 6; i++) { click(@"shape"); CHECK(mw_get(c, MW_SHAPE) == i % 5, "the break shapes, one by one: %.0f", mw_get(c, MW_SHAPE)); }
+        click_with(@"rate", NSEventModifierFlagShift);
+        CHECK(mw_get(c, MW_RATE) == 2, "shift goes back: %.0f", mw_get(c, MW_RATE));
+        click(@"rate");
+        CHECK(mw_get(c, MW_RATE) == 0, "and round again");
+        drag(@"different", -35, 0, 0);
+        CHECK(mw_get(c, MW_DIFFERENT) < 0.1, "how different is a slider: %.2f", mw_get(c, MW_DIFFERENT));
+        {
+            NSSet *(^steps_of)(void) = ^{
+                NSMutableSet *s = [NSMutableSet set];
+                NSArray *ls = slots(c)[0][@"layers"];
+                for (NSUInteger i = 0; i < ls.count; i++) for (NSArray *h in ls[i][@"hits"]) [s addObject:[NSString stringWithFormat:@"%lu %@", i, h[0]]];
+                return s;
+            };
+            spin(0.1);
+            NSMutableSet *both = [steps_of() mutableCopy];
+            const double had = both.count;
+            click(@"phrase");
+            mw_wait(c, 5);
+            [both intersectSet:steps_of()];
+            CHECK(both.count > 0.6 * had, "on the left most hits stay: %lu of %.0f", both.count, had);
+            click(@"undo");
+            mw_set(c, MW_DIFFERENT, 1);
+        }
+
+        /* What the page draws for each bar is what the engine plays: the same hits at the same pitch as in the MIDI file. */
+        js(@"window.sameAs = data => { const d = Uint8Array.from(atob(data), c => c.charCodeAt(0)), got = [], want = []; let i = 14;"
+            "const num = () => { let v = 0, b; do { b = d[i++]; v = v * 128 + (b & 127); } while (b & 128); return v; };"
+            "while (i < d.length) { const end = i + 8 + (d[i + 4] << 24 | d[i + 5] << 16 | d[i + 6] << 8 | d[i + 7]); i += 8; let t = 0;"
+            "  while (i < end) { t += num(); const s = d[i++]; if (s === 255) { i++; const n = num(); i += n; } else { if (s >> 4 === 9) got.push(t + ':' + d[i]); i += 2; } } }"
+            "const ph = phrase(), n = ph.like.length, key = (h, L, i) => hz(h) ? Math.round(69 + 12 * Math.log2(hz(h) / 440)) : L && L.family === 'low' ? 36 : 37 + i;"
+            "for (let turn = 0; turn < 4; turn++) { T = inBar(ph, turn); const add = (h, L, i) => { if (!rests(h) && !(L && silent(ph, L))) want.push((turn * n + h[0]) * 120 + ':' + key(h, L, i)); };"
+            "  ph.layers.forEach((L, i) => L.hits.forEach(h => add(h, L, i))); ph.chimera.forEach(h => add(h, null, 24)); }"
+            "got.sort(); want.sort(); const odd = got.filter((g, k) => g !== want[k]).length; return [got.length, want.length, odd]; }; 1");
+        mw_set(c, MW_FILL, 0), mw_set(c, MW_DRIFT, 0), mw_set(c, MW_SWING, 0), mw_set(c, MW_BREAK, 0.5);
+        for (int k = 0; k < 10; k++) {
+            const double by[] = {0.3, 0.45, 0.6, 0.8, 0.5};
+            mw_set(c, MW_RATE, k % 3), mw_set(c, MW_SHAPE, k % 5);
+            for (int i = 0; i < 5; i++) mw_set(c, MW_JUMP_DENSITY + i, k ? by[i] : 0);
+            spin(0.08);
+            mw_export(c, MW_MIDI, 4, 120);
+            __block NSArray *files = nil;
+            __block bool busy = true;
+            until(10, ^bool { files = mw_exported(c, &busy); return !busy; });
+            NSArray *n = js([NSString stringWithFormat:@"sameAs('%@')", [[NSData dataWithContentsOfFile:files[0]] base64EncodedStringWithOptions:0]]);
+            CHECK([n[0] intValue] > 20 && [n[0] isEqual:n[1]] && [n[2] intValue] == 0, "shape %d, rate %d: the file has %d hits, the window %d, %d differ", k % 5, k % 3, [n[0] intValue], [n[1] intValue], [n[2] intValue]);
+        }
+        for (int i = 0; i < MW_PARAMS; i++) if (i < MW_SLOT || i > MW_RAW) mw_set(c, i, MW_TABLE[i].def);
+        spin(0.1);
+
+        /* The drums have a strip that grows, and the whole panel when nothing has a pitch. */
+        CHECK([js(@"share(phrase(), rows(phrase()).slice(0, -1), rows(phrase()).pop())[1] === false && STRIP + STRIP_H === TOP + LOOM_H && PITCH_H > 100") boolValue], "notes and drums share the panel");
+        CHECK([js(@"(() => { const ph = JSON.parse(JSON.stringify(phrase())); ph.layers.forEach(L => L.hits.forEach(h => h.fill(0, 7, 12))); ph.chimera = []; ph.fill = []; const r = rows(ph), made = r.pop(), all = share(ph, r, made)[1] && STRIP === TOP && STRIP_H === LOOM_H; render(); return all; })()") boolValue], "drums alone fill it");
 
         /* Tempo. */
         drag(@"bpm", 0, -20, 0);
@@ -593,7 +652,7 @@ int main(int argc, char **argv)
         [g_web setFrameSize:size];
         spin(0.3);
         /* One picture as it is, one with help on, and one of the fullest top line and grid. */
-        for (int k = 0; k < 3 && argc > 1; k++) {
+        for (int k = 0; k < 5 && argc > 1; k++) {
             if (k == 2) {
                 mw_set(c, MW_SCALE, 14), mw_set(c, MW_RAW, 1), mw_tune(c);
                 [[w menuFor:MW_GROOVE] performActionForItemAtIndex:8];
@@ -601,8 +660,17 @@ int main(int argc, char **argv)
                 mw_wait(c, 5);
                 spin(0.2);
             }
-            NSString *to = [@(argv[1]).stringByDeletingPathExtension stringByAppendingString:(NSString *[]){ @".png", @"-help.png", @"-bars.png" }[k]];
-            js(k == 2 ? @"help = false; render(); 1" : k ? @"help = true; hot = 'knob4'; render(); 1" : @"all = false; sel = 1; S.p[SWING] = 0.6; render(); 1");
+            if (k > 2) { /* only drums, in 4/4 and 7/8, as it plays with jumps on */
+                [[w menuFor:MW_GROOVE] performActionForItemAtIndex:3];
+                [[w menuFor:MW_METER] performActionForItemAtIndex:k == 3 ? 0 : 3];
+                mw_set(c, MW_JUMP_DENSITY, 0.25), mw_set(c, MW_JUMP_PITCH, 0.4), mw_set(c, MW_RATE, 1), mw_set(c, MW_SHAPE, k == 3 ? 2 : 4), mw_set(c, MW_BREAK, 0.5);
+                mw_wait(c, 5);
+                spin(0.3);
+                mw_window_show(w, false); /* so that no tick draws over it */
+                spin(0.1);
+            }
+            NSString *to = [@(argv[1]).stringByDeletingPathExtension stringByAppendingString:(NSString *[]){ @".png", @"-help.png", @"-bars.png", @"-drums.png", @"-seven.png" }[k]];
+            js(k > 2 ? @"S.pos = 37.5; view.slots[0].layers.forEach(L => L.hits.forEach(h => h.fill(0, 7, 12))); view.slots[0].chimera = []; view.slots[0].fill = []; render(); 1" : k == 2 ? @"help = false; render(); 1" : k ? @"help = true; hot = 'knob4'; render(); 1" : @"all = false; sel = 1; S.p[SWING] = 0.6; render(); 1");
             __block bool done = false;
             [g_web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *i, NSError *e) {
                 (void)e;
@@ -610,6 +678,7 @@ int main(int argc, char **argv)
                 done = true;
             }];
             until(5, ^bool { return done; });
+            if (k > 2) mw_window_show(w, true);
         }
 
         mw_window_show(w, false);

@@ -16,6 +16,11 @@ pub struct Params {
     spread: f32 = 0.35
     drift: f32 = 0.2
     swing: f32 = 0.0
+    /// How far density, gap, size, spread, morph and drift jump, and how often: 0 each hit, 1 each beat, 2 each bar.
+    jumps: [f32; 6] = [0.0; 6]
+    rate: u64 = 0
+    /// The way `gap` takes hits out, see `Phrase.gap_at`.
+    shape: u64 = 0
     gain: f32 = 1.0
     fill: bool = true
     /// How much of the chimera is heard.
@@ -127,6 +132,9 @@ pub struct Engine {
     /// The Drift knob as each recent step found it. A hit's time must not move once it is near.
     drifts: [f32; 8]
     swings: [f32; 8]
+    /// How far Drift jumps, and how often.
+    sways: [f32; 8]
+    rates: [u64; 8]
     /// And how late its phrase had it, or a phrase that comes in halfway could lose a hit or play it twice.
     pushes: [f32; 8]
     drift_to: i64
@@ -185,6 +193,8 @@ pub fn Engine.new(sr: f64) -> Engine {
         done: -0.01
         drifts: [0.0; 8]
         swings: [0.0; 8]
+        sways: [0.0; 8]
+        rates: [0; 8]
         pushes: [0.0; 8]
         drift_to: 0
         slot: 0
@@ -453,6 +463,8 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
         if s > e.drift_to {
             e.drifts[wrap(s, 8).to_u64()] = audio.clamp_f32(p.drift, 0.0, 1.0)
             e.swings[wrap(s, 8).to_u64()] = p.swing
+            e.sways[wrap(s, 8).to_u64()] = p.jumps[JUMP_DRIFT]
+            e.rates[wrap(s, 8).to_u64()] = p.rate
             e.pushes[wrap(s, 8).to_u64()] = bank.slots[slot].push[st]
             e.drift_to = s
         }
@@ -460,27 +472,37 @@ fn Engine.schedule(mut e: Engine, bank: Bank, here: f64, n: u64, rate: f64, now_
         let swing = e.swings[wrap(s, 8).to_u64()]
         let lag = bank.slots[slot].lag_at(st, swing, e.pushes[wrap(s, 8).to_u64()])
         let (answering, landing) = turnaround(bank.slots[slot], bar, st, p)
+        let (sway, sway_rate) = (e.sways[wrap(s, 8).to_u64()], e.rates[wrap(s, 8).to_u64()])
         // Nothing steps back for a chimera that isn't there, or isn't heard.
-        let q = if bank.slots[slot].chimera.is_empty() || bank.slots[slot].trims[LAYERS].mute { Params { morph: 0.0, ..p } } else { p }
+        let bare = bank.slots[slot].chimera.is_empty() || bank.slots[slot].trims[LAYERS].mute
         if !answering {
             for i in bank.slots[slot].first[st]..bank.slots[slot].first[st + 1] {
                 let h = bank.slots[slot].hits[i]
-                if !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
-                let time = s.to_f64() + std.num.min(LATEST, lag + h.late * drift).to_f64()
+                let q = bank.slots[slot].jumps(h.layer, st, bar, p)
+                if !plays(bank.slots[slot], h, i, bar, landing, q, p) { continue }
+                if bare { q.morph = 0.0 }
+                let loose = if sway > 0.0 { jumped(drift, sway, bank.slots[slot].jump(JUMP_DRIFT, sway_rate, turn_of(bar, p), st, h.layer)) } else { drift }
+                let time = s.to_f64() + std.num.min(LATEST, lag + h.late * loose).to_f64()
                 free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, time, due, rate, q))
             }
             for i in 0..bank.slots[slot].chimera.len() {
                 let h = bank.slots[slot].chimera[i]
-                if h.step != st || !plays(bank.slots[slot], h, i, bar, landing, p) { continue }
-                let time = s.to_f64() + std.num.min(LATEST, lag + h.late * drift).to_f64()
-                free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, time, due, rate, p))
+                if h.step != st { continue }
+                let q = bank.slots[slot].jumps(h.layer, st, bar, p)
+                if !plays(bank.slots[slot], h, i, bar, landing, q, p) { continue }
+                let loose = if sway > 0.0 { jumped(drift, sway, bank.slots[slot].jump(JUMP_DRIFT, sway_rate, turn_of(bar, p), st, h.layer)) } else { drift }
+                let time = s.to_f64() + std.num.min(LATEST, lag + h.late * loose).to_f64()
+                free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, time, due, rate, q))
             }
         }
         if answering || landing {
             let step = if landing { bank.slots[slot].bar } else { st }
             for i in 0..bank.slots[slot].fill.len() {
                 let h = bank.slots[slot].fill[i]
-                if h.step == step { free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, s.to_f64() + lag.to_f64(), due, rate, q)) }
+                if h.step != step { continue }
+                let q = bank.slots[slot].jumps(h.layer, st, bar, p)
+                if bare { q.morph = 0.0 }
+                free = std.num.min(free, e.maybe_start(bank.slots[slot], h, slot, s.to_f64() + lag.to_f64(), due, rate, q))
             }
         }
     }
@@ -502,13 +524,13 @@ fn turnaround(ph: Phrase, bar: i64, st: u64, p: Params) -> (bool, bool) {
     (lap == round - 1 && st >= ph.fill_from, lap == 0 && st == 0)
 }
 
-/// Whether hit `i` of its list is heard in this bar.
-fn plays(ph: Phrase, h: Hit, i: u64, bar: i64, landing: bool, p: Params) -> bool {
+/// Whether hit `i` of its list is heard in this bar. `q` is `p` with its jumps.
+fn plays(ph: Phrase, h: Hit, i: u64, bar: i64, landing: bool, q: Params, p: Params) -> bool {
     let made = h.layer == CHIMERA
-    if h.density > (if made { p.morph } else { p.density }) || h.gap < p.gap { return false }
+    if h.density > (if made { q.morph } else { q.density }) || (q.gap > 0.0 && ph.gap_at(h, h.step, bar, p) < q.gap) { return false }
     // The fill's last stroke takes this layer's place.
     if landing && lands(ph, h.layer) { return false }
-    let turn = wrap(bar, if p.loop_bars > 0 { p.loop_bars } else { 1000000 })
+    let turn = turn_of(bar, p)
     let dice = audio.hash_event_seed(ph.seed, turn.to_u32(), (if made { i + 100000 } else { i }).to_u32())
     audio.rng_u01(mut dice) < h.often()
 }

@@ -67,7 +67,18 @@ pub struct Pick {
     mix: u64 = 0
     /// Some of its hits play on past their slice. Not in phrases from before there was such a thing.
     takes: bool = false
+    /// It shares a line with the others of its kind, see `Recipe.arrange`. Not in phrases from before there was such a thing.
+    band: bool = false
 }
+
+/// One press of New phrase: its seed, how much changed in per cent, and the held layers, a bit each.
+@derive(Copy, Eq, std.Json)
+pub struct Press {
+    seed: u64
+    different: u64
+    held: u64
+}
+const MOST_PRESSES: u64 = 32
 
 /// One step the user changed by hand.
 @derive(Copy, Eq, std.Json)
@@ -113,8 +124,13 @@ pub struct Recipe {
     bar: u64 = 16
     /// Every sound at its own pitch, moved to no key.
     raw: bool = false
-    /// From a saved pattern: the steps of each layer in the order they join. An empty list is drawn by chance as usual.
+    /// From a saved pattern or dealt out by `arrange`: the steps of each layer in the order they join. An empty list is drawn by chance as usual.
     rhythms: Vec<Vec<u64>> = []
+    /// The Density each of those steps joins at, in per cent. A layer without any joins the old way, see `build`.
+    joins: Vec<Vec<u64>> = []
+    /// The presses of New phrase behind the lines, so they can be dealt again for another groove. The last whole new phrase
+    /// with nothing held is the first.
+    presses: Vec<Press> = []
     /// Which opened keep it goes back to, 0 for none. Only undo asks.
     opened: u64 = 0
 }
@@ -155,6 +171,10 @@ pub struct Hit {
     odds: f32 = -1.0
     /// What would move it into the key, when it plays at its own pitch. Only the pad asks.
     into_key: f32 = 1.0
+    /// Break never takes it out: the first beat, and what was put there by hand.
+    fixed: bool = false
+    /// A drum and not a hat, for the Break that leaves only those.
+    drum: bool = false
 }
 
 pub struct Phrase {
@@ -179,6 +199,8 @@ pub struct Phrase {
     triplets: bool
     /// Swing moves the off-beats too.
     eighths: bool
+    /// The Density where each step first has a hit, 2 for never.
+    wakes: [f32; 24]
     /// How late each step is before any swing, in steps.
     push: [f32; 24]
     /// What is set for each sample, used as its hits start. Not part of the stamp: a new one needs no new sounds.
@@ -188,7 +210,7 @@ pub struct Phrase {
 }
 
 pub fn Phrase.empty() -> Phrase {
-    Phrase { stamp: 0, bar: STEPS, hits: [], first: Vec.filled(STEPS + 1, 0), fill: [], fill_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], triplets: false, eighths: false, push: [0.0; 24], trims: [Trim {}; 25], ghost: [] }
+    Phrase { stamp: 0, bar: STEPS, hits: [], first: Vec.filled(STEPS + 1, 0), fill: [], fill_from: STEPS, chimera: [], parents: [0; 2], seed: 0, pcm: [], triplets: false, eighths: false, wakes: [2.0; 24], push: [0.0; 24], trims: [Trim {}; 25], ghost: [] }
 }
 
 fn below(mut s: u64, n: u64) -> u64 { std.num.min((audio.rng_u01(mut s).to_f64() * n.to_f64()).to_u64(), n - 1) }
@@ -219,15 +241,15 @@ fn Recipe.stamp(r: Recipe, p: Pool) -> u64 {
         h = std.hash.wymix(h ^ k.sample, 0x9e3779b97f4a7c15)
         h = std.hash.wymix(h ^ k.rhythm, 0x9e3779b97f4a7c15)
         h = std.hash.wymix(h ^ k.colour, 0x9e3779b97f4a7c15)
-        h = std.hash.wymix(h ^ ((if k.off { 1 } else { 0 }) + (if k.takes { 2 } else { 0 })), 0x9e3779b97f4a7c15)
+        h = std.hash.wymix(h ^ ((if k.off { 1 } else { 0 }) + (if k.takes { 2 } else { 0 }) + (if k.band { 4 } else { 0 })), 0x9e3779b97f4a7c15)
         // A lost sample leaves its layer out.
         h = std.hash.wymix(h ^ (if k.sample < p.samples.len() { p.samples[k.sample].pcm.len() } else { 0 }), 0x9e3779b97f4a7c15)
     }
     for x in [r.bar, if r.raw { 1 } else { 0 }] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
-    for list in r.rhythms {
+    for lists in [r.rhythms.clone(), r.joins.clone()] { for list in lists {
         h = std.hash.wymix(h ^ (list.len() + 100), 0x9e3779b97f4a7c15)
         for x in list { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
-    }
+    } }
     for x in [r.fill, r.scale, r.root, r.groove] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) }
     if r.groove == RANDOM { for x in [r.beat, r.weird] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } }
     for e in r.edits { if !e.light() { for x in [e.layer, e.step, if e.on { 1 } else { 0 }, if e.sure { 1 } else { 0 }, (e.fx + 1).to_u64(), (e.note + 1).to_u64(), e.len.to_u64()] { h = std.hash.wymix(h ^ x, 0x9e3779b97f4a7c15) } } }
@@ -236,8 +258,21 @@ fn Recipe.stamp(r: Recipe, p: Pool) -> u64 {
     std.num.max(1, std.hash.wymix(h ^ std.f64.to_bits(t.period), 0x9e3779b97f4a7c15))
 }
 
+const NOBODY: u64 = 1000000000
+
 /// A sample for one layer: one from its family that no other layer has, if there is one.
-fn cast_one(p: Pool, layer: u64, taken: Vec<u64>, mut s: u64) -> u64 {
+fn cast_one(p: Pool, layer: u64, taken: Vec<u64>, mut s: u64) -> u64 { cast_as(p, layer, NOBODY, taken, mut s) }
+
+/// One of the same kind as sample `was`, so a layer that gets a new sample can play on.
+fn cast_as(p: Pool, layer: u64, was: u64, taken: Vec<u64>, mut s: u64) -> u64 {
+    if was < p.samples.len() {
+        let k = p.samples[was].kind()
+        let same: Vec<u64> = []
+        for i in 0..p.samples.len() { if p.samples[i].open && !taken.contains(i) && p.samples[i].kind() == k { same.push(i) } }
+        // Or one that is in the phrase already. The only one of its kind makes room for something else, or nothing would be new.
+        if same.is_empty() || (same.len() == 1 && same[0] == was) { for i in 0..p.samples.len() { if p.samples[i].open && p.samples[i].kind() == k && !same.contains(i) { same.push(i) } } }
+        if same.len() > 1 || (same.len() == 1 && same[0] != was) { return same[below(mut s, same.len())] }
+    }
     let family = p.cast(CASTING[layer])
     let fresh: Vec<u64> = []
     for i in family { if !taken.contains(i) { fresh.push(i) } }
@@ -256,7 +291,10 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
     if !some { return r.clone() }
     let out = r.clone()
     out.picks = []
-    if r.picks.is_empty() { out.fill = next_seed(mut s) }
+    if r.picks.is_empty() {
+        out.fill = next_seed(mut s)
+        out.presses = [Press { seed: next_seed(mut s), different: 100, held: 0 }]
+    }
     let taken: Vec<u64> = []
     for k in r.picks { if k.held { taken.push(k.sample) } }
     for i in 0..LAYERS {
@@ -264,26 +302,13 @@ pub fn Recipe.new_sounds(r: Recipe, p: Pool, seed: u64) -> Recipe {
             out.picks.push(r.picks[i])
             continue
         }
-        let sample = cast_one(p, i, taken, mut s)
+        let band = i >= r.picks.len() || r.picks[i].band
+        let sample = cast_as(p, i, if band && i < r.picks.len() { r.picks[i].sample } else { NOBODY }, taken, mut s)
         taken.push(sample)
         let rhythm = if i < r.picks.len() { r.picks[i].rhythm } else { next_seed(mut s) }
-        out.picks.push(Pick { sample, rhythm, colour: next_seed(mut s), held: false, takes: true })
+        out.picks.push(Pick { sample, rhythm, colour: next_seed(mut s), held: false, takes: true, band })
     }
-    out
-}
-
-/// New rhythms, slices and notes in every layer that isn't held. Samples stay, and so do changes by hand to held layers.
-pub fn Recipe.new_phrase(r: Recipe, seed: u64) -> Recipe {
-    let s = seed
-    let out = r.clone()
-    out.picks = []
-    out.edits = []
-    out.fill = next_seed(mut s)
-    for i in 0..out.rhythms.len() { if i < r.picks.len() && !r.picks[i].held { out.rhythms[i] = [] } }
-    for k in r.picks {
-        out.picks.push(if k.held { k } else { Pick { rhythm: next_seed(mut s), colour: next_seed(mut s), takes: true, ..k } })
-    }
-    for e in r.edits { if e.layer < r.picks.len() && r.picks[e.layer].held { out.edits.push(e) } }
+    if r.picks.is_empty() || !r.joins.is_empty() { out.reseat(p, r) }
     out
 }
 
@@ -454,14 +479,14 @@ fn pick_fx(f: Family, mut s: u64) -> Fx {
 }
 
 /// The Break setting that silences a step. The silence grows from `from` as the knob turns.
-fn gap_of(st: u64, from: u64, bar: u64) -> f32 {
+fn gap_of(st: u64, from: u64, bar: u64, most: u64) -> f32 {
     let into = (st + bar - from) % bar
-    if into < 8 { (into.to_f32() + 0.5) / 8.0 } else { 2.0 }
+    if into < most { (into.to_f32() + 0.5) / most.to_f32() } else { 2.0 }
 }
 
 /// The steps of one layer before any change by hand, in the order they join. `jobs` are the recipe's `parts`.
 fn Recipe.steps(r: Recipe, beat: Beat, jobs: Vec<Part>, family: Family, l: u64) -> Vec<u64> {
-    if l < r.rhythms.len() && !r.rhythms[l].is_empty() { return r.rhythms[l].clone() }
+    if l < r.rhythms.len() && (!r.rhythms[l].is_empty() || l < r.joins.len()) { return r.rhythms[l].clone() }
     if r.groove == 0 { rhythm(family, l, r.picks[l].rhythm, r.bar) } else { beat.rhythm(jobs[l], family, l, r.picks[l].rhythm) }
 }
 
@@ -498,6 +523,8 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
         let (pan_l, pan_r) = audio.equal_power_pan(if family is .Low { 0.0 } else { 1.2 * (unit(mut s) - 0.5) })
         let steps = r.steps(beat, jobs, family, l)
         let drawn = steps.len()
+        let joins_at: Vec<u64> = if l < r.joins.len() { r.joins[l].clone() } else { [] }
+        let drum = p.samples[k.sample].kind().is_drum()
         // A changed effect or note needs a hit to change, which another groove may not have here. Old projects count on more.
         for e in r.edits { if e.layer == l && e.on && !e.light() && (e.sure || r.groove == 0) && e.step < r.bar && on_grid(r.groove, r.bar, e.step) { add_step(mut steps, e.step) } }
         // Layers join one after another, then each one fills in.
@@ -516,18 +543,21 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
         let cuts: Vec<(u64, Cutting)> = []
         for i in 0..steps.len() {
             let st = steps[i]
-            // A step added by hand has dice of its own, so the others stay as they are.
+            // A step added by hand has dice of its own, so the others stay as they are. So has every step since a phrase
+            // can change by a few hits.
             let extra = k.colour + 7919 * (st + 1)
-            let which = if i < drawn { below(mut s, mine.len()) } else { below(mut extra, mine.len()) }
+            let in_turn = i < drawn && !k.band
+            let which = if in_turn { below(mut s, mine.len()) } else { below(mut extra, mine.len()) }
             let (c, tuned, slice) = mine[which]
-            let d = if i < drawn { next_seed(mut s) } else { extra }
+            let d = if in_turn { next_seed(mut s) } else { extra }
             let accent: f32 = if like(r.bar, st) % 4 == 0 { 1.0 } else { 0.65 + 0.3 * unit(mut d) }
             let g = level(family) * accent
             let (short, long) = lengths(family)
             let stretch = 0.7 + 0.6 * unit(mut d)
             let fx = pick_fx(family, mut d)
             let reach = 2.0 * unit(mut d).to_f64() - 1.0
-            let anchor = l == 0 && st == 0
+            let joined = i < joins_at.len()
+            let anchor = if joined { st == 0 && joins_at[i] == 0 } else { l == 0 && st == 0 }
             let hand: Option<Edit> = .None
             for e in r.edits { if e.layer == l && e.step == st { hand = .Some(e) } }
             let pin = if hand is .Some(e) { e.note } else { -1 }
@@ -541,9 +571,9 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
                 into_key: if r.raw && pin < 0 { ratios(tuned, scale, r.root, role, reach, pin)[0] } else { 1.0 }
                 left: g * pan_l
                 right: g * pan_r
-                density: if anchor { 0.0 } else { joins + (1.0 - joins) * (i.to_f32() + 0.8 * unit(mut d)) / std.num.max(drawn, i + 1).to_f32() }
-                gap: if anchor { 2.0 } else { gap_of(st, gap_at, r.bar) }
-                chance: if anchor { 1.0 } else { 0.6 + 0.4 * unit(mut d) }
+                density: if anchor { 0.0 } else if joined { joins_at[i].to_f32() / 100.0 } else { joins + (1.0 - joins) * (i.to_f32() + 0.8 * unit(mut d)) / std.num.max(drawn, i + 1).to_f32() }
+                gap: if anchor { 2.0 } else { gap_of(st, gap_at, r.bar, if k.band { (r.bar + 1) / 2 } else { 8 }) }
+                chance: if anchor { 1.0 } else if joined && joins_at[i] < 50 { 1.0 } else { 0.6 + 0.4 * unit(mut d) }
                 late: if like(r.bar, st) % 4 == 0 { 0.1 * unit(mut d) } else { 0.4 * unit(mut d) }
                 short: short * stretch
                 long: long * stretch
@@ -552,8 +582,10 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
                 hz: tuned.hz.to_f32()
                 // The root or the fifth, three or four octaves up from the lowest root.
                 comb_hz: (tonic * std.f64.exp2(3.0 + below(mut d, 2).to_f64() + pillars.cents[below(mut d, pillars.cents.len())] / 1200.0)).to_f32()
+                fixed: anchor
+                drum
             }
-            if beat.is_core(jobs[l], st) {
+            if !joined && beat.is_core(jobs[l], st) {
                 h.density = 0.3 * joins
                 h.chance = 1.0
             }
@@ -582,6 +614,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
                     h.density = 0.0
                     h.gap = 2.0
                     h.chance = 1.0
+                    h.fixed = true
                 }
                 if e.fx >= 0 { h.fx = fx_from(e.fx) }
             }
@@ -595,6 +628,7 @@ pub fn build(r: Recipe, p: Pool) -> Phrase {
         for h in all { if h.step == st { out.hits.push(h) } }
     }
     out.first[r.bar] = out.hits.len()
+    for h in out.hits { out.wakes[h.step] = std.num.min(out.wakes[h.step], h.density) }
     out.seed = r.fill
     add_fill(mut out, r, p, scale, tonic, voices)
     out.touch(r)
@@ -651,6 +685,7 @@ fn add_fill(mut out: Phrase, r: Recipe, p: Pool, scale: Scale, tonic: f64, voice
                 h.fx = .None
                 h.density = 0.0
                 h.gap = 2.0
+                h.fixed = true
                 h.chance = 1.0
                 h.late = 0.0
                 let g: f32 = if last { 1.15 } else if k == 0 { 1.1 } else { 0.8 }
@@ -770,7 +805,7 @@ fn Studio.add_chimera(st: Studio, mut ph: Phrase, layers: Vec<Hit>, r: Recipe, s
             ratios: speeds
             left: g * pan_l, right: g * pan_r
             density: 0.05 + 0.85 * i.to_f32() / steps.len().to_f32()
-            gap: gap_of(at, gap_at, r.bar)
+            gap: gap_of(at, gap_at, r.bar, if r.joins.is_empty() { 8 } else { (r.bar + 1) / 2 })
             chance: 0.7 + 0.3 * unit(mut s)
             late: 0.3 * unit(mut s)
             short: 1.0, long: 10.0, fade: 0.02, fx: .None, hz: hz_b.to_f32(), comb_hz: 440.0
@@ -828,7 +863,8 @@ fn Session.change(mut s: Session, move r: Recipe) {
 
 pub fn Session.new_sounds(mut s: Session, seed: u64) { s.change(s.now.new_sounds(s.pool, seed)) }
 
-pub fn Session.new_phrase(mut s: Session, seed: u64) { s.change(s.now.new_phrase(seed)) }
+/// `different` is how much of it changes, 0 to 100.
+pub fn Session.new_phrase(mut s: Session, seed: u64, different: u64) { s.change(s.now.new_phrase(s.pool, seed, different)) }
 
 pub fn Session.set_scale(mut s: Session, scale: u64, root: u64) {
     let r = s.now.clone()
@@ -842,8 +878,8 @@ pub fn Session.set_groove(mut s: Session, groove: u64) -> bool {
     if groove >= GROOVES || groove == s.now.groove { return false }
     let r = s.now.clone()
     r.groove = groove
-    r.rhythms = []
     if groove == RANDOM && r.beat == 0 { r.beat = r.fill | 1 }
+    r.arrange(s.pool)
     s.change(r)
     true
 }
@@ -852,7 +888,6 @@ pub fn Session.set_groove(mut s: Session, groove: u64) -> bool {
 pub fn Session.roll(mut s: Session, seed: u64) -> bool {
     if s.now.groove != RANDOM { return false }
     let r = s.now.clone()
-    r.rhythms = []
     let was = Beat.of(RANDOM, r.beat, r.weird, r.bar)
     let dice = seed
     // A press that changes nothing would seem broken.
@@ -860,6 +895,7 @@ pub fn Session.roll(mut s: Session, seed: u64) -> bool {
         r.beat = next_seed(mut dice) | 1
         if Beat.of(RANDOM, r.beat, r.weird, r.bar) != was { break }
     }
+    r.arrange(s.pool)
     s.change(r)
     true
 }
@@ -869,7 +905,7 @@ pub fn Session.set_weird(mut s: Session, v: u64, more: bool) -> bool {
     if s.now.groove != RANDOM || v > 100 || v == s.now.weird { return false }
     let r = s.now.clone()
     r.weird = v
-    r.rhythms = []
+    r.arrange(s.pool)
     if more { s.now = r } else { s.change(r) }
     true
 }
@@ -879,7 +915,7 @@ pub fn Session.set_bar(mut s: Session, i: u64) -> bool {
     if i >= BARS.len() || BARS[i] == s.now.bar { return false }
     let r = s.now.clone()
     r.bar = BARS[i]
-    r.rhythms = []
+    r.arrange(s.pool)
     s.change(r)
     true
 }
@@ -946,7 +982,7 @@ pub fn Session.reroll(mut s: Session, layer: u64, seed: u64, any: bool) -> bool 
     for k in s.now.picks { taken.push(k.sample) }
     let r = s.now.clone()
     let was = r.picks[layer]
-    r.picks[layer] = Pick { sample: if any || !s.pool.samples[was.sample].heard { cast_one(s.pool, layer, taken, mut dice) } else { cast_near(s.pool, layer, was.sample, taken, mut dice) }, rhythm: was.rhythm, colour: next_seed(mut dice), held: was.held, takes: true, mix: if was.mix == SOLO { SOLO } else { 0 } }
+    r.picks[layer] = Pick { sample: if any || !s.pool.samples[was.sample].heard { cast_one(s.pool, layer, taken, mut dice) } else { cast_near(s.pool, layer, was.sample, taken, mut dice) }, rhythm: was.rhythm, colour: next_seed(mut dice), held: was.held, takes: true, mix: if was.mix == SOLO { SOLO } else { 0 }, band: was.band }
     s.change(r)
     true
 }
@@ -1238,6 +1274,16 @@ const OLD_SCALES: [u64; 20] = [0, 1, 4, 14, 15, 1, 2, 2, 10, 0, 5, 5, 3, 2, 11, 
 
 fn Edit.fits(e: Edit) -> bool { e.layer < LAYERS && e.step < MOST_STEPS && e.fx >= -1 && e.fx <= 7 && e.note >= -1 && e.note <= 1024 && e.len >= 0 && e.len <= 32 && e.vol >= -36 && e.vol <= 12 && e.odds >= -1 && e.odds <= 100 }
 
+/// As many as there are steps, or none, and all of them per cents.
+fn joins_fit(joins: Vec<Vec<u64>>, rhythms: Vec<Vec<u64>>) -> bool {
+    if joins.len() > rhythms.len() { return false }
+    for l in 0..joins.len() {
+        if !joins[l].is_empty() && joins[l].len() != rhythms[l].len() { return false }
+        for x in joins[l] { if x > 100 { return false } }
+    }
+    true
+}
+
 /// No more layers than there are, and no step twice or past the bar.
 fn rhythms_fit(rhythms: Vec<Vec<u64>>, bar: u64) -> bool {
     if rhythms.len() > LAYERS { return false }
@@ -1251,12 +1297,13 @@ fn rhythms_fit(rhythms: Vec<Vec<u64>>, bar: u64) -> bool {
 }
 
 fn usable(r: Recipe, files: u64) -> bool {
-    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 || r.groove >= GROOVES || r.weird > 100 || bar_place(r.bar) == BARS.len() || !rhythms_fit(r.rhythms, r.bar) { return false }
+    if r.picks.len() > LAYERS || r.scale > OWN || r.root > 11 || r.groove >= GROOVES || r.weird > 100 || bar_place(r.bar) == BARS.len() || !rhythms_fit(r.rhythms, r.bar) || !joins_fit(r.joins, r.rhythms) || r.presses.len() > MOST_PRESSES { return false }
     for k in r.picks {
         if k.sample >= files || k.mix > SOLO { return false }
         for (v, range) in [(k.level, TRIM_RANGE[0]), (k.shift, TRIM_RANGE[1]), (k.pan, TRIM_RANGE[2]), (k.size, TRIM_RANGE[3])] { if v < range.0 || v > range.1 { return false } }
     }
     for e in r.edits { if !e.fits() { return false } }
+    for x in r.presses { if x.different > 100 { return false } }
     if r.own is .Some(t) { t.sound() } else { true }
 }
 
@@ -1301,6 +1348,10 @@ struct Pattern {
     bar: u64
     /// Each layer's steps, in the order they join.
     steps: Vec<Vec<u64>>
+    /// The Density each joins at, see `Recipe.joins`.
+    joins: Vec<Vec<u64>> = []
+    /// Each layer's place in `KINDS`, when it has joins.
+    kinds: Vec<u64> = []
     /// The layers that play the groove's kick, snare and hat. `LAYERS` is none.
     leads: Vec<u64>
     edits: Vec<Edit>
@@ -1321,11 +1372,12 @@ pub fn Session.pattern(s: Session, slot: u64) -> str {
     if r.picks.is_empty() { return "" }
     let beat = Beat.of(r.groove, r.beat, r.weird, r.bar)
     let jobs = parts(r, s.pool)
-    let out = Pattern { groove: r.groove, beat: r.beat, weird: r.weird, bar: r.bar, steps: [], leads: leads(jobs), edits: [] }
+    let out = Pattern { groove: r.groove, beat: r.beat, weird: r.weird, bar: r.bar, steps: [], joins: r.joins.clone(), kinds: [], leads: leads(jobs), edits: [] }
     for l in 0..r.picks.len() {
         let at = r.picks[l].sample
         out.steps.push(if at < s.pool.samples.len() { r.steps(beat, jobs, s.pool.samples[at].role.family(), l) } else { [] })
     }
+    if !r.joins.is_empty() { for k in r.kinds(s.pool) { out.kinds.push(k.number()) } }
     // A note belongs to the sample it was set for, the rest to the rhythm.
     for e in r.edits {
         let x = Edit { note: -1, ..e }
@@ -1337,13 +1389,19 @@ pub fn Session.pattern(s: Session, slot: u64) -> str {
 /// Puts a saved rhythm on the live phrase's samples. Its kick, snare and hat go to the layers that have those here.
 pub fn Session.use_pattern(mut s: Session, text: str) -> bool {
     let .Some(x) = (try std.json.decode<Pattern>(text)).ok() else { return false }
-    if s.now.picks.is_empty() || x.groove >= GROOVES || x.weird > 100 || bar_place(x.bar) == BARS.len() || !rhythms_fit(x.steps, x.bar) || x.leads.len() != 3 || x.edits.len() > LAYERS * MOST_STEPS { return false }
+    if s.now.picks.is_empty() || x.groove >= GROOVES || x.weird > 100 || bar_place(x.bar) == BARS.len() || !rhythms_fit(x.steps, x.bar) || !joins_fit(x.joins, x.steps) || (!x.kinds.is_empty() && x.kinds.len() != x.steps.len()) || x.leads.len() != 3 || x.edits.len() > LAYERS * MOST_STEPS { return false }
     for e in x.edits { if !e.fits() { return false } }
     let r = s.now.clone()
     r.groove = x.groove
     r.beat = x.beat
     r.weird = x.weird
     r.bar = x.bar
+    // A phrase whose kinds share lines hands each line to the same kind here.
+    if !x.kinds.is_empty() && x.joins.len() == x.steps.len() && !x.joins.any({ list => list.is_empty() }) {
+        r.take_lines(s.pool, x)
+        s.change(r)
+        return true
+    }
     let to: Vec<u64> = []
     for l in 0..LAYERS { to.push(l) }
     let here = leads(parts(r, s.pool))
@@ -1355,6 +1413,8 @@ pub fn Session.use_pattern(mut s: Session, text: str) -> bool {
     }
     r.rhythms = Vec.filled(LAYERS, [])
     for l in 0..x.steps.len() { r.rhythms[to[l]] = x.steps[l].clone() }
+    r.joins = if x.joins.is_empty() { [] } else { Vec.filled(LAYERS, []) }
+    for l in 0..x.joins.len() { r.joins[to[l]] = x.joins[l].clone() }
     r.edits = []
     for e in x.edits { r.edits.push(Edit { layer: to[e.layer], note: -1, ..e }) }
     s.change(r)

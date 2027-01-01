@@ -28,6 +28,17 @@ pub struct Knobs {
     hear: u32
     bpm: f64
     beats: f64
+    /// How far density, gap, size, spread, morph and drift jump, 0 to 1.
+    jump_density: f32
+    jump_gap: f32
+    jump_size: f32
+    jump_spread: f32
+    jump_morph: f32
+    jump_drift: f32
+    /// How often: 0 each hit, 1 each beat, 2 each bar.
+    rate: u32
+    /// How `gap` takes hits out: 0 a hole, 1 every other, 2 the hats stay, 3 the last beat, 4 another one each bar.
+    shape: u32
 }
 
 /// What the window shows of the block just played.
@@ -45,6 +56,7 @@ fn Knobs.params(k: Knobs) -> Params {
         density: k.density, gap: k.gap, size: k.size, spread: k.spread, morph: k.morph, drift: k.drift, swing: k.swing
         ghost_level: k.ghost_level, gain: k.gain, ghost: k.ghost != 0, fill: k.fill != 0, slot: k.slot.to_u64(), at_once: k.at_once != 0, hear: k.hear.to_u64()
         playing: k.playing != 0, bpm: k.bpm
+        jumps: [k.jump_density, k.jump_gap, k.jump_size, k.jump_spread, k.jump_morph, k.jump_drift], rate: k.rate.to_u64(), shape: k.shape.to_u64()
     }
 }
 
@@ -160,7 +172,7 @@ fn give(s: str, mut out: [u8]) -> u64 {
     std.hot.with_box_mut<Session, ()>(s) { x => x.pool.fill(sample, FileKey.of(x.pool.samples[sample].path, mtime_ns, size), sound.clone()) }
 }
 
-/// 0 new phrase (a seed). 1 new sounds (a seed). 2 undo. 3 redo. 4 scale (its number, the root). 5 hold (layer, on or off).
+/// 0 new phrase (a seed; how much stays, 0 to 100). 1 new sounds (a seed). 2 undo. 3 redo. 4 scale (its number, the root). 5 hold (layer, on or off).
 /// 6 keep (slot 0 to 3; 0 the live phrase, 1 to 4 a copy of that keep). 7 forget a keep.
 /// 8 change a step (layer, or layer + 32 to go on with the last change; step + 32 * op + 256 * value, see `Session.edit`).
 /// 9 drop a layer (1 brings it back). 10 clear. 11 make a keep the live phrase (slot 0 to 3). 12 another sample (layer, or layer + 32
@@ -175,7 +187,7 @@ fn give(s: str, mut out: [u8]) -> u64 {
     std.hot.with_box_mut<Session, u32>(s) { x =>
         let did = match what {
             0 => {
-                if !x.now.picks.is_empty() { x.new_phrase(a) }
+                if !x.now.picks.is_empty() { x.new_phrase(a, 100 - std.num.min(b, 100)) }
                 !x.now.picks.is_empty()
             }
             1 => {
@@ -295,13 +307,17 @@ fn give(s: str, mut out: [u8]) -> u64 {
 // ---- What the window draws ----
 
 /// One hit: step, density, gap, effect, short, long, chance, then the note it plays at each of the five pitch settings
-/// in hertz, 0 for a sound with no pitch, then how long its sound lasts in seconds, and what was set for it: decibels, and 1 when its chance was.
-fn Hit.numbers(h: Hit) -> Vec<f32> {
+/// in hertz, 0 for a sound with no pitch, then how long its sound lasts in seconds, and what was set for it: decibels, 1 when its chance was, 1 when Break
+/// never takes it out, 1 when it is a drum and no hat, and last its place in the phrase, which its chance is thrown with.
+fn Hit.numbers(h: Hit, place: u64) -> Vec<f32> {
     let out: Vec<f32> = [h.step.to_f32(), h.density, h.gap, fx_number(h.fx), h.short, h.long, h.often()]
     for r in h.ratios { out.push(h.hz * r) }
     out.push(h.frames.to_f32() / 48000.0 / h.ratios[0])
     out.push(20.0 * std.f32.log10(h.gain))
     out.push(if h.odds >= 0.0 { 1.0 } else { 0.0 })
+    out.push(if h.fixed { 1.0 } else { 0.0 })
+    out.push(if h.drum { 1.0 } else { 0.0 })
+    out.push(place.to_f32())
     out
 }
 
@@ -334,6 +350,8 @@ struct FillView {
 
 @derive(std.Json)
 struct SlotView {
+    /// Behind everything that falls differently each bar, as text, because a page can't hold such a number.
+    seed: str
     scale: str
     cents: Vec<f64>
     period: f64
@@ -376,7 +394,7 @@ fn Sample.key_name(x: Sample) -> str {
 fn view_of_slot(p: Pool, r: Recipe, ph: Phrase) -> SlotView {
     let t = r.tuning()
     let out = SlotView {
-        scale: t.name.clone(), cents: t.cents.clone(), period: t.period, root: r.root, groove: r.groove, weird: if r.groove == RANDOM { r.weird } else { 50 }, push: ph.push.to_vec(), eighths: ph.eighths, like: [], triplets: ph.triplets, raw: r.raw, layers: [], chimera: []
+        seed: "${ph.seed}", scale: t.name.clone(), cents: t.cents.clone(), period: t.period, root: r.root, groove: r.groove, weird: if r.groove == RANDOM { r.weird } else { 50 }, push: ph.push.to_vec(), eighths: ph.eighths, like: [], triplets: ph.triplets, raw: r.raw, layers: [], chimera: []
         parents: [ph.parents[0], ph.parents[1]], fill: [], fill_from: ph.fill_from
     }
     for st in 0..r.bar { out.like.push(like(r.bar, st)) }
@@ -385,9 +403,12 @@ fn view_of_slot(p: Pool, r: Recipe, ph: Phrase) -> SlotView {
         let family = match x.role.family() { .Low => "low", .Percussive => "perc", .Tonal => "tone", .Texture => "tex" }
         out.layers.push(LayerView { name: x.name.clone(), family, held: k.held, lost: x.lost, off: k.off, key: x.key_name(), trim: [k.level, k.shift, k.pan, k.size], mix: k.mix, hits: [] })
     }
-    for h in ph.hits { if h.layer.to_u64() < out.layers.len() { out.layers[h.layer.to_u64()].hits.push(ph.as_set(h).numbers()) } }
-    for h in ph.chimera { out.chimera.push(h.numbers()) }
-    for h in ph.fill { out.fill.push(FillView { layer: h.layer, hit: ph.as_set(h).numbers() }) }
+    for i in 0..ph.hits.len() {
+        let h = ph.hits[i]
+        if h.layer.to_u64() < out.layers.len() { out.layers[h.layer.to_u64()].hits.push(ph.as_set(h).numbers(i)) }
+    }
+    for i in 0..ph.chimera.len() { out.chimera.push(ph.chimera[i].numbers(i + 100000)) }
+    for h in ph.fill { out.fill.push(FillView { layer: h.layer, hit: ph.as_set(h).numbers(0) }) }
     out
 }
 

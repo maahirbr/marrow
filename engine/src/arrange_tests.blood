@@ -1,0 +1,317 @@
+namespace marrow
+
+/// A kit like a real one: nine kicks, seven snares and claps, four hats, two loops and two basses.
+fn kit() -> Pool {
+    let p = Pool.new(Cache.new())
+    let n: u64 = 0
+    for (name, count, what) in [("Kick", 9u64, Sound.Kick), ("Snare", 5, .Snare), ("Clap", 2, .Snare), ("HiHat", 4, .Hat), ("Drum loop", 2, .Snare), ("Sub", 2, .Sub808)] {
+        for i in 0..count {
+            n += 1
+            p.add("$name ($i)", FileKey.of("$n", 1, 1), make(what, if what is .Sub808 { 49.0 } else { 0.0 }, 90.0 + 9.0 * n.to_f64()))
+        }
+    }
+    p
+}
+
+fn kit_session(seed: u64) -> Session {
+    let s = Session.new(kit())
+    s.new_sounds(seed)
+    s
+}
+
+/// The steps each kind plays at a Density, and how many of them more than one of it plays.
+fn meets(s: Session, ph: Phrase, density: f32) -> u64 {
+    let kinds = s.now.kinds(s.pool)
+    let n: u64 = 0
+    for i in 0..ph.hits.len() { for j in 0..i {
+        let (a, b) = (ph.hits[i], ph.hits[j])
+        if a.step == b.step && a.density <= density && b.density <= density && kinds[a.layer.to_u64()] == kinds[b.layer.to_u64()] { n += 1 }
+    } }
+    n
+}
+
+fn same_hits(a: Phrase, b: Phrase, layer: u64) -> bool {
+    let (x, y): (Vec<Hit>, Vec<Hit>) = ([], [])
+    for h in a.hits { if h.layer.to_u64() == layer { x.push(h) } }
+    for h in b.hits { if h.layer.to_u64() == layer { y.push(h) } }
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i].step != y[i].step || x[i].frames != y[i].frames || x[i].density != y[i].density || x[i].left != y[i].left || x[i].chance != y[i].chance || x[i].fx != y[i].fx || !x[i].ratios.eq(y[i].ratios) { return false } }
+    true
+}
+
+test "a sample's kind is in its name, and else in its sound" {
+    let p = kit()
+    for x in p.samples {
+        let want = if x.name.contains("Kick") { Kind.Kick } else if x.name.contains("loop") { Kind.Loop } else if x.name.contains("Hat") { Kind.Hat } else if x.name.contains("Sub") { Kind.Bass } else { Kind.Snare }
+        assert x.kind() == want
+    }
+    let unnamed = Pool.new(Cache.new())
+    unnamed.add("001", FileKey.of("a", 1, 1), make(.Kick, 0.0, 250.0))
+    unnamed.add("002", FileKey.of("b", 1, 1), make(.Hat, 0.0, 120.0))
+    unnamed.add("Heartbeat hat", FileKey.of("c", 1, 1), make(.Hat, 0.0, 120.0))
+    unnamed.add("Amen break snare", FileKey.of("d", 1, 1), make(.Snare, 0.0, 120.0))
+    assert unnamed.samples[2].kind() is .Hat && unnamed.samples[3].kind() is .Snare
+    assert unnamed.samples[0].kind() is .Kick && unnamed.samples[1].kind() is .Hat
+}
+
+test "samples of a kind take turns, in every groove and every bar" {
+    let s = kit_session(3)
+    for i in 0..(GROOVES * BARS.len()) {
+        // Every groove in two bars, every bar in three grooves.
+        if i % 3 != 0 { continue }
+        s.set_groove(i % GROOVES)
+        s.set_bar(i / GROOVES)
+        s.set_weird(i % 5 * 25, false)
+        for how in [100u64, 30, 100] {
+            s.new_phrase(i * 7 + how, how)
+            let ph = build(s.now, s.pool)
+            assert meets(s, ph, 0.9) == 0
+            let first: u64 = 0
+            let seen: [bool; 24] = [false; 24]
+            for h in ph.hits {
+                assert h.step < s.now.bar && on_grid(s.now.groove, s.now.bar, h.step)
+                seen[h.layer.to_u64()] = true
+                if h.fixed && h.step == 0 { first += 1 }
+            }
+            // One first beat, and nobody is left out for good.
+            assert first == 1
+            for x in seen { assert x }
+        }
+    }
+}
+
+test "more density is more hits, and a full bar still has room" (seed: u64) {
+    let s = kit_session(seed)
+    let ph = build(s.now, s.pool)
+    let last: u64 = 0
+    for d in [0.0f32, 0.3, 0.6, 0.9] {
+        let n: u64 = 0
+        for h in ph.hits { if h.density <= d { n += 1 } }
+        assert n > last
+        last = n
+    }
+    let silent: u64 = 0
+    for st in 0..STEPS { if ph.wakes[st] > 0.9 { silent += 1 } }
+    assert silent <= 10 && last < 45
+}
+
+test "a held layer stays to the hit, and the others make room for it" {
+    for old in [false, true] {
+        let s = if old { old_session(5) } else { kit_session(5) }
+        let held: Vec<u64> = [0, 3, 6]
+        for l in held { s.hold(l, true) }
+        let was = build(s.now, s.pool)
+        for k in 0..6u64 {
+            if k % 2 == 0 { s.new_phrase(k + 50, k * 20) } else { s.new_sounds(k + 50) }
+            let now = build(s.now, s.pool)
+            for l in held { assert same_hits(was, now, l) }
+            if old || k == 0 { continue }
+            let kinds = s.now.kinds(s.pool)
+            s.new_phrase(k + 900, 100)
+            let now = build(s.now, s.pool)
+            for a in now.hits { for b in now.hits {
+                if held.contains(a.layer.to_u64()) && !held.contains(b.layer.to_u64()) && kinds[a.layer.to_u64()] == kinds[b.layer.to_u64()] && b.density <= 0.9 { assert a.step != b.step }
+            } }
+        }
+    }
+}
+
+test "a new phrase changes as much as it is asked to" {
+    let share: Vec<f64> = []
+    for how in [0u64, 40, 100] {
+        let (gone, all) = (0u64, 0u64)
+        for seed in 0..10u64 {
+            let s = kit_session(seed)
+            s.new_phrase(seed + 60, 100)
+            let was = build(s.now, s.pool)
+            s.new_phrase(seed + 70, how)
+            let now = build(s.now, s.pool)
+            let moved = false
+            for h in was.hits {
+                all += 1
+                if at_step(now, h.layer.to_u64(), h.step).is_none() {
+                    gone += 1
+                    moved = true
+                }
+            }
+            // It never looks as if nothing happened.
+            assert moved || now.hits.len() != was.hits.len()
+        }
+        share.push(gone.to_f64() / all.to_f64())
+    }
+    assert share[0] > 0.01 && share[0] < 0.2 && share[1] > share[0] + 0.1 && share[2] > share[1] + 0.1
+}
+
+test "new sounds play the same rhythm" {
+    let s = kit_session(4)
+    let was = s.now.rhythms.clone()
+    s.new_sounds(99)
+    assert s.now.rhythms == was
+}
+
+test "a phrase with lines is saved and comes back, and a damaged one is refused" {
+    let s = kit_session(8)
+    s.new_phrase(3, 30)
+    let text = s.save()
+    let t = Session.new(kit())
+    assert t.restore(text) && t.next_saved() && t.now.joins == s.now.joins && t.now.rhythms == s.now.rhythms
+    let a = s.now.clone()
+    a.joins[0].push(5)
+    let b = s.now.clone()
+    b.joins[0][0] = 101
+    for r in [a, b] { assert !usable(r, LAYERS * 2) }
+    assert usable(s.now, LAYERS * 2)
+    // A pattern takes it all along.
+    let other = kit_session(8)
+    assert other.use_pattern(s.pattern(0)) && other.now.joins == s.now.joins
+}
+
+test "an old phrase keeps its own rhythm in another groove" {
+    let a = old_session(6)
+    a.set_groove(3)
+    assert a.now.rhythms.is_empty() && a.now.joins.is_empty()
+}
+
+test "another groove and back gives the same phrase, held layers and small changes too" {
+    for seed in 0..4u64 {
+        let s = kit_session(seed)
+        s.new_phrase(seed + 10, 100)
+        s.hold(2, true)
+        s.hold(7, true)
+        s.new_phrase(seed + 20, 100)
+        s.new_phrase(seed + 30, 30)
+        s.hold(7, false)
+        s.new_phrase(seed + 40, 60)
+        let was = s.now.clone()
+        s.set_groove(3)
+        assert s.now.rhythms != was.rhythms
+        s.set_groove(0)
+        assert s.now.rhythms == was.rhythms && s.now.joins == was.joins
+    }
+}
+
+fn nailed(ph: Phrase) -> u64 {
+    let n: u64 = 0
+    for h in ph.hits { if h.fixed { n += 1 } }
+    n
+}
+
+test "a hit that was only changed isn't nailed down by a new phrase, one that was added is" {
+    let s = kit_session(4)
+    let ph = build(s.now, s.pool)
+    for i in 2..8u64 { s.edit(ph.hits[i].layer.to_u64(), ph.hits[i].step, 5, 58, false) }
+    s.edit(ph.hits[9].layer.to_u64(), ph.hits[9].step, 2, 1, false)
+    s.new_phrase(5, 100)
+    assert nailed(build(s.now, s.pool)) == 1
+    let free: u64 = 1
+    for h in build(s.now, s.pool).hits { if h.layer == 5 && h.step == free { free += 1 } }
+    s.edit(5, free, 1, 0, false)
+    s.new_phrase(6, 100)
+    assert nailed(build(s.now, s.pool)) == 2 && at_step(build(s.now, s.pool), 5, free).is_some()
+}
+
+test "the first new phrase on an old one has a first beat, however small, and a stray edit does no harm" {
+    for seed in 0..3u64 {
+        let s = old_session(seed)
+        s.edit(3, 1, 1, 0, false)
+        s.now.edits.push(Edit { layer: 23, ..s.now.edits[0] })
+        s.now.picks = s.now.picks.slice(0, 20)
+        s.new_phrase(seed + 3, 20)
+        assert build(s.now, s.pool).hits.any({ h => h.step == 0 && h.fixed && h.density == 0.0 })
+    }
+}
+
+test "a pattern with lines on an old phrase keeps its joins, and a held layer stays" {
+    let s = old_session(4)
+    assert s.use_pattern(kit_session(8).pattern(0))
+    for l in [3u64, 5] { s.hold(l, true) }
+    let was = build(s.now, s.pool)
+    s.new_phrase(9, 100)
+    let now = build(s.now, s.pool)
+    for l in [3u64, 5] { assert same_hits(was, now, l) }
+}
+
+// ---- Break and the jumps ----
+
+test "every way to break empties at least half the bar at the top, and nothing at the bottom" {
+    let s = kit_session(12)
+    for i in 0..BARS.len() {
+        s.set_bar(i)
+        let ph = build(s.now, s.pool)
+        for shape in 0..SHAPES {
+            for bar in 0..4i64 {
+                let p = Params { density: 0.9, gap: 1.0, shape }
+                let left: [bool; 24] = [false; 24]
+                let drums = false
+                for k in 0..ph.hits.len() {
+                    let h = ph.hits[k]
+                    if h.density > 0.9 || h.fixed { continue }
+                    if ph.gap_at(h, h.step, bar, p) < 1.0 { continue }
+                    // The hats may stay, which is the point of the third.
+                    if ph.shape(bar, p) == 2 && !h.drum { continue }
+                    left[h.step] = true
+                    drums = drums || h.drum
+                }
+                let n: u64 = 0
+                for x in left { if x { n += 1 } }
+                assert n * 2 <= s.now.bar
+                if ph.shape(bar, p) == 2 { assert !drums }
+                for h in ph.hits { assert ph.gap_at(h, h.step, bar, Params { gap: 0.0, ..p }) > 0.0 }
+            }
+        }
+        let seen: [bool; 4] = [false; 4]
+        for bar in 0..40i64 { seen[ph.shape(bar, Params { shape: 4 })] = true }
+        for x in seen { assert x }
+    }
+}
+
+test "the jumps do nothing at 0, stay inside, and keep to their rate" {
+    let ph = build(kit_session(2).now, kit())
+    let p = Params { density: 0.7, size: 0.2, spread: 0.9 }
+    let calm = ph.jumps(3, 5, 2, p)
+    assert calm.density == p.density && calm.size == p.size && calm.spread == p.spread && calm.drift == p.drift
+    for rate in 0..RATES {
+        let q = Params { jumps: [0.5; 6], rate, ..p }
+        let (low, high) = (1.0f32, 0.0f32)
+        for bar in 0..30i64 { for st in 0..STEPS {
+            let a = ph.jumps(3, st, bar, q)
+            for x in [a.density, a.gap, a.size, a.spread, a.morph, a.drift] { assert x >= 0.0 && x <= 1.0 }
+            assert (a.density - p.density).abs() <= 0.5001
+            low = std.num.min(low, a.density)
+            high = std.num.max(high, a.density)
+            assert ph.jumps(3, st, bar, q).density == a.density
+            let other = ph.jumps(9, st, bar, q)
+            if rate > 0 { assert other.density == a.density }
+            if rate == 1 { assert a.size == ph.jumps(3, st / 4 * 4, bar, q).size }
+            if rate == 2 { assert a.size == ph.jumps(3, 0, bar, q).size }
+        } }
+        assert low < 0.35 && high > 0.95
+    }
+    assert beat_of(14, 13) == 2 && beat_of(22, 13) == 2 && beat_of(22, 14) == 3 && beat_of(16, 15) == 3
+}
+
+test "what the jumps play is what the midi has, hit by hit" {
+    let hits: Vec<Hit> = []
+    for st in 0..STEPS { hits.push(Hit { density: st.to_f32() / 16.0, gap: gap_of(st, 6, 16, 8), ..hit(st, 1200) }) }
+    for rate in 0..RATES {
+        for shape in 0..SHAPES {
+            let b = one(hits, flat())
+            b.slots[0].seed = 7 + rate
+            for h in b.slots[0].hits { b.slots[0].wakes[h.step] = h.density }
+            let p = Params { density: 0.6, gap: 0.5, shape, rate, jumps: [0.6, 0.6, 0.0, 0.0, 0.0, 0.0], loop_bars: 4, ..EXACT }
+            let t = play(mut Engine.new(48000.0), b, p, 4 * 96000, 512)
+            let notes = notes_of(b.slots[0], 0, p)
+            assert notes.len() > 4 && starts(t.l) == notes.len()
+            for n in notes { assert t.l[n.on * 50 + 100].abs() > 0.1 }
+        }
+    }
+}
+
+test "an export with jumps is the same every time" {
+    let s = kit_session(2)
+    let b = s.bank()
+    let p = Params { jumps: [0.4; 6], rate: 1, shape: 4, gap: 0.4 }
+    let once = bounce(b, p, 2, 120.0).samples
+    assert once.eq(bounce(b, p, 2, 120.0).samples)
+    assert !once.eq(bounce(b, Params { shape: 4, gap: 0.4 }, 2, 120.0).samples)
+}

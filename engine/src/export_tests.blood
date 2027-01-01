@@ -145,8 +145,8 @@ test "midi lists the hits that are heard, no more and no fewer" (seed: u64) {
             for st in 0..STEPS {
                 let (answering, landing) = turnaround(ph, bar, st, q)
                 if !answering {
-                    for i in ph.first[st]..ph.first[st + 1] { if plays(ph, ph.hits[i], i, bar, landing, q) { want += 1 } }
-                    for i in 0..ph.chimera.len() { if ph.chimera[i].step == st && plays(ph, ph.chimera[i], i, bar, landing, q) { want += 1 } }
+                    for i in ph.first[st]..ph.first[st + 1] { if plays(ph, ph.hits[i], i, bar, landing, q, q) { want += 1 } }
+                    for i in 0..ph.chimera.len() { if ph.chimera[i].step == st && plays(ph, ph.chimera[i], i, bar, landing, q, q) { want += 1 } }
                 }
                 for t in ph.fill { if (answering && t.step == st) || (landing && t.step == STEPS) { want += 1 } }
             }

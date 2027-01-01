@@ -1,4 +1,4 @@
-MARROW 1.0.0
+MARROW 1.1.0
 
 Marrow chops a folder of your own samples and makes phrases from them, in the key of your song.
 It works offline and sends nothing anywhere.

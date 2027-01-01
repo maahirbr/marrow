@@ -142,6 +142,7 @@ int main(void)
             mw_set(c, i % MW_SLOT, (i * 37 % 100) / 100.0);
             mw_go(c, i % 5);
             if (i % 30 == 7) mw_set(c, MW_SCALE, i % 19), mw_set(c, MW_GROOVE, i % 60 == 37 ? 8 : i % 7), mw_set(c, MW_METER, i / 30 * 2 % 6), mw_set(c, MW_RAW, i / 30 % 2), mw_tune(c);
+            if (i % 6 == 1) mw_set(c, MW_JUMP_DENSITY + i / 6 % 6, i % 5 / 4.0), mw_set(c, MW_RATE, i / 6 % 3), mw_set(c, MW_SHAPE, i / 6 % 5);
             usleep(i % 4 ? 3000 : 120000);
         }
         CHECK(mw_wait(c, 20), "120 presses finish");
@@ -158,10 +159,10 @@ int main(void)
         mw_go(c, 0);
         for (int i = 0; i < MW_PARAMS; i++) mw_set(c, i, MW_TABLE[i].def);
         mw_set(c, MW_SCALE, 14), mw_set(c, MW_GROOVE, 3), mw_set(c, MW_METER, 3), mw_tune(c);
-        mw_set(c, MW_SIZE, 0.9), mw_set(c, MW_SWING, 0.6);
+        mw_set(c, MW_SIZE, 0.9), mw_set(c, MW_SWING, 0.6), mw_set(c, MW_JUMP_DENSITY, 0.3), mw_set(c, MW_SHAPE, 4);
         mw_do(c, MW_FORGET, 0, 0);
         mw_do(c, MW_KEEP, 2, 0);
-        mw_set(c, MW_SIZE, MW_TABLE[MW_SIZE].def);
+        mw_set(c, MW_SIZE, MW_TABLE[MW_SIZE].def), mw_set(c, MW_JUMP_DENSITY, 0);
         mw_do(c, MW_NEW_PHRASE, 0, 0);
         mw_set_extra(c, @"palette", @2);
         NSData *saved = mw_save(c);
@@ -182,6 +183,15 @@ int main(void)
             mw_destroy(d);
         }
         mw_go(c, 3);
+        /* A keep from version 1.0 has ten knobs. The rest get their defaults. */
+        NSMutableDictionary *older = [NSJSONSerialization JSONObjectWithData:saved options:NSJSONReadingMutableContainers error:nil];
+        CHECK([older[@"kept"][3] count] == MW_KEPT && [older[@"kept"][3][10] doubleValue] == 0.3 && [older[@"kept"][3][17] intValue] == 4, "a keep has its jumps and its break shape");
+        for (NSMutableArray *k in older[@"kept"]) if (k.count) [k removeObjectsInRange:NSMakeRange(10, k.count - 10)];
+        mw_core *ten = mw_create(NULL, NULL);
+        CHECK(mw_load(ten, [NSJSONSerialization dataWithJSONObject:older options:0 error:nil]) && mw_wait(ten, 10), "a project from 1.0 loads");
+        mw_go(ten, 3);
+        CHECK(mw_get(ten, MW_SIZE) == 0.9 && mw_get(ten, MW_SWING) == 0.6 && mw_get(ten, MW_JUMP_DENSITY) == 0 && mw_get(ten, MW_SHAPE) == 0, "with its own knobs and no jumps");
+        mw_destroy(ten);
         mw_core *k3 = mw_create(NULL, NULL);
         mw_load(k3, mw_save(c)), mw_wait(k3, 10);
         CHECK(mw_get(k3, MW_SLOT) == 3 && mw_get(k3, MW_SIZE) == 0.9, "saved while a keep plays");

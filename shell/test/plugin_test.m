@@ -142,7 +142,7 @@ static void *play(void *arg)
     atomic_store(&g_allocs, 0);
     for (uint64_t i = 0; !atomic_load(&x->stop); i++) {
         if (i % 40 == 3) note(100, 36 + (int)(i / 40 % 8), true), note(200, 42, i / 40 % 2);
-        if (i % 7 == 0) param(17, (clap_id)(i / 7 % 15), (double)(i % 11) / 10), midi(90, 0x90, 38, 100);
+        if (i % 7 == 0) param(17, (clap_id)(i / 7 % 18 < 10 ? i / 7 % 18 : i / 7 % 18 + 7), (double)(i % 11) / (i / 7 % 18 > 15 ? 2.5 : 10)), midi(90, 0x90, 38, 100);
         const uint64_t t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         block(x->p, l, r, 256, i % 900 < 800 ? (double)i * 256 / 48000 * 124 / 60 : -1);
         x->worst = MAX(x->worst, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t);
@@ -172,7 +172,7 @@ int main(int argc, char **argv)
 
         /* Params. */
         const clap_plugin_params_t *ps = EXT(p, clap_plugin_params_t, CLAP_EXT_PARAMS);
-        CHECK(ps->count(p) == 17, "%u params", ps->count(p));
+        CHECK(ps->count(p) == 26, "%u params", ps->count(p));
         for (uint32_t i = 0; i < ps->count(p); i++) {
             clap_param_info_t info;
             CHECK(ps->get_info(p, i, &info) && info.id == i && value(p, i) == info.default_value, "param %u starts at its default", i);

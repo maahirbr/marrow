@@ -16,6 +16,6 @@ add_library(Marrow_vst3 MODULE)
 target_add_vst3_wrapper(TARGET Marrow_vst3
   OUTPUT_NAME Marrow
   BUNDLE_IDENTIFIER com.maahir.marrow.vst3
-  BUNDLE_VERSION 1.0.0
+  BUNDLE_VERSION 1.1.0
   MACOS_EMBEDDED_CLAP_LOCATION ${CLAP})
 set_target_properties(Marrow_vst3 PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/..)

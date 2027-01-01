@@ -48,7 +48,7 @@ test "the same recipe always builds the same phrase" (seed: u64) {
     let s = session(seed)
     let a = build(s.now, s.pool)
     let b = build(s.now, s.pool)
-    assert a.hits.len() > 40
+    assert a.hits.len() >= LAYERS
     assert a.pcm.eq(b.pcm)
     assert a.hits.len() == b.hits.len()
     for i in 0..a.hits.len() {
@@ -114,7 +114,7 @@ test "held layers stay, the rest change" {
     s.hold(2, true)
     s.hold(5, true)
     let was = s.now.clone()
-    s.new_phrase(77)
+    s.new_phrase(77, 100)
     for i in 0..LAYERS {
         assert s.now.picks[i].sample == was.picks[i].sample
         assert (s.now.picks[i].rhythm == was.picks[i].rhythm) == (i == 2 || i == 5)
@@ -126,7 +126,7 @@ test "held layers stay, the rest change" {
 test "undo and redo walk back and forth" {
     let s = session(1)
     let a = s.now.clone()
-    s.new_phrase(2)
+    s.new_phrase(2, 100)
     let b = s.now.clone()
     s.new_sounds(3)
     assert s.undo() && same_picks(s.now, b)
@@ -138,9 +138,9 @@ test "undo and redo walk back and forth" {
     assert s.redo()
     s.hold(4, false)
     // A new change forgets the redo.
-    s.new_phrase(4)
+    s.new_phrase(4, 100)
     assert !s.redo()
-    for i in 0..200u64 { s.new_phrase(i) }
+    for i in 0..200u64 { s.new_phrase(i, 100) }
     let n: u64 = 0
     while s.undo() { n += 1 }
     assert n == 64
@@ -162,13 +162,13 @@ test "every fill says its figure three times, evenly, and lands on beat one" (se
 test "no samples, or samples of one kind only, still work" {
     let none = Session.new(Pool.new(Cache.new()))
     none.new_sounds(1)
-    none.new_phrase(2)
+    none.new_phrase(2, 100)
     assert build(none.now, none.pool).hits.is_empty()
     let p = Pool.new(Cache.new())
     p.add("hat", FileKey.of("a", 1, 1), make(.Hat, 0.0, 120.0))
     let one = Session.new(p)
     one.new_sounds(1)
-    assert build(one.now, one.pool).hits.len() > 40
+    assert build(one.now, one.pool).hits.len() >= LAYERS
 }
 
 test "a kept phrase goes to its own slot and stays as it was" {
@@ -210,11 +210,10 @@ test "the quiet end of a loop stays quiet" {
 }
 
 test "a break takes every downbeat but the first layer's" {
-    assert gap_of(0, 12, 16) < 1.0 && gap_of(3, 12, 16) < 1.0 && gap_of(4, 12, 16) == 2.0
-    let s = Session.new(band())
+    assert gap_of(0, 12, 16, 8) < 1.0 && gap_of(3, 12, 16, 8) < 1.0 && gap_of(4, 12, 16, 8) == 2.0
+    let p = band()
     for seed in 0..40u64 {
-        s.now = Recipe.empty()
-        s.new_sounds(seed)
+        let s = old_from(p.clone(), seed)
         let ph = build(s.now, s.pool)
         // Only recipes whose break runs past the bar line.
         let runs = false
@@ -268,7 +267,7 @@ test "a phrase that didn't change isn't built again, and any change that matters
     s.set_scale(11, 2)
     s.refresh()
     seen.push(s.live.stamp)
-    s.new_phrase(8)
+    s.new_phrase(8, 100)
     s.refresh()
     seen.push(s.live.stamp)
     s.pool.samples[s.now.picks[0].sample].pcm = []
@@ -334,7 +333,7 @@ test "a saved project comes back the same, in a new session with none, some or a
     s.set_scale(OWN, 3)
     s.keep(1)
     s.hold(2, true)
-    s.new_phrase(12)
+    s.new_phrase(12, 100)
     s.set_scale(4, 5)
     let text = s.save()
     let a = s.bank()
@@ -471,15 +470,25 @@ test "the blend of a loop whose notes are off is still in key" {
     assert seen > 40
 }
 
-test "a new phrase drops the steps set by hand, except where a layer is held" {
+test "a new phrase keeps the hits set by hand, and everything in a held layer" {
     let s = session(9)
     s.edit(2, 7, 1, 0, false)
     s.edit(3, 7, 1, 0, false)
+    s.edit(3, 5, 0, 0, false)
+    s.edit(4, 5, 0, 0, false)
     s.hold(3, true)
     s.new_sounds(10)
-    assert s.now.edits.len() == 2
-    s.new_phrase(11)
-    assert s.now.edits.len() == 1 && s.now.edits[0].layer == 3
+    assert s.now.edits.len() == 4
+    for how in [0u64, 50, 100] {
+        s.new_phrase(11 + how, how)
+        let ph = build(s.now, s.pool)
+        // A hit taken out of a layer that isn't held went with its rhythm.
+        assert s.now.edits.len() == 3 && at_step(ph, 3, 5).is_none()
+        for l in [2u64, 3] {
+            let .Some(h) = at_step(ph, l, 7) else { assert false }
+            assert h.fixed && h.density == 0.0 && h.chance == 1.0
+        }
+    }
 }
 
 test "one sound can be taken out, and everything can be cleared, and undo brings it back" {
@@ -487,7 +496,7 @@ test "one sound can be taken out, and everything can be cleared, and undo brings
     let was = s.finish()
     assert s.drop_layer(2) && !s.drop_layer(2)
     for h in s.finish().hits { assert h.layer != 2 }
-    s.new_phrase(3)
+    s.new_phrase(3, 100)
     for h in s.finish().hits { assert h.layer != 2 }
     s.new_sounds(3)
     assert !s.now.picks[2].off
